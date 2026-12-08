@@ -7,27 +7,22 @@ on:
     branches: [main]
 
 jobs:
-  test-and-build:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: '24'
-          cache: 'npm'
-
-      - name: Install dependencies (skip Electron binary download in Linux CI)
-        env:
-          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+          node-version: '22'
+      - name: Configure git identity for MemFS tests
+        run: |
+          git config --global user.name "Palimpsest CI"
+          git config --global user.email "ci@palimpsest.local"
+      - name: Install devDependencies
         run: npm ci
-
-      - name: Run unit & integration tests
+      - name: Build DSH plugin bundles
+        run: npm run build
+      - name: Run unit & DSH contract tests
         run: npm test
-
-      - name: Build React UI
-        run: npm run build:ui
-
-      - name: Run security & privacy audit
+      - name: Security & privacy zero-leak audit
         run: npm run audit:security

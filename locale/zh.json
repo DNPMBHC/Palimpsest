@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Palimpsest 重卷 · 长程记忆",
+    "description": "四层混合长程记忆插件：MemFS v2 Git 仓库、SQLite FTS5 + HippoRAG 2 图谱主动预取、双时态事实演进与本地 Worktree 梦境 PR 审核。"
+  }
+}

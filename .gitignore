@@ -1,17 +1,10 @@
 # Dependencies
 node_modules/
 
-# Build & Release artifacts
-app/dist/
-app/build/icon.iconset/
-app/build/icon.icns
-release/
-dist/
-
-# Local user data & secrets (NEVER commit)
-data/
+# Local preview & user state (NEVER commit)
+.preview-state/
 .palimpsest/
-config/app.json
+data/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

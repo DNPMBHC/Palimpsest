@@ -1,80 +1,75 @@
 {
   "name": "palimpsest",
-  "version": "1.0.0",
-  "description": "Palimpsest (重卷 / 叠书) — Local-first, memory-first AI companion & long-horizon learning agent with a 4-layer Git + SQLite FTS5/PPR + Bi-Temporal + Sleep-time Dreaming memory kernel.",
+  "version": "0.2.0",
+  "description": "Palimpsest（重卷 / 叠书）— DeepSeek Harness 四层混合长程记忆插件（MemFS v2 Git + SQLite FTS5/HippoRAG 2 + 双时态事实 + 本地 Worktree 梦境引擎）",
   "license": "GPL-3.0-only",
   "type": "module",
-  "main": "app/electron/main.cjs",
-  "author": "DNPMBHC",
-  "homepage": "https://github.com/DNPMBHC/Palimpsest",
+  "main": "./lib/index.js",
+  "icon": "./icon.svg",
   "repository": {
     "type": "git",
     "url": "https://github.com/DNPMBHC/Palimpsest.git"
   },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "dsh-bundle",
+    "palimpsest",
+    "memory",
+    "memfs",
+    "hipporag",
+    "sleep-time-compute",
+    "bitemporal",
+    "local-first"
+  ],
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=22.5.0",
+    "dsh": ">=0.2.0 <0.4.0"
+  },
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "icon.svg",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "lib/index.js",
+    "lib/index.js.map",
+    "lib/client.js",
+    "lib/client.js.map",
+    "LICENSE",
+    "README.md",
+    "README.zh.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
   },
   "scripts": {
-    "dev": "node app/scripts/dev.mjs",
-    "dev:web": "node scripts/dev-web.mjs",
-    "serve": "node scripts/serve.mjs",
-    "serve:watch": "node --watch --watch-path=core --watch-path=server --watch-path=scripts scripts/serve.mjs",
-    "build:ui": "vite build --config app/vite.config.mjs",
-    "build:icons": "bash scripts/make-icns.sh",
-    "build:mac": "npm run build:ui && bash scripts/make-icns.sh && electron-builder --mac",
+    "build": "node scripts/build-plugin.mjs",
+    "watch": "node scripts/build-plugin.mjs --watch",
+    "dev": "node scripts/preview-memory.mjs --watch",
+    "preview": "node scripts/preview-memory.mjs",
     "test": "node --test tests/*.test.mjs",
     "audit:security": "node scripts/security-audit.mjs"
   },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.1",
-    "highlight.js": "^11.11.1",
-    "lucide-react": "^0.511.0",
-    "marked": "^15.0.12",
+  "devDependencies": {
+    "esbuild": "^0.25.12",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
-  },
-  "devDependencies": {
-    "@vitejs/plugin-react": "^4.4.1",
-    "electron": "45.5.0",
-    "electron-builder": "^26.0.12",
-    "vite": "^6.3.5"
-  },
-  "build": {
-    "appId": "dev.palimpsest.desktop",
-    "productName": "Palimpsest",
-    "copyright": "Copyright © 2026 DNPMBHC",
-    "directories": {
-      "output": "release",
-      "buildResources": "app/build"
-    },
-    "files": [
-      "app/electron/**/*",
-      "app/dist/**/*",
-      "app/public/**/*",
-      "core/**/*",
-      "server/**/*",
-      "skills/**/*",
-      "config/app.example.json",
-      "package.json"
-    ],
-    "mac": {
-      "category": "public.app-category.productivity",
-      "icon": "app/build/icon.icns",
-      "darkModeSupport": true,
-      "hardenedRuntime": false,
-      "target": [
-        {
-          "target": "dmg",
-          "arch": ["arm64", "x64"]
-        },
-        {
-          "target": "zip",
-          "arch": ["arm64", "x64"]
-        }
-      ]
-    },
-    "dmg": {
-      "title": "Palimpsest"
-    }
   }
 }

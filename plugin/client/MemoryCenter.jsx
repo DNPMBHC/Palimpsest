@@ -1,0 +1,971 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { palimpsestRpc } from './rpc.js';
+
+const GROUP_ORDER = ['ASSETS', 'HUMAN', 'MEMORY', 'PERSONA', 'SYSTEM', 'CORE', 'REFERENCE', 'PROJECTS', 'ARCHIVE', 'SKILLS'];
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function nodeRadius(chars = 0) {
+  const c = Math.max(0, Number(chars) || 0);
+  if (c >= 10000) return 15;
+  if (c >= 5000) return 12.5;
+  if (c >= 1500) return 10.5;
+  return 8.5;
+}
+
+function nodeColor(tier) {
+  if (tier === 'core') return 'var(--plm-primary)';
+  if (tier === 'skill') return '#d97706';
+  return 'var(--plm-fg-2)';
+}
+
+function computeGraphLayout(nodes = []) {
+  const groupsMap = new Map();
+  for (const n of nodes) {
+    const g = n.group || 'OTHER';
+    if (!groupsMap.has(g)) groupsMap.set(g, []);
+    groupsMap.get(g).push(n);
+  }
+  const groupNames = [...groupsMap.keys()].sort((a, b) => {
+    const ia = GROUP_ORDER.indexOf(a);
+    const ib = GROUP_ORDER.indexOf(b);
+    if (ia >= 0 && ib >= 0) return ia - ib;
+    if (ia >= 0) return -1;
+    if (ib >= 0) return 1;
+    return a.localeCompare(b);
+  });
+
+  const anchors = {
+    ASSETS: { cx: 180, cy: 70 },
+    HUMAN: { cx: 150, cy: 235 },
+    MEMORY: { cx: 360, cy: 215 },
+    PERSONA: { cx: 70, cy: 455 },
+    SYSTEM: { cx: 165, cy: 410 },
+    CORE: { cx: 240, cy: 130 },
+    REFERENCE: { cx: 365, cy: 415 },
+    PROJECTS: { cx: 615, cy: 365 },
+    ARCHIVE: { cx: 280, cy: 645 },
+    SKILLS: { cx: 560, cy: 610 },
+  };
+
+  const nodeMap = new Map();
+  const boxes = [];
+  let extraIdx = 0;
+
+  for (const gName of groupNames) {
+    const list = groupsMap.get(gName);
+    const anchor = anchors[gName] || { cx: 580 + (extraIdx % 2) * 190, cy: 160 + Math.floor(extraIdx++ / 2) * 210 };
+    const count = list.length;
+    const cols = count === 1 ? 1 : count <= 4 ? 2 : 3;
+    const spacingX = count <= 2 ? 78 : 74;
+    const spacingY = count <= 2 ? 68 : 66;
+    const rows = Math.ceil(count / cols);
+    const innerW = Math.max(1, cols - 1) * spacingX;
+    const innerH = Math.max(1, rows - 1) * spacingY;
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+
+    list.forEach((n, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      const jitterX = count > 2 && row % 2 === 1 ? 14 : 0;
+      const x = anchor.cx - innerW / 2 + col * spacingX + jitterX;
+      const y = anchor.cy - innerH / 2 + row * spacingY;
+      const r = nodeRadius(n.chars);
+      nodeMap.set(n.id, { ...n, x, y, r });
+      minX = Math.min(minX, x - r - 28);
+      maxX = Math.max(maxX, x + r + 28);
+      minY = Math.min(minY, y - r - 24);
+      maxY = Math.max(maxY, y + r + 32);
+    });
+
+    boxes.push({ name: gName, x: minX, y: minY, w: Math.max(96, maxX - minX), h: Math.max(82, maxY - minY) });
+  }
+
+  let vbMinX = Infinity;
+  let vbMinY = Infinity;
+  let vbMaxX = -Infinity;
+  let vbMaxY = -Infinity;
+  for (const b of boxes) {
+    vbMinX = Math.min(vbMinX, b.x);
+    vbMinY = Math.min(vbMinY, b.y - 24);
+    vbMaxX = Math.max(vbMaxX, b.x + b.w);
+    vbMaxY = Math.max(vbMaxY, b.y + b.h);
+  }
+  if (!Number.isFinite(vbMinX)) {
+    vbMinX = 0;
+    vbMinY = 0;
+    vbMaxX = 640;
+    vbMaxY = 480;
+  }
+  const pad = 48;
+  return {
+    nodeMap,
+    boxes,
+    bounds: { x: vbMinX - pad, y: vbMinY - pad, w: Math.max(360, vbMaxX - vbMinX + pad * 2), h: Math.max(320, vbMaxY - vbMinY + pad * 2) },
+  };
+}
+
+function GraphCanvas({ graph, onOpenFile }) {
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [hoveredId, setHoveredId] = useState(null);
+  const dragRef = useRef(null);
+
+  const layout = useMemo(() => computeGraphLayout(graph?.nodes || []), [graph]);
+  const edges = graph?.edges || [];
+
+  const connectedSet = useMemo(() => {
+    if (!hoveredId) return null;
+    const s = new Set([hoveredId]);
+    for (const e of edges) {
+      if (e.source === hoveredId) s.add(e.target);
+      if (e.target === hoveredId) s.add(e.source);
+    }
+    return s;
+  }, [hoveredId, edges]);
+
+  const hovered = hoveredId ? layout.nodeMap.get(hoveredId) : null;
+  const viewBox = useMemo(() => {
+    const b = layout.bounds;
+    const vw = b.w / zoom;
+    const vh = b.h / zoom;
+    const cx = b.x + b.w / 2 - pan.x;
+    const cy = b.y + b.h / 2 - pan.y;
+    return `${cx - vw / 2} ${cy - vh / 2} ${vw} ${vh}`;
+  }, [layout.bounds, zoom, pan]);
+
+  return (
+    <div className="plm-graph-wrap">
+      <svg
+        className="plm-graph-svg"
+        viewBox={viewBox}
+        preserveAspectRatio="xMidYMid meet"
+        onPointerDown={(e) => {
+          if (e.target.closest('g[data-node]')) return;
+          dragRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
+        }}
+        onPointerMove={(e) => {
+          if (!dragRef.current) return;
+          setPan({
+            x: dragRef.current.panX + (e.clientX - dragRef.current.x) / zoom,
+            y: dragRef.current.panY + (e.clientY - dragRef.current.y) / zoom,
+          });
+        }}
+        onPointerUp={() => {
+          dragRef.current = null;
+        }}
+        onPointerLeave={() => {
+          dragRef.current = null;
+        }}
+        onWheel={(e) => {
+          e.preventDefault();
+          setZoom((z) => Math.max(0.45, Math.min(2.6, Number((z * (e.deltaY < 0 ? 1.12 : 0.89)).toFixed(3)))));
+        }}
+      >
+        {layout.boxes.map((b) => (
+          <g key={b.name}>
+            <text x={b.x + 2} y={b.y - 8} fill="var(--plm-fg-3)" fontSize="10.5" fontWeight="600" letterSpacing="0.08em">
+              {b.name}
+            </text>
+            <rect x={b.x} y={b.y} width={b.w} height={b.h} rx="4" fill="transparent" stroke="var(--plm-border)" strokeWidth="1" />
+          </g>
+        ))}
+
+        {edges.map((e, i) => {
+          const s = layout.nodeMap.get(e.source);
+          const t = layout.nodeMap.get(e.target);
+          if (!s || !t) return null;
+          const hl = hoveredId && (e.source === hoveredId || e.target === hoveredId);
+          const dim = hoveredId && !hl;
+          return (
+            <line
+              key={i}
+              x1={s.x}
+              y1={s.y}
+              x2={t.x}
+              y2={t.y}
+              stroke={hl ? 'var(--plm-primary)' : 'var(--plm-border-strong)'}
+              strokeWidth={hl ? 1.8 : 1}
+              strokeOpacity={dim ? 0.14 : hl ? 0.95 : 0.52}
+              strokeDasharray={e.kind === 'index' ? '3 3' : undefined}
+            />
+          );
+        })}
+
+        {[...layout.nodeMap.values()].map((n) => {
+          const dim = connectedSet && !connectedSet.has(n.id);
+          const shortLabel = n.label.length > 14 ? `${n.label.slice(0, 12)}…` : n.label;
+          return (
+            <g
+              key={n.id}
+              data-node={n.id}
+              transform={`translate(${n.x}, ${n.y})`}
+              style={{ cursor: 'pointer', opacity: dim ? 0.25 : 1, transition: 'opacity 140ms ease' }}
+              onMouseEnter={() => setHoveredId(n.id)}
+              onMouseLeave={() => setHoveredId(null)}
+              onClick={() => n.isMarkdown && onOpenFile?.(n.path)}
+            >
+              <circle r={n.r} fill={nodeColor(n.tier)} stroke="var(--plm-bg)" strokeWidth="1.6" />
+              <text y={n.r + 13} textAnchor="middle" fill="var(--plm-fg-2)" fontSize="9.8" fontFamily="var(--plm-mono)">
+                {shortLabel}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+
+      {hovered && (
+        <div className="plm-tooltip">
+          <div style={{ fontWeight: 600, fontFamily: 'var(--plm-mono)' }}>{hovered.path}</div>
+          {hovered.description && <div style={{ color: 'var(--plm-fg-2)', marginTop: 3 }}>{hovered.description}</div>}
+          <div style={{ color: 'var(--plm-fg-3)', marginTop: 4, fontSize: 11 }}>
+            {hovered.tier === 'core' ? '核心记忆' : hovered.tier === 'skill' ? '技能' : '外部记忆'} · {hovered.chars} 字符
+          </div>
+        </div>
+      )}
+
+      <div className="plm-legend">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <span style={{ color: 'var(--plm-fg-3)', fontSize: 10 }}>层级</span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ width: 8, height: 8, borderRadius: '50%', background: 'var(--plm-primary)' }} />核心
+          </span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ width: 8, height: 8, borderRadius: '50%', background: 'var(--plm-fg-2)' }} />外部
+          </span>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <span style={{ color: 'var(--plm-fg-3)', fontSize: 10 }}>篇幅</span>
+          <span>大圆 ≥ 10k</span>
+          <span>小圆 &lt; 2k</span>
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <span style={{ color: 'var(--plm-fg-3)', fontSize: 10 }}>连线</span>
+          <span>实线 · 引用</span>
+          <span>虚线 · 索引</span>
+        </div>
+      </div>
+
+      <div className="plm-zoom-stack">
+        <button className="plm-zoom-btn" onClick={() => setZoom((z) => Math.min(2.6, +(z * 1.2).toFixed(2)))}>+</button>
+        <button className="plm-zoom-btn" onClick={() => setZoom((z) => Math.max(0.45, +(z / 1.2).toFixed(2)))}>−</button>
+        <button className="plm-zoom-btn" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} title="重置视野">⌖</button>
+      </div>
+    </div>
+  );
+}
+
+function HistoryPanel({ history, onRefresh, onOpenFile }) {
+  const commits = history?.commits || [];
+  const [selectedHash, setSelectedHash] = useState(commits[0]?.hash || '');
+  const [diff, setDiff] = useState(null);
+
+  useEffect(() => {
+    if (commits.length > 0 && (!selectedHash || !commits.some((c) => c.hash === selectedHash))) {
+      setSelectedHash(commits[0].hash);
+    }
+  }, [commits, selectedHash]);
+
+  useEffect(() => {
+    if (!selectedHash) return;
+    palimpsestRpc('memory:commitDiff', { hash: selectedHash }).then(setDiff).catch(() => setDiff(null));
+  }, [selectedHash]);
+
+  const weeks = useMemo(() => {
+    const cells = history?.heatmap?.cells || [];
+    const cols = [];
+    let cur = [];
+    for (const c of cells) {
+      if (c.dow === 0 && cur.length > 0) {
+        cols.push(cur);
+        cur = [];
+      }
+      cur.push(c);
+    }
+    if (cur.length > 0) cols.push(cur);
+    let lastM = -1;
+    return cols.map((col) => {
+      const m = col[0]?.month;
+      const show = m !== undefined && m !== lastM;
+      if (show) lastM = m;
+      return { cells: col, label: show ? MONTH_NAMES[m] : '' };
+    });
+  }, [history]);
+
+  return (
+    <div className="plm-card" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <div className="plm-heatmap-box">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+          <span style={{ fontWeight: 600 }}>最近记忆演化</span>
+          <button className="plm-btn plm-btn-ghost" style={{ padding: '3px 8px' }} onClick={onRefresh}>刷新</button>
+        </div>
+        <div style={{ display: 'flex', gap: 3, overflowX: 'auto' }}>
+          {weeks.map((w, i) => (
+            <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+              <span style={{ height: 13, fontSize: 10, color: 'var(--plm-fg-3)' }}>{w.label}</span>
+              {w.cells.map((c) => (
+                <div key={c.date} className={`plm-heatmap-cell l${c.level}`} title={`${c.date}：${c.count} 次演化`} />
+              ))}
+            </div>
+          ))}
+        </div>
+        <div style={{ marginTop: 8, fontSize: 11.5, color: 'var(--plm-fg-3)', display: 'flex', justifyContent: 'space-between' }}>
+          <span>过去 6 个月共 {history?.totalLast6Months ?? commits.length} 次演化</span>
+          <span>少 · · · 多</span>
+        </div>
+      </div>
+
+      <div className="plm-history-body">
+        <div className="plm-commits">
+          {commits.map((c) => (
+            <button key={c.hash} className={`plm-commit-row ${selectedHash === c.hash ? 'active' : ''}`} onClick={() => setSelectedHash(c.hash)}>
+              <div style={{ fontSize: 12.2, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.message}</div>
+              <div style={{ fontSize: 11, color: 'var(--plm-fg-3)', marginTop: 2 }}>{c.relativeTime}</div>
+            </button>
+          ))}
+        </div>
+        <div className="plm-diff-pane">
+          {diff && (
+            <>
+              <div style={{ paddingBottom: 8, borderBottom: '1px solid var(--plm-border)', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                <div>
+                  <div style={{ fontWeight: 600 }}>{diff.message}</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--plm-fg-3)', marginTop: 2 }}>{diff.author} · {diff.relativeTime}</div>
+                </div>
+                <span className="plm-tag" style={{ fontFamily: 'var(--plm-mono)', height: 'fit-content' }}>{diff.shortHash}</span>
+              </div>
+              {(diff.files || []).map((f) => (
+                <div key={f.path} className="plm-diff-card">
+                  <div className="plm-diff-head">
+                    <span style={{ cursor: 'pointer' }} onClick={() => onOpenFile?.(f.path)}>{f.path}</span>
+                    <span>
+                      <span style={{ color: 'var(--plm-success)', marginRight: 8 }}>+{f.additions}</span>
+                      <span style={{ color: 'var(--plm-danger)' }}>-{f.deletions}</span>
+                    </span>
+                  </div>
+                  <div>
+                    {f.lines.slice(0, 200).map((ln, idx) => (
+                      <div key={idx} className={`plm-diff-line ${ln.type}`}>
+                        {ln.type === 'hunk' ? (
+                          <span>{ln.text}</span>
+                        ) : (
+                          <>
+                            <span className="plm-ln">{ln.oldNum ?? ''}</span>
+                            <span className="plm-ln">{ln.newNum ?? ''}</span>
+                            <span style={{ width: 14, textAlign: 'center', flexShrink: 0 }}>
+                              {ln.type === 'add' ? '+' : ln.type === 'del' ? '-' : ' '}
+                            </span>
+                            <span>{ln.text}</span>
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function renderInlineMd(text) {
+  const parts = [];
+  const regex = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+  let last = 0;
+  let m;
+  let k = 0;
+  while ((m = regex.exec(text)) !== null) {
+    if (m.index > last) parts.push(text.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith('`')) parts.push(<code key={k++}>{tok.slice(1, -1)}</code>);
+    else if (tok.startsWith('**')) parts.push(<strong key={k++}>{tok.slice(2, -2)}</strong>);
+    last = m.index + tok.length;
+  }
+  if (last < text.length) parts.push(text.slice(last));
+  return parts;
+}
+
+function SimpleMarkdownPreview({ text }) {
+  const blocks = useMemo(() => {
+    let raw = String(text || '');
+    let frontmatter = '';
+    const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
+    if (fmMatch) {
+      frontmatter = fmMatch[1].trim();
+      raw = raw.slice(fmMatch[0].length);
+    }
+
+    const lines = raw.split(/\r?\n/);
+    const out = [];
+    if (frontmatter) out.push({ type: 'fm', text: frontmatter });
+
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.trim().startsWith('```')) {
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        i++;
+        out.push({ type: 'code', text: codeLines.join('\n') });
+        continue;
+      }
+      if (!line.trim()) {
+        i++;
+        continue;
+      }
+      const h = line.match(/^(#{1,3})\s+(.*)$/);
+      if (h) {
+        out.push({ type: `h${h[1].length}`, text: h[2] });
+        i++;
+        continue;
+      }
+      if (line.trim().startsWith('> ')) {
+        const qLines = [];
+        while (i < lines.length && lines[i].trim().startsWith('> ')) {
+          qLines.push(lines[i].trim().slice(2));
+          i++;
+        }
+        out.push({ type: 'quote', text: qLines.join('\n') });
+        continue;
+      }
+      if (/^\s*[-*]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+          items.push(lines[i].replace(/^\s*[-*]\s+/, ''));
+          i++;
+        }
+        out.push({ type: 'ul', items });
+        continue;
+      }
+      const pLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !/^(#{1,3})\s+/.test(lines[i]) &&
+        !lines[i].trim().startsWith('```') &&
+        !lines[i].trim().startsWith('> ') &&
+        !/^\s*[-*]\s+/.test(lines[i])
+      ) {
+        pLines.push(lines[i]);
+        i++;
+      }
+      out.push({ type: 'p', text: pLines.join(' ') });
+    }
+    return out;
+  }, [text]);
+
+  return (
+    <div className="plm-md-preview">
+      {blocks.map((b, idx) => {
+        if (b.type === 'fm') return <div key={idx} className="plm-fm-box">{b.text}</div>;
+        if (b.type === 'h1') return <h1 key={idx}>{renderInlineMd(b.text)}</h1>;
+        if (b.type === 'h2') return <h2 key={idx}>{renderInlineMd(b.text)}</h2>;
+        if (b.type === 'h3') return <h3 key={idx}>{renderInlineMd(b.text)}</h3>;
+        if (b.type === 'code') return <pre key={idx}><code>{b.text}</code></pre>;
+        if (b.type === 'quote') return <blockquote key={idx}>{renderInlineMd(b.text)}</blockquote>;
+        if (b.type === 'ul') return <ul key={idx}>{b.items.map((it, j) => <li key={j}>{renderInlineMd(it)}</li>)}</ul>;
+        return <p key={idx}>{renderInlineMd(b.text)}</p>;
+      })}
+    </div>
+  );
+}
+
+export default function MemoryCenter() {
+  const [status, setStatus] = useState(null);
+  const [mode, setMode] = useState('graph'); // graph | files | facts | recall
+  const [files, setFiles] = useState([]);
+  const [graph, setGraph] = useState({ nodes: [], edges: [] });
+  const [history, setHistory] = useState({ commits: [], heatmap: { cells: [] } });
+  const [facts, setFacts] = useState([]);
+  const [dreams, setDreams] = useState([]);
+  const [error, setError] = useState('');
+
+  // 文件编辑状态
+  const [selectedPath, setSelectedPath] = useState('');
+  const [content, setContent] = useState('');
+  const [savedContent, setSavedContent] = useState('');
+  const [fileFilter, setFileFilter] = useState('');
+  const [fileView, setFileView] = useState('preview'); // preview | edit
+  const [newFileName, setNewFileName] = useState('');
+  const [creatingFile, setCreatingFile] = useState(false);
+
+  // 召回调试状态
+  const [recallQuery, setRecallQuery] = useState('');
+  const [recallRes, setRecallRes] = useState(null);
+
+  // 弹窗：dream | lint | dir
+  const [modal, setModal] = useState('');
+  const [lintReport, setLintReport] = useState(null);
+  const [dirInput, setDirInput] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const loadAll = async () => {
+    setError('');
+    try {
+      const [st, fl, gr, hi, fa, dr] = await Promise.all([
+        palimpsestRpc('status'),
+        palimpsestRpc('memory:list'),
+        palimpsestRpc('memory:graph'),
+        palimpsestRpc('memory:history', { limit: 80 }),
+        palimpsestRpc('facts:list', { status: 'all', limit: 150 }),
+        palimpsestRpc('dream:list'),
+      ]);
+      setStatus(st);
+      setDirInput(st.configuredDir || st.memoryDir || '');
+      setFiles(fl);
+      setGraph(gr);
+      setHistory(hi);
+      setFacts(fa);
+      setDreams(dr);
+      if (!selectedPath && fl.length > 0) {
+        const first = fl.find((f) => f.isMarkdown);
+        if (first) openFile(first.path, false);
+      }
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  const openFile = async (relPath, switchTab = true) => {
+    setSelectedPath(relPath);
+    if (switchTab) setMode('files');
+    try {
+      const data = await palimpsestRpc('memory:read', { path: relPath });
+      setContent(data.raw);
+      setSavedContent(data.raw);
+    } catch {
+      // ignore non-markdown
+    }
+  };
+
+  const pendingDreams = dreams.filter((d) => d.status === 'pending_review');
+
+  return (
+    <div className="plm-root">
+      <header className="plm-header">
+        <div className="plm-title-row">
+          <span className="plm-title">{status?.agentName || 'Palimpsest'} · 记忆中心</span>
+          <span className="plm-meta-pill">
+            {status?.filesCount || 0} 文件 · {status?.factsStats?.active || 0} 有效事实
+          </span>
+        </div>
+
+        <div className="plm-actions">
+          <div className="plm-seg">
+            {[
+              ['graph', '图谱'],
+              ['files', '文件'],
+              ['facts', '时序事实'],
+              ['recall', '召回调试'],
+            ].map(([k, label]) => (
+              <button key={k} className={`plm-seg-btn ${mode === k ? 'active' : ''}`} onClick={() => setMode(k)}>
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <button className={`plm-btn ${pendingDreams.length > 0 ? 'plm-btn-primary' : ''}`} onClick={() => setModal('dream')}>
+            {pendingDreams.length > 0 ? `梦境审核 (${pendingDreams.length})` : '梦境整理'}
+          </button>
+          <button
+            className="plm-btn"
+            onClick={async () => {
+              setModal('lint');
+              setLintReport(await palimpsestRpc('memory:lint'));
+            }}
+          >
+            健康体检
+          </button>
+          <button className="plm-btn" onClick={() => setModal('dir')}>
+            记忆目录
+          </button>
+        </div>
+      </header>
+
+      <div className="plm-body">
+        {error && (
+          <div className="plm-card" style={{ padding: '10px 14px', borderColor: 'var(--plm-danger)', color: 'var(--plm-danger)' }}>
+            {error}
+          </div>
+        )}
+
+        {mode === 'graph' && (
+          <div className="plm-split">
+            <div className="plm-col">
+              <GraphCanvas graph={graph} onOpenFile={(p) => openFile(p, true)} />
+            </div>
+            <div className="plm-col">
+              <HistoryPanel history={history} onRefresh={loadAll} onOpenFile={(p) => openFile(p, true)} />
+            </div>
+          </div>
+        )}
+
+        {mode === 'files' && (
+          <div className="plm-split">
+            <div className="plm-card" style={{ width: 280, flexShrink: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+              <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--plm-border)', display: 'flex', gap: 6 }}>
+                <input
+                  className="plm-input"
+                  style={{ padding: '5px 8px', fontSize: 12.2 }}
+                  placeholder="筛选记忆文件…"
+                  value={fileFilter}
+                  onChange={(e) => setFileFilter(e.target.value)}
+                />
+                <button
+                  className="plm-btn"
+                  style={{ padding: '5px 9px', flexShrink: 0 }}
+                  onClick={() => setCreatingFile((v) => !v)}
+                  title="新建记忆文件"
+                >
+                  +
+                </button>
+              </div>
+              {creatingFile && (
+                <form
+                  style={{ padding: '8px 10px', borderBottom: '1px solid var(--plm-border)', display: 'flex', gap: 6, background: 'var(--plm-subtle)' }}
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    let rel = newFileName.trim().replace(/^\/+/, '');
+                    if (!rel) return;
+                    if (!rel.endsWith('.md')) rel += '.md';
+                    const title = rel.split('/').pop().replace(/\.md$/, '');
+                    const tpl = `---\ndescription: ${title}\n---\n\n# ${title}\n\n`;
+                    setBusy(true);
+                    try {
+                      await palimpsestRpc('memory:write', { path: rel, content: tpl, commitMessage: `memory: 新建 ${rel}` });
+                      setNewFileName('');
+                      setCreatingFile(false);
+                      setFileView('edit');
+                      await loadAll();
+                      await openFile(rel, false);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  <input
+                    className="plm-input"
+                    style={{ padding: '4px 8px', fontSize: 12 }}
+                    placeholder="如 reference/notes.md"
+                    value={newFileName}
+                    onChange={(e) => setNewFileName(e.target.value)}
+                    autoFocus
+                  />
+                  <button className="plm-btn plm-btn-primary" style={{ padding: '4px 9px' }} type="submit" disabled={busy}>
+                    建
+                  </button>
+                </form>
+              )}
+              <div style={{ flex: 1, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                {files
+                  .filter((f) => f.isMarkdown)
+                  .filter((f) => !fileFilter.trim() || f.path.toLowerCase().includes(fileFilter.toLowerCase()) || (f.description || '').toLowerCase().includes(fileFilter.toLowerCase()))
+                  .map((f) => (
+                    <button
+                      key={f.path}
+                      onClick={() => openFile(f.path, false)}
+                      style={{
+                        textAlign: 'left',
+                        border: 'none',
+                        borderRadius: 8,
+                        padding: '8px 10px',
+                        cursor: 'pointer',
+                        background: selectedPath === f.path ? 'var(--plm-subtle)' : 'transparent',
+                        color: 'var(--plm-fg)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                        <span style={{ fontFamily: 'var(--plm-mono)', fontSize: 12.2, fontWeight: selectedPath === f.path ? 600 : 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {f.path}
+                        </span>
+                        {f.tier === 'core' && <span className="plm-tag" style={{ fontSize: 10, padding: '0 5px' }}>核心</span>}
+                      </div>
+                      {f.description && (
+                        <div style={{ fontSize: 11.2, color: 'var(--plm-fg-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 2 }}>
+                          {f.description}
+                        </div>
+                      )}
+                    </button>
+                  ))}
+              </div>
+            </div>
+
+            <div className="plm-card" style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+              <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--plm-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                <span style={{ fontFamily: 'var(--plm-mono)', fontWeight: 600 }}>{selectedPath || '未选择文件'}</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <div className="plm-seg">
+                    <button className={`plm-seg-btn ${fileView === 'preview' ? 'active' : ''}`} onClick={() => setFileView('preview')}>
+                      阅读
+                    </button>
+                    <button className={`plm-seg-btn ${fileView === 'edit' ? 'active' : ''}`} onClick={() => setFileView('edit')}>
+                      编辑
+                    </button>
+                  </div>
+                  {fileView === 'edit' && (
+                    <button
+                      className="plm-btn plm-btn-primary"
+                      disabled={content === savedContent || busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await palimpsestRpc('memory:write', { path: selectedPath, content, commitMessage: `memory: 更新 ${selectedPath}` });
+                          setSavedContent(content);
+                          await loadAll();
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      {busy ? '保存中…' : '保存并提交'}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {fileView === 'preview' ? (
+                <SimpleMarkdownPreview text={content} />
+              ) : (
+                <textarea
+                  className="plm-textarea"
+                  style={{ flex: 1, border: 'none', borderRadius: 0, padding: 16 }}
+                  value={content}
+                  onChange={(e) => setContent(e.target.value)}
+                />
+              )}
+            </div>
+          </div>
+        )}
+
+        {mode === 'facts' && (
+          <div className="plm-card" style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontWeight: 600 }}>双时态事实演进（有效与已取代历史）</span>
+              <button
+                className="plm-btn"
+                onClick={async () => {
+                  await palimpsestRpc('facts:extractHeuristic');
+                  loadAll();
+                }}
+              >
+                从 Markdown 补充扫描
+              </button>
+            </div>
+            {facts.length === 0 ? (
+              <div style={{ color: 'var(--plm-fg-3)', padding: 24, textAlign: 'center' }}>暂无记录的时序事实。</div>
+            ) : (
+              facts.map((f) => (
+                <div
+                  key={f.id}
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 9,
+                    border: '1px solid var(--plm-border)',
+                    background: f.status === 'superseded' ? 'transparent' : 'var(--plm-subtle)',
+                    opacity: f.status === 'superseded' ? 0.65 : 1,
+                  }}
+                >
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <span className={`plm-tag ${f.status === 'active' ? 'plm-tag-ok' : 'plm-tag-warn'}`}>
+                      {f.status === 'active' ? '当前有效' : '已被取代'}
+                    </span>
+                    <strong>{f.subject}</strong>
+                    <span style={{ color: 'var(--plm-fg-3)' }}>·</span>
+                    <span>{f.predicate}</span>
+                  </div>
+                  <div style={{ marginTop: 6, textDecoration: f.status === 'superseded' ? 'line-through' : 'none' }}>{f.object}</div>
+                  <div style={{ marginTop: 5, fontSize: 11.5, color: 'var(--plm-fg-3)', display: 'flex', gap: 12 }}>
+                    <span>{f.valid_from || f.recorded_at?.slice(0, 10)}{f.valid_to ? ` → ${f.valid_to}` : ' → 至今'}</span>
+                    <span style={{ cursor: 'pointer', color: 'var(--plm-primary)', fontFamily: 'var(--plm-mono)' }} onClick={() => openFile(f.source_path, true)}>
+                      出处：{f.source_path}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {mode === 'recall' && (
+          <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <form
+              className="plm-card"
+              style={{ padding: 12, display: 'flex', gap: 10 }}
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!recallQuery.trim()) return;
+                setRecallRes(await palimpsestRpc('memory:search', { query: recallQuery, topK: 8 }));
+              }}
+            >
+              <input
+                className="plm-input"
+                placeholder="输入问题，检验 FTS5 trigram + 向量 + HippoRAG 2 图谱扩散的真实召回打分…"
+                value={recallQuery}
+                onChange={(e) => setRecallQuery(e.target.value)}
+              />
+              <button className="plm-btn plm-btn-primary" type="submit">检索</button>
+            </form>
+
+            <div className="plm-card" style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {!recallRes && <div style={{ color: 'var(--plm-fg-3)', textAlign: 'center', padding: 32 }}>输入任意关键词或问题查看三路混合检索与图谱扩散路径。</div>}
+              {recallRes && (
+                <>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <span className="plm-tag plm-tag-info">耗时 {recallRes.debug?.elapsedMs} ms</span>
+                    <span className="plm-tag">命中 {recallRes.results?.length || 0} 条</span>
+                  </div>
+                  {(recallRes.results || []).map((r, idx) => (
+                    <div key={idx} style={{ padding: 12, borderRadius: 10, border: '1px solid var(--plm-border)', background: 'var(--plm-subtle)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <strong style={{ fontFamily: 'var(--plm-mono)', fontSize: 12.5 }}>
+                          #{idx + 1} {r.path} (L{r.lineStart}-L{r.lineEnd})
+                        </strong>
+                        <button className="plm-btn" style={{ padding: '3px 9px' }} onClick={() => openFile(r.path, true)}>打开</button>
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
+                        <span className="plm-tag">RRF {r.rrfScore.toFixed(4)}</span>
+                        <span className="plm-tag">FTS5 {r.ftsRank ? `#${r.ftsRank}` : '—'}</span>
+                        <span className="plm-tag">向量 {r.vecRank ? `#${r.vecRank}` : '—'}</span>
+                        <span className="plm-tag">PPR {r.pprRank ? `#${r.pprRank}` : '—'}</span>
+                        {r.pprPath && <span className="plm-tag plm-tag-info">扩散路径：{r.pprPath}</span>}
+                      </div>
+                      <pre style={{ margin: '8px 0 0', padding: 10, borderRadius: 8, background: 'var(--plm-canvas)', fontSize: 12, whiteSpace: 'pre-wrap', fontFamily: 'var(--plm-mono)' }}>
+                        {r.snippet}
+                      </pre>
+                    </div>
+                  ))}
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 弹窗：梦境 PR 审核 / 健康体检 / 切换记忆目录 */}
+      {modal && (
+        <div className="plm-modal-backdrop" onClick={() => setModal('')}>
+          <div className="plm-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="plm-modal-head">
+              <strong style={{ fontSize: 15 }}>
+                {modal === 'dream' ? '本地梦境整理与 PR 审核' : modal === 'lint' ? '记忆库健康体检' : '选择本地记忆目录'}
+              </strong>
+              <button className="plm-btn plm-btn-ghost" onClick={() => setModal('')}>关闭</button>
+            </div>
+            <div className="plm-modal-body">
+              {modal === 'dream' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ color: 'var(--plm-fg-2)', fontSize: 12.5 }}>在隔离 Git Worktree 分支完成整理，审阅 Diff 后一键合并</span>
+                    <button
+                      className="plm-btn plm-btn-primary"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await palimpsestRpc('dream:run', { forceLintOnly: true, mergePolicy: 'review' });
+                          await loadAll();
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      {busy ? '整理中…' : '运行一次离线规范梦境'}
+                    </button>
+                  </div>
+                  {dreams.length === 0 && <div style={{ color: 'var(--plm-fg-3)', padding: 16 }}>暂无梦境记录。</div>}
+                  {dreams.map((d) => (
+                    <div key={d.id} className="plm-card" style={{ padding: 12 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span><strong>{d.summary || d.id}</strong> <span className="plm-tag">{d.status}</span></span>
+                        {d.status === 'pending_review' && (
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button className="plm-btn plm-btn-danger" onClick={async () => { await palimpsestRpc('dream:reject', { runId: d.id }); loadAll(); }}>驳回</button>
+                            <button className="plm-btn plm-btn-primary" onClick={async () => { await palimpsestRpc('dream:approve', { runId: d.id }); loadAll(); }}>批准合并</button>
+                          </div>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--plm-fg-3)', marginTop: 4 }}>
+                        分支 {d.branch} · {d.files?.length || 0} 文件变更
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {modal === 'lint' && lintReport && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong>健康评分：{lintReport.score} / 100</strong>
+                    {lintReport.issues.some((i) => i.fixable) && (
+                      <button
+                        className="plm-btn plm-btn-primary"
+                        onClick={async () => {
+                          const res = await palimpsestRpc('memory:autoFixLint');
+                          setLintReport(res.after);
+                          loadAll();
+                        }}
+                      >
+                        一键修复可自动修复项
+                      </button>
+                    )}
+                  </div>
+                  {lintReport.issues.length === 0 ? (
+                    <div style={{ color: 'var(--plm-success)' }}>全部文件符合 MemFS v2 规范。</div>
+                  ) : (
+                    lintReport.issues.map((iss) => (
+                      <div key={iss.id} style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--plm-subtle)', fontSize: 12.5 }}>
+                        {iss.message}
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {modal === 'dir' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
+                    输入本地记忆目录路径（自动兼容包含 <code>MEMORY.md</code> 或 <code>memfs/&lt;id&gt;/memory/</code> 的目录，原地无损挂载）。
+                  </div>
+                  <input className="plm-input" value={dirInput} onChange={(e) => setDirInput(e.target.value)} placeholder="例如 ~/.palimpsest/memory" />
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                    <button
+                      className="plm-btn plm-btn-primary"
+                      disabled={busy || !dirInput.trim()}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await palimpsestRpc('memory:switchDir', { path: dirInput.trim() });
+                          setModal('');
+                          await loadAll();
+                        } catch (err) {
+                          setError(err.message);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                    >
+                      {busy ? '切换中…' : '无损挂载此目录'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

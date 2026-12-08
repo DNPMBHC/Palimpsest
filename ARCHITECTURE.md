@@ -1,58 +1,42 @@
-# Palimpsest 四层混合记忆内核架构（ARCHITECTURE）
+# Palimpsest 技术架构（DeepSeek Harness 原生插件版）
 
-## 设计第一性原理
+## 1. 架构定位
 
-传统 AI 记忆系统长期受困于两难：
-- **纯向量库（RAG）**：把知识切碎塞进黑盒向量数据库，无法审计、无法手动修订、丢弃文档层次与跨文件关系、无法处理时间线上的事实冲突。
-- **纯文件系统（MemFS + 手动 grep）**：人类可读、Git 可版本化，但每次对话都只能靠模型多轮盲目调用 `grep`/`read` 翻找，延迟高、Token 贵，且无法跨文件做多跳联想。
+Palimpsest 采用 **Host + Client 双面插件架构**（符合 DeepSeek Harness `0.2.2+` 的 `dsh.bundle` 与 `dsh.client` 规范），不重复造壳，直接将四层混合记忆引擎注入 DeepSeek Harness 的 Cordis 宿主与浏览器客户端。
 
-**Palimpsest** 通过 **单一事实真相（Markdown + Git）+ 可随时重建的派生索引（SQLite FTS5 / 向量 / 图谱 / 双时态事实）+ 本地隔离沙箱梦境引擎（Git Worktree）**，同时取得两者的全部优势。
-
----
-
-## 四层引擎协作关系
-
-```mermaid
-flowchart TD
-    MD["L1: MemFS v2 Markdown + Git\n(唯一事实来源 Source of Truth)"]
-    IDX["L2: node:sqlite 派生加速索引\nFTS5 trigram + Vector + HippoRAG 2 PPR"]
-    FACTS["L3: 双时态事实层\nvalid_from / valid_to / superseded_by / provenance"]
-    DREAM["L4: 本地梦境引擎\nGit Worktree 沙箱 + A-MEM 双向链接 + PR Diff 审核"]
-    LOOP["AgentLoop 状态机\n流式推理 / 指数退避重试 / 审批门控 / 自动压缩"]
-
-    MD -->|增量同步| IDX
-    MD -->|启发式抽取 / 梦境提炼| FACTS
-    IDX -->|每轮 <30ms RRF 主动预取| LOOP
-    FACTS -->|当前有效事实注入| LOOP
-    MD -->|Prompt Cache 友好稳定前缀| LOOP
-    LOOP -->|每 N 轮 / 压缩 / 定时 / 手动| DREAM
-    DREAM -->|隔离分支修改 & 生成 PR Diff| MD
-    DREAM -->|批准合并后演化事实| FACTS
+```text
+DeepSeek Harness Host (Node 24 / Cordis)
+├── lib/index.js  <-- plugin/host/index.mjs + core/memory/* (零外部运行时依赖)
+│   ├── ctx.systemPrompt.section('palimpsest:core-memory')   # 冻结核心记忆 + 外部索引树（锁定 Prefix Cache）
+│   ├── ctx.on('session/event') -> ctx.systemPrompt.context  # 每轮用户消息自动三路混合预取 + 双时态事实
+│   ├── ctx.tools.register(...)                              # 7 个原生记忆工具（支持 Native / PTC / 并行只读）
+│   ├── ctx.connection.rpc.intercept('/api', 'palimpsest/invoke')  # Desktop IPC & Web 通用传输无关 RPC
+│   └── ctx.connection.fetch.register('/api/palimpsest/rpc')       # 受鉴权保护的 HTTP Fetch 通道
+│
+DeepSeek Harness Client (Browser / Electron Renderer)
+└── lib/client.js <-- plugin/client/* (window.__ModuleLoader__.load, 仅共享 react)
+    ├── ctx.locale.register('palimpsest', { zh, en })
+    ├── ctx.slots.register({ name: 'sidebar.panellist', id: 'palimpsest-memory' })
+    └── ctx.slots.register({ name: 'main', key: 'palimpsest-memory' }, MemoryCenter)
 ```
 
----
+## 2. 四层混合记忆内核（`core/memory/`）
 
-## 核心技术细节
+1. **L1 · `fs-repo.mjs`（MemFS v2 Git 仓）**：
+   - 管理本地 Markdown 记忆文件、YAML frontmatter 解析与序列化、文档间引用图谱、26 周演化热力图、带行号红绿 Diff、规范体检与自动修复。
+   - `compileFrozenSystemPrefix()` 严格分离静态核心记忆与动态上下文，确保同一会话内 System Prefix 字节级不变，最大化 Prompt Cache 命中率。
+2. **L2 · `hybrid-index.mjs`（三路混合检索）**：
+   - 使用 Node 22+/24 内置 `node:sqlite`，零外部原生编译依赖。
+   - 融合 **FTS5 `trigram`（含 2 字中文降级匹配）** + **CJK Bigram TF-IDF / 可选稠密向量** + **HippoRAG 2 Personalized PageRank（15 次迭代，阻尼系数 0.85）**，通过 Reciprocal Rank Fusion (RRF) 排序并按 Token 预算截断。
+3. **L3 · `temporal-facts.mjs`（双时态事实层）**：
+   - 维护 `(subject, predicate, object, valid_from, valid_to, recorded_at, status, superseded_by, source_path, source_quote)`。
+   - 同主题冲突事实时自动将旧记录置为 `superseded`，支持完整演化链追溯与 JSON 备份恢复。
+4. **L4 · `dream-engine.mjs`（本地 Worktree 梦境引擎）**：
+   - 利用 `git worktree` 在隔离工作树执行离线整理与规范修复，生成待审核 Diff（Pending Dream PR），用户批准后安全合并回主仓并自动刷新索引，驳回则彻底清理沙箱分支。
 
-### L1 · MemFS v2 与 Prompt Cache 友好编译（`core/memory/fs-repo.mjs`）
-- **核心层（Core）**：根目录 `.md` 与 `system/*.md` 直接编译进 System Prompt。
-- **外部层（External）**：子目录按需召回，并在 System Prompt 中注入带 `description` 摘要的目录树。
-- **前缀稳定策略**：`<system_instructions>` + `<core_memory>` + `<memory_index_tree>` + `<available_skills>` 放在前部保持字节稳定以最大化命中 LLM Prefix Cache；每轮变化的 `<active_recall>`、`<active_temporal_facts>`、`<runtime_context>` 放在尾部。
+## 3. 依赖纯净度与打包策略
 
-### L2 · 三路混合召回与 HippoRAG 2 PPR（`core/memory/hybrid-index.mjs`）
-1. **通路 ① 精确词汇（FTS5 `trigram` + BM25）**：原生内置于 `node:sqlite`，支持任意长度 ≥ 3 的中文子串与英文词，并对 2 字中文短词提供自动精确子串回退。
-2. **通路 ② 语义向量（Cosine）**：支持可选外部 Embedding（Ollama / OpenAI）；未配置时自动降级为内置中文字符 Bigram + 英文单词 TF-IDF 稀疏向量，零外部依赖即可获得稳定语义召回。
-3. **通路 ③ HippoRAG 2 个性化 PageRank（PPR）**：
-   - 将所有 Markdown 内部相对链接与目录索引边建图（正向权 1.0，反向权 0.65）；
-   - 以通路 ①② 命中的种子文件归一化分数作为 Teleport 向量，执行 15 轮阻尼迭代（`alpha = 0.85`）；
-   - 将高联想得分的一跳/两跳关联文件一并引入候选池，并记录最强传播路径供 Recall Inspector 可视化验证。
-4. **RRF 融合公式**：
-   $$\text{Score}(c) = \frac{w_{\text{fts}}}{60 + r_{\text{fts}}(c)} + \frac{w_{\text{vec}}}{60 + r_{\text{vec}}(c)} + \frac{w_{\text{ppr}}}{60 + r_{\text{ppr}}(c)} + 0.002 \cdot e^{-\Delta t / 30}$$
-
-### L3 · 双时态事实层（`core/memory/temporal-facts.mjs`）
-每条事实同时记录事件时间（`valid_from` / `valid_to`）与系统时间（`recorded_at`），以及 `source_path` + `source_quote` 出处佐证。同一 `(subject, predicate)` 写入新值时自动将旧值置为 `superseded` 并串联 `superseded_by` 演化链。
-
-### L4 · 本地异步梦境引擎（`core/memory/dream-engine.mjs`）
-每次梦境反思都在独立 `git worktree` 分支 `dream/<id>` 中执行：
-- 主记忆仓库在反思期间**零污染**；
-- `review` 模式（默认）生成带行号红绿 Diff 与待演化事实清单的 Pending Dream PR，经用户在界面点击「批准合并」后以 `--no-ff` 合并回主分支并自动刷新 SQLite 索引；驳回则彻底销毁 worktree 与临时分支。
+- `package.json` **不声明任何 runtime `dependencies`**，确保通过 `dsh plugin add` 安装时耗时 <300ms、无需 `pnpm allowBuilds` 审批。
+- `lib/index.js` 仅导入 Node 标准库（`node:fs`, `node:path`, `node:os`, `node:crypto`, `node:child_process`, `node:sqlite`）。
+- `lib/client.js` 仅 `require` DeepSeek Harness 平台内置的 `react` / `react/jsx-runtime`。
+- 构建脚本 `scripts/build-plugin.mjs` 使用相对路径与 `absWorkingDir`，确保产物与 sourcemap 不包含开发者本机路径。

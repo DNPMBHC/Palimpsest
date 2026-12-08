@@ -1,96 +1,87 @@
-<div align="center">
+# Palimpsest
 
-<img src="./app/public/icon.svg" width="96" height="96" alt="Palimpsest Logo" />
+> **Native 4-Layer Hybrid Long-Term Memory Plugin for DeepSeek Harness (`0.2.2+` / `dsh.bundle`)**
+>
+> **Zero Runtime Dependencies · Prefix-Cache Safe · Local-First · GNU GPL v3.0**
 
-# Palimpsest（重卷 / 叠书）
-
-**Local-First, Memory-First AI Companion & Long-Horizon Learning Agent**
-
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
-[![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-339933.svg)](https://nodejs.org)
-[![macOS Desktop + Web](https://img.shields.io/badge/Platform-macOS%20Electron%20%7C%20Web-7c66f5.svg)](#quick-start)
-
-[English](./README.md) · [简体中文](./README.zh.md) · [Architecture Deep Dive](./ARCHITECTURE.md)
-
-</div>
+[中文文档](./README.zh.md) · [Architecture](./ARCHITECTURE.md)
 
 ---
 
-> *Palimpsest* — a manuscript on which later writing has been superimposed on effaced earlier writing, while preserving recoverable traces of every historical layer.
+## Overview
 
-**Palimpsest** is a 100% open-source, zero-blackbox desktop & web AI agent framework built around an original **Four-Layer Hybrid Memory Kernel**. Your memories live locally as human-readable Markdown files in a Git repository—auditable, diffable, reversible—accelerated by native `node:sqlite` FTS5 `trigram`, HippoRAG 2 Personalized PageRank graph retrieval, bi-temporal fact tracking, and a local Git-worktree Sleep-time Dreaming engine with PR-style Diff review.
+**Palimpsest** plugs a local-first, version-controlled, 4-layer hybrid memory engine directly into **DeepSeek Harness** as a first-class external bundle (`dsh.bundle` + `dsh.client`), inheriting DeepSeek Harness's native desktop/web shell, model routing, tool execution (Native & PTC), and theme tokens:
 
-## Key Capabilities
-
-### 1. Four-Layer Hybrid Memory Kernel (`core/memory/`)
-- **L1 · MemFS v2 Git Repository (`fs-repo.mjs`)**: Markdown + Git as the single source of truth, separated into always-compiled Core Memory and on-demand External Memory trees, with Prompt-Cache-friendly prefix compilation and an automated MemFS Linter & Auto-Fixer.
-- **L2 · Tri-Path Hybrid Retrieval (`hybrid-index.mjs`)**: Zero C++ native build dependencies (uses Node.js built-in `node:sqlite`). Combines:
-  1. **SQLite FTS5 `trigram` + BM25** (full CJK substring & exact keyword matching);
-  2. **Semantic Vector Cosine Similarity** (optional Ollama / OpenAI `/embeddings`, with zero-config built-in CJK Bigram TF-IDF fallback);
-  3. **HippoRAG 2 Personalized PageRank (PPR)** over internal Markdown citation graphs (`[title](relative.md)`), automatically pulling 1-hop / 2-hop associated context files before every turn.
-- **L3 · Bi-Temporal Facts & Provenance (`temporal-facts.mjs`)**: Tracks `valid_from`, `valid_to`, `recorded_at`, `superseded_by`, and `source_quote`. When facts evolve, old facts are preserved as `superseded` in a traceable lineage chain.
-- **L4 · Local Sleep-Time Dreaming (`dream-engine.mjs`)**: Runs 100% locally in an isolated `git worktree` branch using an independently routed dream model. Performs A-MEM bidirectional linking, fact consolidation, and MemFS cleanup—then emits a **Pending Dream PR** with line-numbered red/green diffs for one-click approval or rejection.
-
-### 2. Visual Memory Center
-- **Interactive Memory Graph**: Dot-grid canvas with grouped bounding frames (`HUMAN`, `MEMORY`, `PERSONA`, `REFERENCE`, `PROJECTS`, `ARCHIVE`, `SKILLS`), citation edge highlighting, size-proportional nodes, and pan/zoom controls.
-- **6-Month Evolution Heatmap & Diff Timeline**: 26-week purple commit heatmap, vertical timeline, and side-by-side line-numbered red/green diff viewer.
-- **Temporal Facts & Recall Inspector**: Inspect fact lineage chains and run live hybrid-recall queries to inspect FTS5, Vector, HippoRAG 2 PPR scores, and graph propagation paths.
-
-### 3. Production-Grade Agent Runtime & Ecosystem
-- **Resilient `AgentLoop`**: Full JSONL event persistence, streaming reasoning + content parser, bounded exponential-backoff retries (`429 / 5xx / EOF`), 3-tier tool approval gate (`auto / ask / readonly`), turn queueing, and automatic context compaction.
-- **Multi-Provider Routing**: DeepSeek, OpenAI-compatible gateways, auto-discovered local Ollama (`11434`) & LM Studio (`1234`), separate Chat / Dream / Embedding routes, and one-click latency benchmark.
-- **Native MCP Manager**: Direct `@modelcontextprotocol/sdk` pool supporting `stdio` & Streamable HTTP / SSE, per-server enable toggles, `${secret:KEY}` Vault interpolation, JSON Schema viewer, and an inline Tool Test Runner.
-- **Native Skills (`SKILL.md`) & Local Cron**: Multi-directory skill scanning, visual editor, `/skill` slash invocation, and persistent local Cron schedules.
-- **Native macOS Experience**: Electron sidebar vibrancy (`vibrancy: "sidebar"`), opaque fullscreen fallback, `acceptFirstMouse`, native macOS menu shortcuts, hide-on-close background preservation, and active-task quit protection.
+- **L1 — MemFS v2 Git Repository**: Human-readable local Markdown memory files with YAML frontmatter, directory indices (`MEMORY.md`), automatic Git versioning, and a **byte-frozen system prompt prefix** registered via `ctx.systemPrompt.section()` to preserve high LLM Prompt Cache hit rates. Supports mounting existing local MemFS repositories non-destructively.
+- **L2 — Tri-Path Hybrid Recall Engine**: Powered by Node 22+/24 built-in `node:sqlite` (zero native C++ build steps), combining **SQLite FTS5 `trigram` search + semantic vector scoring + HippoRAG 2 Personalized PageRank (PPR) multi-hop graph association** with RRF fusion, automatically injected per turn via `ctx.systemPrompt.context()`.
+- **L3 — Bi-Temporal Structured Facts**: Tracks both valid time (`valid_from` / `valid_to`) and transaction time (`recorded_at`) with file citations and quotes. Conflicting updates supersede previous facts rather than overwriting history, preserving complete lineage chains.
+- **L4 — Local Git Worktree Dream Engine (Sleep-time Compute)**: Runs memory linting and consolidation inside an isolated Git Worktree sandbox and outputs reviewable **Pending Dream PR red/green diffs** for human approval before atomic merge.
+- **Native Memory Center UI**: Registered into DeepSeek Harness's sidebar (`sidebar.panellist`) and main panel (`main`) using neutral `--dsw-*` host design tokens (light & dark themes), featuring an interactive dot-grid graph, 6-month activity heatmap + line-numbered Git diff viewer, Markdown reader/editor, bi-temporal facts timeline, tri-path recall inspector, dream PR reviewer, linter, and directory mounter.
 
 ---
 
-## Quick Start
+## Installation (DeepSeek Harness 0.2.2+)
 
-### Prerequisites
-- **Node.js >= 22.13** (Node 24+ recommended for built-in `node:sqlite` + FTS5 `trigram`)
-- **Git**
+### Option 1: Via `dsh` CLI (Recommended)
 
-### Install & Run
+```bash
+# macOS desktop app bundled CLI (or simply `dsh` if already on your PATH)
+DSH="/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
+
+# Install into the Desktop profile (restart DeepSeek Harness to open "Memory" from the sidebar)
+"$DSH" plugin --profile desktop add github:DNPMBHC/Palimpsest
+
+# Or install from a local clone
+"$DSH" plugin --profile desktop add file:/path/to/Palimpsest
+```
+
+### Option 2: Via DeepSeek Harness Plugins UI
+
+Open **DeepSeek Harness → Plugins** and install:
+
+```text
+github:DNPMBHC/Palimpsest
+```
+
+---
+
+## Native Agent Tools (7 Tools)
+
+Once enabled, DeepSeek Harness agents automatically gain access to:
+
+- `palimpsest_memory_search` *(parallel-safe)* — Tri-path hybrid recall (FTS5 trigram + vector + HippoRAG 2 PPR)
+- `palimpsest_memory_read` *(parallel-safe)* — Line-range Markdown memory file reader
+- `palimpsest_memory_write` — Create/update memory file with automatic Git commit & index sync
+- `palimpsest_memory_edit` — Targeted snippet replacement with automatic Git commit
+- `palimpsest_memory_lint` *(parallel-safe)* — MemFS v2 health check (frontmatter, oversized files, broken links, missing indices)
+- `palimpsest_record_fact` — Upsert/evolve a bi-temporal structured fact with provenance and superseding lineage
+- `palimpsest_trigger_dream` — Trigger a sandboxed Git Worktree consolidation run and emit a reviewable diff
+
+---
+
+## Development & Auto-Reload Workflow
 
 ```bash
 git clone https://github.com/DNPMBHC/Palimpsest.git
 cd Palimpsest
 npm install
-```
 
-#### Web Mode (Auto-restarting backend + Vite HMR)
-```bash
-npm run dev:web
-```
-Or build and serve statically on `http://127.0.0.1:4318`:
-```bash
-npm run build:ui
-npm run serve
-```
+# Build host & client bundles (lib/index.js + lib/client.js)
+npm run build
 
-#### macOS Desktop Mode (Vite HMR + Auto-restarting Electron Main Process)
-```bash
+# Watch mode: auto-rebuilds lib/ in ~30ms on source edits
+npm run watch
+
+# Standalone local preview with live rebuild watcher (http://127.0.0.1:4320)
 npm run dev
-```
 
-#### Package macOS `.app` & `.dmg`
-```bash
-npm run build:mac
-```
-
-#### Run Tests & Security Audit
-```bash
+# Run tests (memory kernel + DSH plugin contract) & security audit
 npm test
 npm run audit:security
 ```
 
 ---
 
-## Mounting an Existing Local MemFS v2 Repository
-
-Palimpsest is 100% compatible with MemFS v2 Markdown + Git memory trees. On first launch (or in **Settings → Mount Existing MemFS Directory**), point Palimpsest to your existing data folder containing `MEMORY.md` or `memfs/<agentId>/memory/` to mount it non-destructively while leaving all personal data strictly local.
-
 ## License
 
-[GNU GPL v3.0](./LICENSE) — see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for dependency attributions.
+Licensed under **GNU General Public License v3.0 (`GPL-3.0-only`)**. See [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).

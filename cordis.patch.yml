@@ -1,0 +1,9 @@
+- insert:
+    - id: palimpsest
+      name: palimpsest
+      config:
+        memoryDir: ''
+        autoPrefetch: true
+        prefetchTopK: 5
+        dreamMode: review
+        dreamAutoStepInterval: 12

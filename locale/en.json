@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Palimpsest · Long-Horizon Memory",
+    "description": "Four-layer hybrid memory plugin: Git-backed MemFS v2, SQLite FTS5 + HippoRAG 2 PPR active recall, bi-temporal facts, and local Worktree dreaming with PR diff review."
+  }
+}
