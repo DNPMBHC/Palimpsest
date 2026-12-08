@@ -106,6 +106,30 @@ export class MemoryBodyManager {
     this.instances = new Map();
     // 每个会话最近一次三路混合预取详情: sessionId -> { bodyId, bodyName, query, text, elapsedMs, results, facts, at }
     this.lastRecallBySession = new Map();
+    // 每个记忆 AI 最近一次活跃调用事件（供 3D 记忆星辰空间呈现克制调用光粒动效）
+    this.lastActivityByBody = new Map();
+  }
+
+  recordActivity(bodyId, { paths = [], kind = 'recall', query = '' } = {}) {
+    if (!bodyId) return;
+    const cleanPaths = [...new Set((paths || []).filter(Boolean))];
+    if (!cleanPaths.length) return;
+    this.lastActivityByBody.set(bodyId, {
+      bodyId,
+      kind, // recall | search | read | write
+      query: String(query || '').slice(0, 120),
+      paths: cleanPaths.slice(0, 16),
+      at: Date.now(),
+    });
+  }
+
+  getRecentActivity(bodyId, { maxAgeMs = 10 * 60 * 1000 } = {}) {
+    const id = bodyId || this.config.defaultBodyId;
+    if (!id) return null;
+    const act = this.lastActivityByBody.get(id);
+    if (!act) return null;
+    if (Date.now() - act.at > maxAgeMs) return null;
+    return act;
   }
 
   _loadOrMigrateRegistry(options = {}) {
@@ -687,6 +711,13 @@ export class MemoryBodyManager {
       facts: activeFacts,
       at: Date.now(),
     });
+    const recalledPaths = [
+      ...searchRes.results.map((r) => r.path),
+      ...activeFacts.map((f) => f.source_path),
+    ].filter(Boolean);
+    if (recalledPaths.length > 0) {
+      this.recordActivity(inst.meta.id, { paths: recalledPaths, kind: 'recall', query: q });
+    }
     return combined;
   }
 

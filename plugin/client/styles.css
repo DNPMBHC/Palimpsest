@@ -435,6 +435,75 @@ body[data-ds-dark-theme] .plm-dsh-popover,
   perspective: 1200px;
 }
 
+/* Three.js 真 3D 黑白灰星辰空间容器（暗夜宇宙 / 白昼瑞士天文台双主题） */
+.plm-space3d-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border-radius: 14px;
+  box-shadow: inset 0 0 0 1px var(--plm-hairline);
+  overflow: hidden;
+  user-select: none;
+}
+
+.plm-space3d-wrap.is-dark {
+  background: radial-gradient(ellipse at 50% 42%, #141923 0%, #0b0d12 58%, #06070a 100%);
+}
+
+.plm-space3d-wrap.is-light {
+  background: radial-gradient(ellipse at 50% 42%, #ffffff 0%, #f5f7fa 62%, #eceff4 100%);
+}
+
+.plm-space3d-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.plm-space3d-canvas canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+  outline: none;
+}
+
+.plm-3d-label-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.plm-3d-label {
+  position: absolute;
+  top: 0;
+  left: 0;
+  font-family: var(--plm-mono);
+  font-size: 10.5px;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  color: var(--plm-fg-2);
+  white-space: nowrap;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--plm-bg) 52%, transparent);
+  opacity: 0;
+  will-change: transform, opacity;
+  transition: color 140ms ease, background 140ms ease;
+}
+
+.plm-3d-label.is-core {
+  color: var(--plm-fg);
+  font-weight: 500;
+}
+
+.plm-3d-label.is-active {
+  color: var(--plm-primary);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--plm-elevated) 84%, transparent);
+}
+
 .plm-graph-stage {
   width: 100%;
   height: 100%;

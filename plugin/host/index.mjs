@@ -172,6 +172,10 @@ export class PalimpsestRuntime {
         const inst = await this.resolveBody(bodyId);
         return inst.repo.getGraphData();
       }
+      case 'memory:activity': {
+        const inst = await this.resolveBody(bodyId);
+        return this.manager.getRecentActivity(inst.meta.id) || { bodyId: inst.meta.id, paths: [], kind: 'idle', at: 0 };
+      }
       case 'memory:history': {
         const inst = await this.resolveBody(bodyId);
         return inst.repo.getHistory({ limit: params.limit || 80 });
@@ -210,10 +214,18 @@ export class PalimpsestRuntime {
       }
       case 'memory:search': {
         const inst = await this.resolveBody(bodyId);
-        return inst.index.search(params.query, {
+        const res = await inst.index.search(params.query, {
           topK: params.topK || 8,
           tokenBudget: params.tokenBudget ?? 2400,
         });
+        if (res.results?.length > 0) {
+          this.manager.recordActivity(inst.meta.id, {
+            paths: res.results.map((r) => r.path),
+            kind: 'search',
+            query: params.query,
+          });
+        }
+        return res;
       }
       case 'memory:rebuildIndex': {
         const inst = await this.resolveBody(bodyId);
@@ -667,6 +679,13 @@ export function apply(ctx, config = {}) {
           async execute(args, exec) {
             const inst = await requireBody(exec);
             const res = await inst.index.search(args.query, { topK: args.top_k || 6 });
+            if (res.results?.length > 0) {
+              runtime.manager.recordActivity(inst.meta.id, {
+                paths: res.results.map((r) => r.path),
+                kind: 'search',
+                query: args.query,
+              });
+            }
             const formatted =
               res.results.length === 0
                 ? '未检索到匹配记忆。'
@@ -701,6 +720,7 @@ export function apply(ctx, config = {}) {
           async execute(args, exec) {
             const inst = await requireBody(exec);
             const f = inst.repo.readFile(args.path, { startLine: args.start_line, endLine: args.end_line });
+            runtime.manager.recordActivity(inst.meta.id, { paths: [f.path], kind: 'read' });
             return { bodyId: inst.meta.id, path: f.path, lines: f.lines, content: f.slice };
           },
         }),
@@ -727,6 +747,7 @@ export function apply(ctx, config = {}) {
             return inst.repo.withWriteLock(async () => {
               const res = inst.repo.writeFile(args.path, args.content, { commitMessage: args.commit_message });
               await inst.index.syncFromRepo(inst.repo);
+              runtime.manager.recordActivity(inst.meta.id, { paths: [res.path], kind: 'write' });
               return { bodyId: inst.meta.id, bodyName: inst.meta.name, path: res.path, commitHash: res.commitHash };
             });
           },

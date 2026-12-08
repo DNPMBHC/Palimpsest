@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { palimpsestRpc } from './rpc.js';
 import ImportWizardModal from './ImportWizardModal.jsx';
+import MemorySpace3D from './MemorySpace3D.jsx';
 import {
   getActiveCenterBodyId,
   refreshBodies,
@@ -223,8 +224,8 @@ function computeGraphLayout(nodes = [], fileMetaMap = new Map(), spatial = true)
   };
 }
 
-function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [], onOpenFile }) {
-  const [viewMode, setViewMode] = useState('spatial'); // spatial (2.5D) | flat (2D)
+function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [], onOpenFile, onSwitchTo3D }) {
+  const [viewMode, setViewMode] = useState('flat'); // flat (2D 平面蓝图) | spatial (2.5D)
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [tilt, setTilt] = useState({ rx: 0, ry: 0 });
@@ -667,17 +668,16 @@ function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [],
 
       {/* 右下角毛玻璃视角 & 缩放控制胶囊 */}
       <div className="plm-zoom-stack">
-        <button
-          type="button"
-          className="plm-zoom-btn is-mode"
-          onClick={() => {
-            setViewMode((m) => (m === 'spatial' ? 'flat' : 'spatial'));
-            setTilt({ rx: 0, ry: 0 });
-          }}
-          title={spatial ? '切换为 2D 平面蓝图视图' : '切换为 2.5D 叠书立体视图'}
-        >
-          {spatial ? '2.5D' : '2D'}
-        </button>
+        {onSwitchTo3D && (
+          <button
+            type="button"
+            className="plm-zoom-btn is-mode"
+            onClick={() => onSwitchTo3D()}
+            title="切换回 3D 星辰空间视图"
+          >
+            2D
+          </button>
+        )}
         <button className="plm-zoom-btn" onClick={() => setZoom((z) => Math.min(2.6, +(z * 1.2).toFixed(2)))} title="放大">+</button>
         <button className="plm-zoom-btn" onClick={() => setZoom((z) => Math.max(0.45, +(z / 1.2).toFixed(2)))} title="缩小">−</button>
         <button className="plm-zoom-btn" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); setTilt({ rx: 0, ry: 0 }); }} title="重置视野">⌖</button>
@@ -1143,10 +1143,12 @@ export default function MemoryCenter() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  // 页头记忆 AI 下拉切换器 & 演化提交联动高亮路径
+  // 页头记忆 AI 下拉切换器 & 3D 星辰空间 / 2D 蓝图切换 + 实时调用活动信号
   const switcherRef = useRef(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [spaceView, setSpaceView] = useState('3d'); // 3d | 2d
   const [activeCommitPaths, setActiveCommitPaths] = useState([]);
+  const [recentActivity, setRecentActivity] = useState({ paths: [], kind: 'idle', at: 0 });
 
   // 文件编辑状态
   const [selectedPath, setSelectedPath] = useState('');
@@ -1264,8 +1266,29 @@ export default function MemoryCenter() {
     setSelectedPath('');
     setRecallRes(null);
     setActiveCommitPaths([]);
+    setRecentActivity({ paths: [], kind: 'idle', at: 0 });
     loadAll(activeBodyId);
   }, [activeBodyId]);
+
+  // 实时感知当前记忆 AI 最近被对话调用/检索/写入的记忆节点（驱动 3D 星辰空间克制动效）
+  useEffect(() => {
+    if (!activeBodyId || mode !== 'graph') return undefined;
+    let alive = true;
+    const pull = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      palimpsestRpc('memory:activity', { bodyId: activeBodyId })
+        .then((act) => {
+          if (alive && act) setRecentActivity(act);
+        })
+        .catch(() => {});
+    };
+    pull();
+    const timer = setInterval(pull, 3500);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [activeBodyId, mode]);
 
   const openFile = async (relPath, switchTab = true, bid = activeBodyId) => {
     setSelectedPath(relPath);
@@ -1431,13 +1454,27 @@ export default function MemoryCenter() {
             {mode === 'graph' && (
               <div className="plm-overview-grid">
                 <div className="plm-pane">
-                  <GraphCanvas
-                    graph={graph}
-                    files={files}
-                    factsCount={status?.factsStats?.active || 0}
-                    highlightedPaths={activeCommitPaths}
-                    onOpenFile={(p) => openFile(p, true)}
-                  />
+                  {spaceView === '3d' ? (
+                    <MemorySpace3D
+                      graph={graph}
+                      files={files}
+                      factsCount={status?.factsStats?.active || 0}
+                      highlightedPaths={activeCommitPaths}
+                      activityPaths={recentActivity?.paths || []}
+                      activityKind={recentActivity?.kind || 'idle'}
+                      onOpenFile={(p) => openFile(p, true)}
+                      onSwitchTo2D={() => setSpaceView('2d')}
+                    />
+                  ) : (
+                    <GraphCanvas
+                      graph={graph}
+                      files={files}
+                      factsCount={status?.factsStats?.active || 0}
+                      highlightedPaths={activeCommitPaths}
+                      onOpenFile={(p) => openFile(p, true)}
+                      onSwitchTo3D={() => setSpaceView('3d')}
+                    />
+                  )}
                 </div>
                 <div className="plm-pane">
                   <HistoryPanel

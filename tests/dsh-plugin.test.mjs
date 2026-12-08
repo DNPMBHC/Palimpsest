@@ -152,6 +152,10 @@ test('DSH Host 产物 (lib/index.js): 多记忆体隔离、无记忆模式 0 注
       { agent: { sessionId: 'sess-default' } }
     );
     assert.ok(w1.commitHash);
+    const act = await callFetchRpc(route, 'memory:activity', {});
+    assert.equal(act.ok, true);
+    assert.equal(act.result.kind, 'write');
+    assert.ok(act.result.paths.includes('reference/project-alpha.md'), 'memory:activity 应记录最近写入/调用的记忆路径');
 
     const prefix1 = harness.sections[0].text({ agent: { sessionId: 'sess-default' } });
     const prefix2 = harness.sections[0].text({ agent: { sessionId: 'sess-default' } });

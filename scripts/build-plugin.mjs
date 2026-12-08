@@ -51,6 +51,8 @@ const clientOptions = {
   entryPoints: ['plugin/client/index.jsx'],
   outfile: 'lib/client.js',
   bundle: true,
+  minify: true,
+  treeShaking: true,
   format: 'cjs',
   platform: 'browser',
   target: 'es2022',
