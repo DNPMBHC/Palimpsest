@@ -9,36 +9,47 @@ import {
   subscribePalimpsestStore,
 } from './store.js';
 
-const GROUP_ORDER = ['ASSETS', 'HUMAN', 'MEMORY', 'PERSONA', 'SYSTEM', 'CORE', 'REFERENCE', 'PROJECTS', 'ARCHIVE', 'SKILLS'];
-const GROUP_LABELS = {
-  MEMORY: '索引',
-  HUMAN: '用户',
-  PERSONA: '人设',
-  CORE: '核心',
-  SYSTEM: '系统',
-  REFERENCE: '参考',
-  PROJECTS: '项目',
-  ARCHIVE: '归档',
-  SKILLS: '技能',
-  ASSETS: '素材',
-};
-const MONTH_NAMES = ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月'];
+const GROUP_ORDER = ['ASSETS', 'ARCHIVE', 'PROJECTS', 'REFERENCE', 'HUMAN', 'PERSONA', 'MEMORY', 'SYSTEM', 'CORE', 'SKILLS'];
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const CORE_Z_LIFT = 48;
 
 function nodeRadius(chars = 0) {
   const c = Math.max(0, Number(chars) || 0);
-  if (c >= 10000) return 14;
-  if (c >= 5000) return 11.5;
-  if (c >= 1500) return 9.5;
-  return 7.5;
+  if (c >= 10000) return 17.5;
+  if (c >= 5000) return 13.5;
+  if (c >= 2000) return 11;
+  return 8.5;
 }
 
-function nodeColor(tier) {
+function nodeGradId(tier) {
+  if (tier === 'core') return 'url(#plm-grad-core)';
+  if (tier === 'skill') return 'url(#plm-grad-skill)';
+  return 'url(#plm-grad-ext)';
+}
+
+function nodeAccentColor(tier) {
   if (tier === 'core') return 'var(--plm-primary)';
-  if (tier === 'skill') return '#d97706';
-  return 'var(--plm-fg-2)';
+  if (tier === 'skill') return 'var(--plm-node-skill)';
+  return 'var(--plm-node-ext)';
 }
 
-function computeGraphLayout(nodes = []) {
+function projectPoint(x, y, z, pivot, spatial) {
+  if (!spatial) return { x, y };
+  const dx = x - pivot.x;
+  const dy = y - pivot.y;
+  // 克制的等轴测偏转（-13° 旋转 + 0.74 纵深压缩），保留可读性同时拉开空间层次
+  const rad = (-13 * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const rx = dx * cos - dy * sin;
+  const ry = (dx * sin + dy * cos) * 0.74;
+  return {
+    x: pivot.x + rx,
+    y: pivot.y + ry - z,
+  };
+}
+
+function computeGraphLayout(nodes = [], fileMetaMap = new Map(), spatial = true) {
   const groupsMap = new Map();
   for (const n of nodes) {
     const g = n.group || 'OTHER';
@@ -55,29 +66,29 @@ function computeGraphLayout(nodes = []) {
   });
 
   const anchors = {
-    ASSETS: { cx: 180, cy: 90 },
-    HUMAN: { cx: 180, cy: 260 },
-    MEMORY: { cx: 340, cy: 170 },
-    PERSONA: { cx: 180, cy: 400 },
-    SYSTEM: { cx: 240, cy: 360 },
-    CORE: { cx: 280, cy: 120 },
-    REFERENCE: { cx: 380, cy: 360 },
-    PROJECTS: { cx: 560, cy: 280 },
-    ARCHIVE: { cx: 340, cy: 520 },
-    SKILLS: { cx: 540, cy: 480 },
+    ASSETS: { cx: 160, cy: 70 },
+    ARCHIVE: { cx: 210, cy: 170 },
+    PROJECTS: { cx: 115, cy: 365 },
+    REFERENCE: { cx: 315, cy: 405 },
+    HUMAN: { cx: 235, cy: 565 },
+    MEMORY: { cx: 470, cy: 325 },
+    PERSONA: { cx: 500, cy: 175 },
+    SYSTEM: { cx: 390, cy: 230 },
+    CORE: { cx: 340, cy: 130 },
+    SKILLS: { cx: 520, cy: 485 },
   };
 
-  const nodeMap = new Map();
-  const labels = [];
+  const rawNodes = [];
+  const rawBoxes = [];
   let extraIdx = 0;
 
   for (const gName of groupNames) {
     const list = groupsMap.get(gName);
-    const anchor = anchors[gName] || { cx: 520 + (extraIdx % 2) * 160, cy: 160 + Math.floor(extraIdx++ / 2) * 180 };
+    const anchor = anchors[gName] || { cx: 540 + (extraIdx % 2) * 165, cy: 170 + Math.floor(extraIdx++ / 2) * 190 };
     const count = list.length;
     const cols = count === 1 ? 1 : count <= 4 ? 2 : 3;
-    const spacingX = count <= 2 ? 78 : 74;
-    const spacingY = count <= 2 ? 68 : 66;
+    const spacingX = count <= 2 ? 84 : 78;
+    const spacingY = count <= 2 ? 74 : 70;
     const rows = Math.ceil(count / cols);
     const innerW = Math.max(1, cols - 1) * spacingX;
     const innerH = Math.max(1, rows - 1) * spacingY;
@@ -86,27 +97,39 @@ function computeGraphLayout(nodes = []) {
     let maxX = -Infinity;
     let minY = Infinity;
     let maxY = -Infinity;
+    let isCoreGroup = true;
 
     list.forEach((n, idx) => {
       const col = idx % cols;
       const row = Math.floor(idx / cols);
-      const jitterX = count > 2 && row % 2 === 1 ? 12 : 0;
+      const jitterX = count > 2 && row % 2 === 1 ? 14 : 0;
       const x = anchor.cx - innerW / 2 + col * spacingX + jitterX;
       const y = anchor.cy - innerH / 2 + row * spacingY;
       const r = nodeRadius(n.chars);
-      nodeMap.set(n.id, { ...n, x, y, r });
-      minX = Math.min(minX, x - r - 28);
-      maxX = Math.max(maxX, x + r + 28);
-      minY = Math.min(minY, y - r - 24);
-      maxY = Math.max(maxY, y + r + 30);
+      const fileMeta = fileMetaMap.get(n.path);
+      if (n.tier !== 'core') isCoreGroup = false;
+
+      rawNodes.push({
+        ...n,
+        rawX: x,
+        rawY: y,
+        z: n.tier === 'core' ? CORE_Z_LIFT : 0,
+        r,
+        limit: fileMeta?.limit || null,
+        bodyChars: fileMeta?.bodyChars ?? n.chars,
+        limitUsageRatio: fileMeta?.limitUsageRatio ?? 0,
+        overLimit: Boolean(fileMeta?.overLimit),
+      });
+      minX = Math.min(minX, x - r - 30);
+      maxX = Math.max(maxX, x + r + 30);
+      minY = Math.min(minY, y - r - 26);
+      maxY = Math.max(maxY, y + r + 34);
     });
 
-    labels.push({
-      name: GROUP_LABELS[gName] || gName,
-      x: minX,
-      y: minY,
-      w: Math.max(96, maxX - minX),
-      h: Math.max(82, maxY - minY),
+    rawBoxes.push({
+      name: gName,
+      isCoreGroup,
+      z: isCoreGroup ? CORE_Z_LIFT : 0,
       minX,
       maxX,
       minY,
@@ -114,43 +137,120 @@ function computeGraphLayout(nodes = []) {
     });
   }
 
+  // 计算基准中心，用于立体投影旋转锚点
+  let rawMinX = Infinity;
+  let rawMaxX = -Infinity;
+  let rawMinY = Infinity;
+  let rawMaxY = -Infinity;
+  for (const b of rawBoxes) {
+    rawMinX = Math.min(rawMinX, b.minX);
+    rawMaxX = Math.max(rawMaxX, b.maxX);
+    rawMinY = Math.min(rawMinY, b.minY);
+    rawMaxY = Math.max(rawMaxY, b.maxY);
+  }
+  const pivot = Number.isFinite(rawMinX)
+    ? { x: (rawMinX + rawMaxX) / 2, y: (rawMinY + rawMaxY) / 2 }
+    : { x: 300, y: 260 };
+
+  const nodeMap = new Map();
   let vbMinX = Infinity;
   let vbMinY = Infinity;
   let vbMaxX = -Infinity;
   let vbMaxY = -Infinity;
-  for (const b of labels) {
-    vbMinX = Math.min(vbMinX, b.minX);
-    vbMinY = Math.min(vbMinY, b.minY - 16);
-    vbMaxX = Math.max(vbMaxX, b.maxX);
-    vbMaxY = Math.max(vbMaxY, b.maxY);
+
+  const includePt = (p, margin = 0) => {
+    vbMinX = Math.min(vbMinX, p.x - margin);
+    vbMaxX = Math.max(vbMaxX, p.x + margin);
+    vbMinY = Math.min(vbMinY, p.y - margin);
+    vbMaxY = Math.max(vbMaxY, p.y + margin);
+  };
+
+  const boxes = rawBoxes.map((b) => {
+    const corners = [
+      projectPoint(b.minX, b.minY, b.z, pivot, spatial),
+      projectPoint(b.maxX, b.minY, b.z, pivot, spatial),
+      projectPoint(b.maxX, b.maxY, b.z, pivot, spatial),
+      projectPoint(b.minX, b.maxY, b.z, pivot, spatial),
+    ];
+    const groundCorners = [
+      projectPoint(b.minX, b.minY, 0, pivot, spatial),
+      projectPoint(b.maxX, b.minY, 0, pivot, spatial),
+      projectPoint(b.maxX, b.maxY, 0, pivot, spatial),
+      projectPoint(b.minX, b.maxY, 0, pivot, spatial),
+    ];
+    corners.forEach((c) => includePt(c, 16));
+    groundCorners.forEach((c) => includePt(c, 12));
+    return {
+      ...b,
+      corners,
+      groundCorners,
+      points: corners.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '),
+      groundPoints: groundCorners.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '),
+      labelPos: { x: corners[0].x + 2, y: corners[0].y - 9 },
+    };
+  });
+
+  for (const n of rawNodes) {
+    const pos = projectPoint(n.rawX, n.rawY, n.z, pivot, spatial);
+    const ground = projectPoint(n.rawX, n.rawY, 0, pivot, spatial);
+    includePt(pos, n.r + 24);
+    includePt(ground, n.r + 12);
+    nodeMap.set(n.id, {
+      ...n,
+      x: pos.x,
+      y: pos.y,
+      gx: ground.x,
+      gy: ground.y,
+    });
   }
+
   if (!Number.isFinite(vbMinX)) {
     vbMinX = 0;
     vbMinY = 0;
-    vbMaxX = 520;
-    vbMaxY = 400;
+    vbMaxX = 560;
+    vbMaxY = 440;
   }
-  const pad = 64;
+  const pad = 54;
   return {
     nodeMap,
-    labels,
+    boxes,
     bounds: {
       x: vbMinX - pad,
       y: vbMinY - pad,
-      w: Math.max(380, vbMaxX - vbMinX + pad * 2),
-      h: Math.max(320, vbMaxY - vbMinY + pad * 2),
+      w: Math.max(400, vbMaxX - vbMinX + pad * 2),
+      h: Math.max(340, vbMaxY - vbMinY + pad * 2),
     },
   };
 }
 
-function GraphCanvas({ graph, onOpenFile }) {
+function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [], onOpenFile }) {
+  const [viewMode, setViewMode] = useState('spatial'); // spatial (2.5D) | flat (2D)
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [tilt, setTilt] = useState({ rx: 0, ry: 0 });
   const [hoveredId, setHoveredId] = useState(null);
   const dragRef = useRef(null);
+  const wrapRef = useRef(null);
 
-  const layout = useMemo(() => computeGraphLayout(graph?.nodes || []), [graph]);
+  const spatial = viewMode === 'spatial';
+
+  const fileMetaMap = useMemo(() => {
+    const m = new Map();
+    for (const f of files) m.set(f.path, f);
+    return m;
+  }, [files]);
+
+  const highlightSet = useMemo(() => new Set(highlightedPaths || []), [highlightedPaths]);
+  const layout = useMemo(() => computeGraphLayout(graph?.nodes || [], fileMetaMap, spatial), [graph, fileMetaMap, spatial]);
   const edges = graph?.edges || [];
+
+  const stats = useMemo(() => {
+    const all = [...layout.nodeMap.values()];
+    const coreNodes = all.filter((n) => n.tier === 'core');
+    const extNodes = all.filter((n) => n.tier !== 'core');
+    const touched = all.filter((n) => highlightSet.has(n.path)).length;
+    return { core: coreNodes.length, ext: extNodes.length, edges: edges.length, touched };
+  }, [layout.nodeMap, edges, highlightSet]);
 
   const connectedSet = useMemo(() => {
     if (!hoveredId) return null;
@@ -172,156 +272,427 @@ function GraphCanvas({ graph, onOpenFile }) {
     return `${cx - vw / 2} ${cy - vh / 2} ${vw} ${vh}`;
   }, [layout.bounds, zoom, pan]);
 
+  const externalBoxes = useMemo(() => layout.boxes.filter((b) => !b.isCoreGroup), [layout.boxes]);
+  const coreBoxes = useMemo(() => layout.boxes.filter((b) => b.isCoreGroup), [layout.boxes]);
+  const sortedNodes = useMemo(() => {
+    // 底层外部节点先绘制，顶层悬浮核心节点后绘制（自然遮挡深度顺序）
+    return [...layout.nodeMap.values()].sort((a, b) => (a.z - b.z) || (a.y - b.y));
+  }, [layout.nodeMap]);
+
+  const handleParallaxMove = (e) => {
+    if (!spatial || dragRef.current || !wrapRef.current) return;
+    const rect = wrapRef.current.getBoundingClientRect();
+    const nx = (e.clientX - rect.left) / Math.max(1, rect.width) - 0.5;
+    const ny = (e.clientY - rect.top) / Math.max(1, rect.height) - 0.5;
+    setTilt({
+      rx: Number((-ny * 4.2).toFixed(2)),
+      ry: Number((nx * 5.2).toFixed(2)),
+    });
+  };
+
   return (
-    <div className="plm-graph-wrap">
-      <svg
-        className="plm-graph-svg"
-        viewBox={viewBox}
-        preserveAspectRatio="xMidYMid meet"
-        onPointerDown={(e) => {
-          if (e.target.closest('g[data-node]')) return;
-          dragRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
-        }}
-        onPointerMove={(e) => {
-          if (!dragRef.current) return;
-          setPan({
-            x: dragRef.current.panX + (e.clientX - dragRef.current.x) / zoom,
-            y: dragRef.current.panY + (e.clientY - dragRef.current.y) / zoom,
-          });
-        }}
-        onPointerUp={() => {
-          dragRef.current = null;
-        }}
-        onPointerLeave={() => {
-          dragRef.current = null;
-        }}
-        onWheel={(e) => {
-          e.preventDefault();
-          setZoom((z) => Math.max(0.45, Math.min(2.6, Number((z * (e.deltaY < 0 ? 1.12 : 0.89)).toFixed(3)))));
+    <div
+      ref={wrapRef}
+      className="plm-graph-wrap"
+      onMouseMove={handleParallaxMove}
+      onMouseLeave={() => setTilt({ rx: 0, ry: 0 })}
+    >
+      {/* 左上角极简架构状态微条（全部为真实实时指标） */}
+      <div className="plm-arch-hud">
+        <span className="plm-arch-hud-dot" />
+        <span className="plm-arch-hud-tag">{spatial ? '2.5D 叠书空间' : '2D 平面蓝图'}</span>
+        <span>·</span>
+        <span>核心 {stats.core}</span>
+        <span>外部 {stats.ext}</span>
+        <span>引用 {stats.edges}</span>
+        <span>事实 {factsCount}</span>
+        {stats.touched > 0 && (
+          <>
+            <span>·</span>
+            <span style={{ color: 'var(--plm-primary)' }}>联动 {stats.touched}</span>
+          </>
+        )}
+      </div>
+
+      <div
+        className="plm-graph-stage"
+        style={{
+          transform: spatial ? `rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg)` : 'none',
         }}
       >
-        {/* 无粗硬边框的柔和圆角色块分组域，保持空间层次而不杂乱 */}
-        {layout.labels.map((b) => (
-          <g key={b.name + b.x}>
-            <rect
-              x={b.x}
-              y={b.y}
-              width={b.w}
-              height={b.h}
-              rx="12"
-              fill="var(--plm-group-tint)"
-              stroke="none"
-            />
-            <text
-              x={b.x + 10}
-              y={b.y - 7}
-              fill="var(--plm-fg-3)"
-              fontSize="10"
-              fontWeight="500"
-              letterSpacing="0.06em"
-            >
-              {b.name}
-            </text>
-          </g>
-        ))}
+        <svg
+          className="plm-graph-svg"
+          viewBox={viewBox}
+          preserveAspectRatio="xMidYMid meet"
+          onPointerDown={(e) => {
+            if (e.target.closest('g[data-node]')) return;
+            dragRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
+            setTilt({ rx: 0, ry: 0 });
+          }}
+          onPointerMove={(e) => {
+            if (!dragRef.current) return;
+            setPan({
+              x: dragRef.current.panX + (e.clientX - dragRef.current.x) / zoom,
+              y: dragRef.current.panY + (e.clientY - dragRef.current.y) / zoom,
+            });
+          }}
+          onPointerUp={() => {
+            dragRef.current = null;
+          }}
+          onPointerLeave={() => {
+            dragRef.current = null;
+          }}
+          onWheel={(e) => {
+            e.preventDefault();
+            setZoom((z) => Math.max(0.45, Math.min(2.6, Number((z * (e.deltaY < 0 ? 1.12 : 0.89)).toFixed(3)))));
+          }}
+        >
+          <defs>
+            {/* 球体微高光材质：让节点在空间中呈现精密瓷质立体感 */}
+            <radialGradient id="plm-grad-core" cx="35%" cy="30%" r="70%">
+              <stop offset="0%" stopColor="var(--plm-node-core-hi)" />
+              <stop offset="100%" stopColor="var(--plm-primary)" />
+            </radialGradient>
+            <radialGradient id="plm-grad-ext" cx="35%" cy="30%" r="70%">
+              <stop offset="0%" stopColor="var(--plm-node-ext-hi)" />
+              <stop offset="100%" stopColor="var(--plm-node-ext)" />
+            </radialGradient>
+            <radialGradient id="plm-grad-skill" cx="35%" cy="30%" r="70%">
+              <stop offset="0%" stopColor="var(--plm-node-skill-hi)" />
+              <stop offset="100%" stopColor="var(--plm-node-skill)" />
+            </radialGradient>
+          </defs>
 
-        {edges.map((e, i) => {
-          const s = layout.nodeMap.get(e.source);
-          const t = layout.nodeMap.get(e.target);
-          if (!s || !t) return null;
-          const hl = hoveredId && (e.source === hoveredId || e.target === hoveredId);
-          const dim = hoveredId && !hl;
-          return (
-            <line
-              key={i}
-              x1={s.x}
-              y1={s.y}
-              x2={t.x}
-              y2={t.y}
-              stroke={hl ? 'var(--plm-primary)' : 'var(--plm-border-strong)'}
-              strokeWidth={hl ? 1.8 : 1}
-              strokeOpacity={dim ? 0.12 : hl ? 0.92 : 0.48}
-              strokeDasharray={e.kind === 'index' ? '3 3' : undefined}
-            />
-          );
-        })}
-
-        {[...layout.nodeMap.values()].map((n) => {
-          const isHovered = hoveredId === n.id;
-          const dim = connectedSet && !connectedSet.has(n.id);
-          const shortLabel = n.label.length > 14 ? `${n.label.slice(0, 12)}…` : n.label;
-          return (
-            <g
-              key={n.id}
-              data-node={n.id}
-              transform={`translate(${n.x}, ${n.y})`}
-              style={{ cursor: 'pointer', opacity: dim ? 0.22 : 1, transition: 'opacity 140ms ease' }}
-              onMouseEnter={() => setHoveredId(n.id)}
-              onMouseLeave={() => setHoveredId(null)}
-              onClick={() => n.isMarkdown && onOpenFile?.(n.path)}
-            >
-              {isHovered && (
-                <circle r={n.r + 6} fill={nodeColor(n.tier)} opacity="0.16" />
-              )}
-              <circle r={n.r} fill={nodeColor(n.tier)} stroke="var(--plm-canvas)" strokeWidth="2" />
-              <text y={n.r + 14} textAnchor="middle" fill="var(--plm-fg-2)" fontSize="10" fontFamily="var(--plm-mono)">
-                {shortLabel}
+          {/* 1. 底层（Z = 0）外部知识平面分组地坪框 */}
+          {externalBoxes.map((b) => (
+            <g key={`ext-${b.name}`}>
+              <polygon
+                points={b.points}
+                fill="var(--plm-group-tint)"
+                stroke="var(--plm-group-stroke)"
+                strokeWidth="1"
+              />
+              <text
+                x={b.labelPos.x}
+                y={b.labelPos.y}
+                fill="var(--plm-fg-3)"
+                fontSize="10.5"
+                fontWeight="600"
+                letterSpacing="0.08em"
+              >
+                {b.name}
               </text>
             </g>
-          );
-        })}
-      </svg>
+          ))}
+
+          {/* 2. 核心层在底层地面（Z = 0）的投影虚框（仅 2.5D 模式显示空间高度差） */}
+          {spatial &&
+            coreBoxes.map((b) => (
+              <g key={`core-ground-${b.name}`} opacity="0.55">
+                <polygon
+                  points={b.groundPoints}
+                  fill="none"
+                  stroke="var(--plm-group-stroke)"
+                  strokeWidth="0.9"
+                  strokeDasharray="3 4"
+                />
+                {/* 四角极细垂直空间支撑线 */}
+                {[0, 1, 2, 3].map((ci) => (
+                  <line
+                    key={ci}
+                    x1={b.groundCorners[ci].x}
+                    y1={b.groundCorners[ci].y}
+                    x2={b.corners[ci].x}
+                    y2={b.corners[ci].y}
+                    stroke="var(--plm-core-plate-stroke)"
+                    strokeWidth="0.7"
+                    strokeDasharray="2 3"
+                    opacity="0.45"
+                  />
+                ))}
+              </g>
+            ))}
+
+          {/* 3. 核心层悬浮玻璃托板（Z = +48px） */}
+          {coreBoxes.map((b) => (
+            <g key={`core-plate-${b.name}`}>
+              <polygon
+                points={b.points}
+                fill={spatial ? 'var(--plm-core-plate-fill)' : 'var(--plm-group-tint)'}
+                stroke={spatial ? 'var(--plm-core-plate-stroke)' : 'var(--plm-group-stroke)'}
+                strokeWidth="1"
+              />
+              <text
+                x={b.labelPos.x}
+                y={b.labelPos.y}
+                fill={spatial ? 'var(--plm-primary)' : 'var(--plm-fg-3)'}
+                fontSize="10.5"
+                fontWeight="600"
+                letterSpacing="0.08em"
+                opacity={spatial ? 0.9 : 1}
+              >
+                {b.name}
+              </text>
+            </g>
+          ))}
+
+          {/* 4. 节点间连线（立体模式下为空间拱形飞线 + 悬停激活 HippoRAG 扩散流光） */}
+          {edges.map((e, i) => {
+            const s = layout.nodeMap.get(e.source);
+            const t = layout.nodeMap.get(e.target);
+            if (!s || !t) return null;
+            const hl = hoveredId && (e.source === hoveredId || e.target === hoveredId);
+            const dim = hoveredId && !hl;
+            const crossLayer = s.z !== t.z;
+            const mx = (s.x + t.x) / 2;
+            const my = (s.y + t.y) / 2;
+            const dist = Math.hypot(t.x - s.x, t.y - s.y);
+            const arcLift = spatial ? Math.min(44, (crossLayer ? 26 : 12) + dist * 0.06) : 0;
+            const d = spatial
+              ? `M ${s.x.toFixed(1)} ${s.y.toFixed(1)} Q ${mx.toFixed(1)} ${(my - arcLift).toFixed(1)} ${t.x.toFixed(1)} ${t.y.toFixed(1)}`
+              : `M ${s.x.toFixed(1)} ${s.y.toFixed(1)} L ${t.x.toFixed(1)} ${t.y.toFixed(1)}`;
+
+            return (
+              <g key={i}>
+                <path
+                  d={d}
+                  fill="none"
+                  stroke={hl ? 'var(--plm-primary)' : 'var(--plm-border-strong)'}
+                  strokeWidth={hl ? 1.7 : 1}
+                  strokeOpacity={dim ? 0.1 : hl ? 0.72 : 0.42}
+                  strokeDasharray={e.kind === 'index' ? '3 3' : undefined}
+                />
+                {hl && (
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke="var(--plm-primary)"
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                    className="plm-edge-pulse"
+                  />
+                )}
+              </g>
+            );
+          })}
+
+          {/* 5. 立体落地投影与垂直锚柱（仅 2.5D 模式） */}
+          {spatial &&
+            sortedNodes.map((n) => {
+              const dim = connectedSet && !connectedSet.has(n.id);
+              return (
+                <g key={`shadow-${n.id}`} style={{ opacity: dim ? 0.14 : 1, transition: 'opacity 160ms ease' }}>
+                  <ellipse
+                    cx={n.gx}
+                    cy={n.gy + (n.z === 0 ? n.r * 0.65 : 2)}
+                    rx={n.r * (n.z > 0 ? 0.86 : 0.92)}
+                    ry={n.r * 0.36}
+                    fill="var(--plm-ground-shadow)"
+                  />
+                  {n.z > 0 && (
+                    <line
+                      x1={n.gx}
+                      y1={n.gy}
+                      x2={n.x}
+                      y2={n.y + n.r}
+                      stroke="var(--plm-primary)"
+                      strokeWidth="0.9"
+                      strokeDasharray="2 3"
+                      opacity="0.38"
+                    />
+                  )}
+                </g>
+              );
+            })}
+
+          {/* 6. 记忆节点球体 + 容量弧环 + 演化联动雷达波纹 */}
+          {sortedNodes.map((n) => {
+            const isHovered = hoveredId === n.id;
+            const isCommitHit = highlightSet.has(n.path);
+            const dim = connectedSet && !connectedSet.has(n.id);
+            const shortLabel = n.label.length > 14 ? `${n.label.slice(0, 12)}…` : n.label;
+
+            // 核心节点真实容量弧环参数
+            const hasCap = Boolean(n.limit && n.limit > 0);
+            const capR = n.r + 4.5;
+            const capCirc = 2 * Math.PI * capR;
+            const capRatio = Math.max(0.03, Math.min(1, n.limitUsageRatio || 0));
+            const capColor = n.overLimit
+              ? 'var(--plm-danger)'
+              : capRatio >= 0.85
+                ? 'var(--plm-warning)'
+                : 'var(--plm-primary)';
+
+            return (
+              <g
+                key={n.id}
+                data-node={n.id}
+                transform={`translate(${n.x.toFixed(1)}, ${n.y.toFixed(1)})`}
+                style={{ cursor: 'pointer', opacity: dim ? 0.18 : 1, transition: 'opacity 160ms ease' }}
+                onMouseEnter={() => setHoveredId(n.id)}
+                onMouseLeave={() => setHoveredId(null)}
+                onClick={() => n.isMarkdown && onOpenFile?.(n.path)}
+              >
+                <g className={spatial && n.tier === 'core' ? 'plm-core-bob' : undefined}>
+                  {/* 右侧时间线联动脉冲波纹 */}
+                  {isCommitHit && (
+                    <circle
+                      r={n.r + 2}
+                      fill="none"
+                      stroke="var(--plm-primary)"
+                      strokeWidth="1.5"
+                      className="plm-node-ping-ring"
+                    />
+                  )}
+
+                  {/* 悬停或联动柔和光晕 */}
+                  {(isHovered || isCommitHit) && (
+                    <circle
+                      r={n.r + (isHovered ? 7 : 5)}
+                      fill={nodeAccentColor(n.tier)}
+                      opacity={isHovered ? 0.18 : 0.11}
+                    />
+                  )}
+
+                  {/* 核心记忆真实容量弧环（Capacity Gauge Ring） */}
+                  {hasCap && (
+                    <g transform="rotate(-90)">
+                      <circle
+                        r={capR}
+                        fill="none"
+                        stroke="var(--plm-group-stroke)"
+                        strokeWidth="1.4"
+                        opacity="0.55"
+                      />
+                      <circle
+                        r={capR}
+                        fill="none"
+                        stroke={capColor}
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        strokeDasharray={`${(capCirc * capRatio).toFixed(1)} ${capCirc.toFixed(1)}`}
+                        opacity="0.88"
+                      />
+                    </g>
+                  )}
+
+                  {/* 精密立体球体节点 */}
+                  <circle
+                    r={n.r}
+                    fill={nodeGradId(n.tier)}
+                    stroke="var(--plm-node-ring)"
+                    strokeWidth="1.4"
+                  />
+
+                  <text
+                    y={n.r + (hasCap ? 17 : 14)}
+                    textAnchor="middle"
+                    fill={isHovered || isCommitHit ? 'var(--plm-fg)' : 'var(--plm-fg-2)'}
+                    fontWeight={isHovered || isCommitHit ? '600' : '400'}
+                    fontSize="10"
+                    fontFamily="var(--plm-mono)"
+                  >
+                    {shortLabel}
+                  </text>
+                </g>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
 
       {hovered && (
         <div className="plm-tooltip">
           <div style={{ fontWeight: 600, fontFamily: 'var(--plm-mono)', fontSize: 12 }}>{hovered.path}</div>
           {hovered.description && <div style={{ color: 'var(--plm-fg-2)', marginTop: 3 }}>{hovered.description}</div>}
-          <div style={{ color: 'var(--plm-fg-3)', marginTop: 4, fontSize: 11 }}>
-            {hovered.tier === 'core' ? '核心记忆' : hovered.tier === 'skill' ? '技能' : '外部记忆'} · {hovered.chars} 字
+          <div style={{ color: 'var(--plm-fg-3)', marginTop: 5, fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+            {hovered.tier === 'core' ? '核心常驻层 (Z+)' : hovered.tier === 'skill' ? '技能模块' : '外部知识层'}
+            {' · '}
+            {hovered.bodyChars ?? hovered.chars} 字
+            {hovered.limit ? ` / ${hovered.limit} 上限 (${Math.round((hovered.limitUsageRatio || 0) * 100)}%)` : ''}
           </div>
         </div>
       )}
 
-      {/* 毛玻璃 3 栏图例浮层 */}
+      {/* 参考图级三列图形化毛玻璃图例卡（带真实尺寸递减圆、连线与分组框图示） */}
       <div className="plm-legend-glass">
         <div className="plm-legend-col">
-          <span className="plm-legend-head">层级</span>
+          <span className="plm-legend-head">节点</span>
           <span className="plm-legend-item">
-            <span style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--plm-primary)' }} />
+            <svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4.5" fill="var(--plm-primary)" /><circle cx="7" cy="7" r="6.3" fill="none" stroke="var(--plm-primary)" strokeWidth="1" opacity="0.55" /></svg>
             核心
           </span>
           <span className="plm-legend-item">
-            <span style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--plm-fg-2)' }} />
+            <svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4.5" fill="var(--plm-node-ext)" /></svg>
             外部
           </span>
+          <span className="plm-legend-item">
+            <svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4.5" fill="var(--plm-node-skill)" /></svg>
+            技能
+          </span>
         </div>
+
         <div className="plm-legend-col">
-          <span className="plm-legend-head">篇幅</span>
-          <span>大圆 ≥ 10k</span>
-          <span>小圆 &lt; 2k</span>
+          <span className="plm-legend-head">文件长度</span>
+          <span className="plm-legend-item">
+            <svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="var(--plm-node-ext)" opacity="0.85" /></svg>
+            10k
+          </span>
+          <span className="plm-legend-item">
+            <svg width="16" height="14" viewBox="0 0 16 14"><circle cx="8" cy="7" r="5" fill="var(--plm-node-ext)" opacity="0.85" /></svg>
+            5k
+          </span>
+          <span className="plm-legend-item">
+            <svg width="16" height="12" viewBox="0 0 16 12"><circle cx="8" cy="6" r="3.2" fill="var(--plm-node-ext)" opacity="0.85" /></svg>
+            0k
+          </span>
         </div>
+
         <div className="plm-legend-col">
-          <span className="plm-legend-head">连线</span>
-          <span>实线 · 引用</span>
-          <span>虚线 · 索引</span>
+          <span className="plm-legend-head">地图</span>
+          <span className="plm-legend-item">
+            <svg width="18" height="10" viewBox="0 0 18 10"><path d="M1 7 Q9 1 17 7" fill="none" stroke="var(--plm-fg-2)" strokeWidth="1.2" /></svg>
+            引用
+          </span>
+          <span className="plm-legend-item">
+            <svg width="18" height="10" viewBox="0 0 18 10"><line x1="1" y1="5" x2="17" y2="5" stroke="var(--plm-fg-3)" strokeWidth="1.2" strokeDasharray="3 2.5" /></svg>
+            索引
+          </span>
+          <span className="plm-legend-item">
+            <svg width="18" height="12" viewBox="0 0 18 12"><rect x="1.5" y="1.5" width="15" height="9" fill="none" stroke="var(--plm-group-stroke)" strokeWidth="1.2" /></svg>
+            分组
+          </span>
         </div>
       </div>
 
+      {/* 右下角毛玻璃视角 & 缩放控制胶囊 */}
       <div className="plm-zoom-stack">
+        <button
+          type="button"
+          className="plm-zoom-btn is-mode"
+          onClick={() => {
+            setViewMode((m) => (m === 'spatial' ? 'flat' : 'spatial'));
+            setTilt({ rx: 0, ry: 0 });
+          }}
+          title={spatial ? '切换为 2D 平面蓝图视图' : '切换为 2.5D 叠书立体视图'}
+        >
+          {spatial ? '2.5D' : '2D'}
+        </button>
         <button className="plm-zoom-btn" onClick={() => setZoom((z) => Math.min(2.6, +(z * 1.2).toFixed(2)))} title="放大">+</button>
         <button className="plm-zoom-btn" onClick={() => setZoom((z) => Math.max(0.45, +(z / 1.2).toFixed(2)))} title="缩小">−</button>
-        <button className="plm-zoom-btn" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} title="重置视野">⌖</button>
+        <button className="plm-zoom-btn" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); setTilt({ rx: 0, ry: 0 }); }} title="重置视野">⌖</button>
       </div>
     </div>
   );
 }
 
-function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile }) {
+function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, onCommitFilesChange }) {
   const commits = history?.commits || [];
   const [selectedHash, setSelectedHash] = useState(commits[0]?.hash || '');
   const [diff, setDiff] = useState(null);
   const [expandedFiles, setExpandedFiles] = useState(() => new Set());
   const [rollingBack, setRollingBack] = useState('');
+  const [copiedHash, setCopiedHash] = useState(false);
 
   useEffect(() => {
     if (commits.length > 0 && (!selectedHash || !commits.some((c) => c.hash === selectedHash))) {
@@ -329,6 +700,7 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile }
     } else if (commits.length === 0) {
       setSelectedHash('');
       setDiff(null);
+      onCommitFilesChange?.([]);
     }
   }, [commits, selectedHash]);
 
@@ -337,13 +709,17 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile }
     palimpsestRpc('memory:commitDiff', { bodyId, hash: selectedHash })
       .then((res) => {
         setDiff(res);
+        setCopiedHash(false);
+        const changedPaths = (res?.files || []).map((f) => f.path);
+        onCommitFilesChange?.(changedPaths);
         // 默认只展开第 1 个变动文件，避免多个文件同时摊开显得杂乱
-        const firstPath = res?.files?.[0]?.path;
+        const firstPath = changedPaths[0];
         setExpandedFiles(firstPath ? new Set([firstPath]) : new Set());
       })
       .catch(() => {
         setDiff(null);
         setExpandedFiles(new Set());
+        onCommitFilesChange?.([]);
       });
   }, [bodyId, selectedHash]);
 
@@ -354,6 +730,18 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile }
       else next.add(filePath);
       return next;
     });
+  };
+
+  const copyHash = () => {
+    const val = diff?.hash || diff?.shortHash;
+    if (!val) return;
+    try {
+      navigator.clipboard?.writeText(val);
+      setCopiedHash(true);
+      setTimeout(() => setCopiedHash(false), 1600);
+    } catch {
+      // ignore
+    }
   };
 
   const weeks = useMemo(() => {
@@ -384,15 +772,23 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile }
           <span className="plm-section-title">最近记忆演化</span>
           <button className="plm-btn plm-btn-sm" onClick={onRefresh}>刷新</button>
         </div>
-        <div style={{ display: 'flex', gap: 3, overflowX: 'auto', paddingBottom: 2 }}>
-          {weeks.map((w, i) => (
-            <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-              <span style={{ height: 14, fontSize: 10, color: 'var(--plm-fg-3)', whiteSpace: 'nowrap' }}>{w.label}</span>
-              {w.cells.map((c) => (
-                <div key={c.date} className={`plm-heatmap-cell l${c.level}`} title={`${c.date}：${c.count} 次演化`} />
-              ))}
-            </div>
-          ))}
+        <div className="plm-heatmap-grid">
+          {/* 左侧 Mon / Wed / Fri 星期坐标轴 */}
+          <div className="plm-heatmap-days" aria-hidden="true">
+            {['', 'Mon', '', 'Wed', '', 'Fri', ''].map((day, idx) => (
+              <span key={idx} className="plm-heatmap-day-label">{day}</span>
+            ))}
+          </div>
+          <div style={{ display: 'flex', gap: 3 }}>
+            {weeks.map((w, i) => (
+              <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                <span style={{ height: 14, fontSize: 10, color: 'var(--plm-fg-3)', fontFamily: 'var(--plm-mono)', whiteSpace: 'nowrap' }}>{w.label}</span>
+                {w.cells.map((c) => (
+                  <div key={c.date} className={`plm-heatmap-cell l${c.level}`} title={`${c.date}：${c.count} 次演化`} />
+                ))}
+              </div>
+            ))}
+          </div>
         </div>
         <div className="plm-heatmap-foot">
           <span>过去 6 个月共 {history?.totalLast6Months ?? commits.length} 次演化</span>
@@ -438,9 +834,24 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile }
                     {diff.author} · {diff.relativeTime} · {(diff.files || []).length} 个文件
                   </div>
                 </div>
-                <span style={{ fontFamily: 'var(--plm-mono)', fontSize: 11, color: 'var(--plm-fg-3)', flexShrink: 0 }}>
-                  {diff.shortHash}
-                </span>
+                <button
+                  type="button"
+                  className="plm-copy-hash-btn"
+                  onClick={copyHash}
+                  title="复制提交版本号"
+                >
+                  <span>{copiedHash ? '已复制' : diff.shortHash}</span>
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                    {copiedHash ? (
+                      <path d="M3.5 8.5L6.5 11.5L12.5 4.5" />
+                    ) : (
+                      <>
+                        <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+                        <path d="M10.5 5.5V3.5a1 1 0 00-1-1h-6a1 1 0 00-1 1v6a1 1 0 001 1h2" />
+                      </>
+                    )}
+                  </svg>
+                </button>
               </div>
 
               {(diff.files || []).map((f) => {
@@ -732,9 +1143,10 @@ export default function MemoryCenter() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  // 页头记忆 AI 下拉切换器
+  // 页头记忆 AI 下拉切换器 & 演化提交联动高亮路径
   const switcherRef = useRef(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [activeCommitPaths, setActiveCommitPaths] = useState([]);
 
   // 文件编辑状态
   const [selectedPath, setSelectedPath] = useState('');
@@ -851,6 +1263,7 @@ export default function MemoryCenter() {
   useEffect(() => {
     setSelectedPath('');
     setRecallRes(null);
+    setActiveCommitPaths([]);
     loadAll(activeBodyId);
   }, [activeBodyId]);
 
@@ -1018,7 +1431,13 @@ export default function MemoryCenter() {
             {mode === 'graph' && (
               <div className="plm-overview-grid">
                 <div className="plm-pane">
-                  <GraphCanvas graph={graph} onOpenFile={(p) => openFile(p, true)} />
+                  <GraphCanvas
+                    graph={graph}
+                    files={files}
+                    factsCount={status?.factsStats?.active || 0}
+                    highlightedPaths={activeCommitPaths}
+                    onOpenFile={(p) => openFile(p, true)}
+                  />
                 </div>
                 <div className="plm-pane">
                   <HistoryPanel
@@ -1026,6 +1445,7 @@ export default function MemoryCenter() {
                     history={history}
                     onRefresh={() => loadAll(activeBodyId)}
                     onOpenFile={(p) => openFile(p, true)}
+                    onCommitFilesChange={setActiveCommitPaths}
                     onRollbackFile={async (filePath, hash) => {
                       const res = await palimpsestRpc('memory:rollbackFile', { bodyId: activeBodyId, path: filePath, hash });
                       setNotice(`已恢复 ${filePath} 至版本 ${res.restoredFrom}`);
