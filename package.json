@@ -1,0 +1,80 @@
+{
+  "name": "palimpsest",
+  "version": "1.0.0",
+  "description": "Palimpsest (重卷 / 叠书) — Local-first, memory-first AI companion & long-horizon learning agent with a 4-layer Git + SQLite FTS5/PPR + Bi-Temporal + Sleep-time Dreaming memory kernel.",
+  "license": "MIT",
+  "type": "module",
+  "main": "app/electron/main.cjs",
+  "author": "DNPMBHC",
+  "homepage": "https://github.com/DNPMBHC/Palimpsest",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DNPMBHC/Palimpsest.git"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "node app/scripts/dev.mjs",
+    "dev:web": "node scripts/dev-web.mjs",
+    "serve": "node scripts/serve.mjs",
+    "serve:watch": "node --watch --watch-path=core --watch-path=server --watch-path=scripts scripts/serve.mjs",
+    "build:ui": "vite build --config app/vite.config.mjs",
+    "build:icons": "bash scripts/make-icns.sh",
+    "build:mac": "npm run build:ui && bash scripts/make-icns.sh && electron-builder --mac",
+    "test": "node --test tests/*.test.mjs",
+    "audit:security": "node scripts/security-audit.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "highlight.js": "^11.11.1",
+    "lucide-react": "^0.511.0",
+    "marked": "^15.0.12",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.4.1",
+    "electron": "45.5.0",
+    "electron-builder": "^26.0.12",
+    "vite": "^6.3.5"
+  },
+  "build": {
+    "appId": "dev.palimpsest.desktop",
+    "productName": "Palimpsest",
+    "copyright": "Copyright © 2026 DNPMBHC",
+    "directories": {
+      "output": "release",
+      "buildResources": "app/build"
+    },
+    "files": [
+      "app/electron/**/*",
+      "app/dist/**/*",
+      "app/public/**/*",
+      "core/**/*",
+      "server/**/*",
+      "skills/**/*",
+      "config/app.example.json",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "app/build/icon.icns",
+      "darkModeSupport": true,
+      "hardenedRuntime": false,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64", "x64"]
+        },
+        {
+          "target": "zip",
+          "arch": ["arm64", "x64"]
+        }
+      ]
+    },
+    "dmg": {
+      "title": "Palimpsest"
+    }
+  }
+}

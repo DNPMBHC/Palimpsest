@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Build & Release artifacts
+app/dist/
+app/build/icon.iconset/
+app/build/icon.icns
+release/
+dist/
+
+# Local user data & secrets (NEVER commit)
+data/
+.palimpsest/
+config/app.json
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+.env
+.env.*
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+tmp/
+.tmp/
