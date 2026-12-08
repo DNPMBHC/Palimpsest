@@ -1,7 +1,7 @@
 import React from 'react';
 import MemoryCenter from './MemoryCenter.jsx';
 import {
-  ComposerMemoryButton,
+  ComposerMemoryBadge,
   HeaderRecallBadge,
   HeroMemorySelector,
 } from './SessionMemoryControls.jsx';
@@ -12,12 +12,12 @@ const LOCALE_NS = 'palimpsest';
 
 const LOCALE_DICTIONARIES = {
   zh: {
-    panel: '记忆中心',
-    title: '记忆中心',
+    panel: '记忆',
+    title: '记忆',
   },
   en: {
     panel: 'Memory',
-    title: 'Memory Center',
+    title: 'Memory',
   },
 };
 
@@ -67,15 +67,7 @@ export function apply(ctx) {
     return () => style.remove();
   }, 'palimpsest: styles');
 
-  const openMemoryCenter = () => {
-    try {
-      ctx.layout?.selectPanel?.(PANEL_ID);
-    } catch {
-      // ignore if layout unavailable
-    }
-  };
-
-  // 3. 注册「记忆中心」主面板与侧边栏入口，以及对话界面的 3 处记忆体原生插槽
+  // 3. 注册左侧栏「记忆」主面板与对话界面 3 处原生插槽
   ctx.effect(() => {
     const slotBase = ctx.locale ? { locale: LOCALE_NS } : {};
     const disposers = [];
@@ -108,7 +100,7 @@ export function apply(ctx) {
       )
     );
 
-    // 新建对话 Hero 顶排：记忆体 / 无记忆模式选择器
+    // 新建对话界面上方：开始对话前选择记忆 AI 或无记忆
     disposers.push(
       ctx.slots.inject('conversation.hero.options', () =>
         ctx.slots.register(
@@ -116,7 +108,7 @@ export function apply(ctx) {
             name: 'conversation.hero.options',
             id: 'palimpsest-hero-mode',
             order: 10,
-            inject: (sessionId) => ({ sessionId, openMemoryCenter }),
+            inject: (sessionId) => ({ sessionId }),
             ...slotBase,
           },
           HeroMemorySelector
@@ -124,7 +116,7 @@ export function apply(ctx) {
       )
     );
 
-    // 对话输入框左下角工具栏：记忆体模式胶囊与快捷切换
+    // 对话进行中左下角：只读显示当前锁定的记忆 AI 或无记忆
     disposers.push(
       ctx.slots.inject('conversation.input.left', () =>
         ctx.slots.register(
@@ -132,15 +124,15 @@ export function apply(ctx) {
             name: 'conversation.input.left',
             id: 'palimpsest-composer-mode',
             order: 20,
-            inject: (sessionId) => ({ sessionId, openMemoryCenter }),
+            inject: (sessionId) => ({ sessionId }),
             ...slotBase,
           },
-          ComposerMemoryButton
+          ComposerMemoryBadge
         )
       )
     );
 
-    // 对话顶栏右侧：当前记忆体徽章与本轮预取召回速览
+    // 对话顶栏右侧：有想起相关记忆时展示轻量化查看徽章
     disposers.push(
       ctx.slots.inject('conversation.session.header.utilities', () =>
         ctx.slots.register(
@@ -148,7 +140,7 @@ export function apply(ctx) {
             name: 'conversation.session.header.utilities',
             id: 'palimpsest-header-recall',
             order: -10,
-            inject: (sessionId) => ({ sessionId, openMemoryCenter }),
+            inject: (sessionId) => ({ sessionId }),
             ...slotBase,
           },
           HeaderRecallBadge

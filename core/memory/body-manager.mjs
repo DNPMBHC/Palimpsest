@@ -44,9 +44,9 @@ export function detectMemfsDir(inputDir) {
   return abs;
 }
 
-export function guessPersonaInfo(memoryDir, fallbackName = 'Palimpsest') {
+export function guessPersonaInfo(memoryDir, fallbackName = '默认记忆助手') {
   let name = fallbackName;
-  let tagline = '本地优先 · 长程连续记忆体';
+  let tagline = '拥有长期记忆的个人助手';
   try {
     const persona = path.join(memoryDir, 'persona.md');
     if (fs.existsSync(persona)) {
@@ -128,13 +128,12 @@ export class MemoryBodyManager {
     const initialDir =
       detectMemfsDir(options.memoryDir || process.env.PALIMPSEST_MEMORY_DIR || legacy.memoryDir || '') ||
       path.join(this.stateDir, 'memory');
-    const info = guessPersonaInfo(initialDir, 'Palimpsest');
+    const info = guessPersonaInfo(initialDir, '默认记忆助手');
 
     const reg = {
       defaultMode: options.defaultMode || 'body',
       defaultBodyId: 'default',
       defaultMergePolicy: options.dreamMode || 'auto',
-      autoPrefetch: options.autoPrefetch ?? legacy.autoPrefetch ?? true,
       prefetchTopK: Number(options.prefetchTopK ?? legacy.prefetchTopK ?? 5),
       prefetchTokenBudget: Number(options.prefetchTokenBudget ?? legacy.prefetchTokenBudget ?? 1500),
       autoDreamStepInterval: Number(options.dreamAutoStepInterval ?? legacy.dreamAutoStepInterval ?? 12),
@@ -402,7 +401,25 @@ export class MemoryBodyManager {
   }
 
   /**
-   * 获取指定会话的记忆模式绑定（默认进入选项 B：绑定默认记忆体）
+   * 锁定指定会话的记忆身份（首条消息发送后调用，之后不可更换记忆 AI 或切换为无记忆）
+   */
+  lockSession(sessionId) {
+    const sid = String(sessionId || '__default__');
+    if (sid === '__default__') return;
+    const saved = this.sessionBindings.get(sid);
+    if (saved?.locked) return;
+    const current = this.getSessionState(sid);
+    this.sessionBindings.set(sid, {
+      mode: current.mode,
+      bodyId: current.bodyId,
+      locked: true,
+      updatedAt: Date.now(),
+    });
+    this._saveSessions();
+  }
+
+  /**
+   * 获取指定会话的记忆身份绑定（默认绑定默认记忆 AI）
    */
   getSessionState(sessionId) {
     const sid = String(sessionId || '__default__');
@@ -419,11 +436,11 @@ export class MemoryBodyManager {
     return {
       sessionId: sid,
       mode,
+      locked: Boolean(saved?.locked),
       bodyId: body?.id || null,
       bodyName: body?.name || null,
       bodyColor: body?.color || null,
       bodyTagline: body?.tagline || null,
-      autoPrefetch: saved?.autoPrefetch ?? this.config.autoPrefetch,
       lastRecall:
         lastRecall && lastRecall.bodyId === body?.id
           ? {
@@ -442,6 +459,9 @@ export class MemoryBodyManager {
   async setSessionState(sessionId, patch = {}) {
     const sid = String(sessionId || '__default__');
     const current = this.getSessionState(sid);
+    if (current.locked) {
+      throw new Error('当前对话已开始，无法切换记忆 AI 或更改为无记忆，请新建对话后再选择。');
+    }
     const nextMode = patch.mode === 'stateless' ? 'stateless' : patch.mode === 'body' ? 'body' : current.mode;
     const nextBodyId =
       nextMode === 'stateless'
@@ -453,7 +473,7 @@ export class MemoryBodyManager {
     const record = {
       mode: nextMode,
       bodyId: nextBodyId,
-      autoPrefetch: typeof patch.autoPrefetch === 'boolean' ? patch.autoPrefetch : current.autoPrefetch,
+      locked: false,
       updatedAt: Date.now(),
     };
     this.sessionBindings.set(sid, record);
@@ -485,16 +505,16 @@ export class MemoryBodyManager {
   }
 
   /**
-   * 为指定会话渲染冻结核心记忆前缀（无记忆工作模式返回空字符串，0 Token 污染）
+   * 为指定会话渲染冻结核心记忆前缀（无记忆模式返回空字符串，0 Token 注入）
    */
   renderFrozenSystemSectionForSession(sessionId) {
     const inst = this.getLoadedBodyForSessionSync(sessionId);
     if (!inst) return '';
     const { stablePrefix } = inst.repo.compileFrozenSystemPrefix({
       systemInstructions: [
-        `你当前作为独立记忆体「${inst.meta.name}」与用户对话，已挂载 Palimpsest 四层混合长程记忆引擎（MemFS v2 Git + SQLite FTS5/HippoRAG 2 图谱联想 + 双时态事实层 + 自动合并梦境引擎）。`,
-        '请保持一致的人格与记忆连续性，优先依据下方核心记忆、外部目录树与每轮自动预取的关联记忆作答；遇到新偏好、重要约定或事实变更时，主动调用 `palimpsest_memory_write` / `palimpsest_memory_edit` / `palimpsest_record_fact` 沉淀更新。',
-        '若用户在对话中纠正了历史记忆或事实，请直接调用工具修正对应文件或演化双时态事实，不必反复询问确认。',
+        `你当前作为拥有长期记忆的个人 AI「${inst.meta.name}」与用户对话。`,
+        '请保持一致的人格与记忆连续性，优先依据下方核心记忆、目录索引与每轮自动关联的相关记忆作答；遇到新偏好、重要约定或事实变更时，主动调用记忆工具记录和更新。',
+        '若用户在对话中纠正了过往记忆或事实，请直接调用工具修正对应记录，不必反复询问确认。',
       ].join('\n'),
       agentName: inst.meta.name,
     });
@@ -502,20 +522,26 @@ export class MemoryBodyManager {
   }
 
   /**
-   * 会话收到用户消息时：执行三路混合预取 + 双时态事实检索，并在达到轮次阈值时自动在后台静默触发梦境整理（默认 auto 合并）
+   * 会话收到用户消息时：
+   * 1) 首条消息立即锁定该会话的记忆身份（不可再中途切换）
+   * 2) 若处于记忆 AI 模式，自动执行关联记忆检索与周期整理
    */
   async onUserMessage(sessionId, userText) {
-    const st = this.getSessionState(sessionId);
-    if (st.mode !== 'body' || !st.bodyId) return '';
     const q = String(userText || '').trim();
     if (!q) return '';
+
+    // 无论是无记忆还是记忆 AI，发出第一条消息后即锁定当前会话身份
+    this.lockSession(sessionId);
+
+    const st = this.getSessionState(sessionId);
+    if (st.mode !== 'body' || !st.bodyId) return '';
 
     const inst = await this.getBodyInstance(st.bodyId);
     inst.transcripts.push({ role: 'user', content: q.slice(0, 800), timestamp: new Date().toISOString() });
     if (inst.transcripts.length > 60) inst.transcripts.shift();
     inst.turnCount += 1;
 
-    // 达到轮次间隔时，后台自动触发一次 Worktree 梦境整理（遵循用户决策：默认 auto 合并）
+    // 达到轮次间隔时，后台自动触发一次整理（默认自动合并）
     if (
       this.config.autoDreamStepInterval > 0 &&
       inst.turnCount % this.config.autoDreamStepInterval === 0
@@ -532,8 +558,6 @@ export class MemoryBodyManager {
         .catch(() => {});
     }
 
-    if (!st.autoPrefetch) return '';
-
     const [searchRes, activeFacts] = await Promise.all([
       inst.index.search(q, {
         topK: this.config.prefetchTopK || 5,
@@ -545,7 +569,7 @@ export class MemoryBodyManager {
     const parts = [];
     if (activeFacts.length > 0) {
       parts.push(
-        `[${inst.meta.name}] 当前有效结构化事实：\n` +
+        `[${inst.meta.name}] 相关关键事实：\n` +
           activeFacts
             .map(
               (f) =>
@@ -556,7 +580,7 @@ export class MemoryBodyManager {
     }
     if (searchRes.results.length > 0) {
       parts.push(
-        `[${inst.meta.name}] 自动预取（${searchRes.debug.elapsedMs}ms，FTS5 + 向量 + HippoRAG PPR）：\n` +
+        `[${inst.meta.name}] 相关历史记忆：\n` +
           searchRes.results
             .map((r, i) => `[${i + 1}] ${r.path}${r.heading ? ` > ${r.heading}` : ''} (L${r.lineStart}-L${r.lineEnd})\n${r.snippet}`)
             .join('\n\n')

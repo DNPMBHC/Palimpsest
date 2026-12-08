@@ -204,7 +204,7 @@ export function parseUnifiedDiff(diffText = '') {
 }
 
 export class MemFsRepo {
-  constructor({ memoryDir, worktreesDir, agentName = 'Palimpsest', authorEmail = 'memory@palimpsest.local' }) {
+  constructor({ memoryDir, worktreesDir, agentName = '默认记忆助手', authorEmail = 'memory@palimpsest.local' }) {
     this.memoryDir = path.resolve(memoryDir);
     this.worktreesDir = worktreesDir
       ? path.resolve(worktreesDir)
@@ -287,7 +287,7 @@ export class MemFsRepo {
       this.runGit(['config', 'user.name', this.agentName]);
       this.runGit(['config', 'user.email', this.authorEmail]);
       this.runGit(['add', '-A']);
-      this.runGit(['commit', '-m', 'init: 初始化 Palimpsest 记忆仓库'], { allowFailure: true });
+      this.runGit(['commit', '-m', `init: 初始化 ${this.agentName} 记忆库`], { allowFailure: true });
     } else {
       // 确保仓库具备本地提交者标识（不覆盖已有全局/仓库配置）
       const name = this.runGit(['config', 'user.name'], { allowFailure: true }).trim();

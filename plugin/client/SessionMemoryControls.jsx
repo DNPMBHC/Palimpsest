@@ -4,9 +4,10 @@ import {
   ensureBodiesLoaded,
   getBodiesSnapshot,
   getCachedSessionState,
+  isHeroMounted,
+  markHeroMounted,
   refreshBodies,
   refreshSessionState,
-  setActiveCenterBodyId,
   subscribePalimpsestStore,
   updateSessionState,
 } from './store.js';
@@ -21,21 +22,23 @@ function useSessionMemory(sessionId) {
   }, [sessionId]);
 
   const bodiesSnap = getBodiesSnapshot();
+  const defaultBody =
+    bodiesSnap.bodies.find((b) => b.id === bodiesSnap.defaultBodyId) || bodiesSnap.bodies[0];
   const state = getCachedSessionState(sessionId) || {
     sessionId: sessionId || '__default__',
     mode: bodiesSnap.defaultMode || 'body',
-    bodyId: bodiesSnap.defaultBodyId || bodiesSnap.bodies[0]?.id || null,
-    bodyName:
-      bodiesSnap.bodies.find((b) => b.id === bodiesSnap.defaultBodyId)?.name ||
-      bodiesSnap.bodies[0]?.name ||
-      'Palimpsest',
-    bodyColor:
-      bodiesSnap.bodies.find((b) => b.id === bodiesSnap.defaultBodyId)?.color || '#2563eb',
-    autoPrefetch: true,
+    locked: false,
+    bodyId: defaultBody?.id || null,
+    bodyName: defaultBody?.name || '默认记忆助手',
+    bodyColor: defaultBody?.color || '#2563eb',
     lastRecall: null,
   };
 
-  return { state, bodies: bodiesSnap.bodies || [] };
+  return {
+    state,
+    bodies: bodiesSnap.bodies || [],
+    heroActive: isHeroMounted(sessionId),
+  };
 }
 
 function ChevronDown() {
@@ -46,7 +49,7 @@ function ChevronDown() {
   );
 }
 
-function MemoryPopover({ anchorEl, placement = 'up', onClose, children }) {
+function MemoryPopover({ anchorEl, placement = 'down', onClose, children }) {
   const [pos, setPos] = useState(null);
   const popRef = useRef(null);
 
@@ -54,11 +57,8 @@ function MemoryPopover({ anchorEl, placement = 'up', onClose, children }) {
     if (!anchorEl) return;
     const calc = () => {
       const rect = anchorEl.getBoundingClientRect();
-      const width = 276;
-      let left = rect.left;
-      if (placement === 'down-right') {
-        left = rect.right - width;
-      }
+      const width = 264;
+      let left = placement === 'down-right' ? rect.right - width : rect.left;
       left = Math.max(10, Math.min(window.innerWidth - width - 10, left));
       if (placement === 'up') {
         setPos({ left, bottom: Math.max(10, window.innerHeight - rect.top + 8), top: 'auto' });
@@ -99,106 +99,51 @@ function MemoryPopover({ anchorEl, placement = 'up', onClose, children }) {
   );
 }
 
-function ModeSwitcherMenu({ sessionId, state, bodies, onClose, openMemoryCenter }) {
+/**
+ * 插槽 1：新建对话界面上方选项栏（发第一条消息前唯一的选择入口）
+ */
+export function HeroMemorySelector({ sessionId }) {
+  const { state, bodies } = useSessionMemory(sessionId);
+  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [errMsg, setErrMsg] = useState('');
+  const btnRef = useRef(null);
+
+  useEffect(() => {
+    markHeroMounted(sessionId, true);
+    return () => markHeroMounted(sessionId, false);
+  }, [sessionId]);
 
   const selectMode = async (patch) => {
     setBusy(true);
+    setErrMsg('');
     try {
       await updateSessionState(sessionId, patch);
-      onClose?.();
+      setOpen(false);
+    } catch (err) {
+      setErrMsg(err?.message || '当前对话已锁定，无法切换');
+      refreshSessionState(sessionId).catch(() => {});
     } finally {
       setBusy(false);
     }
   };
 
-  return (
-    <>
-      <div className="plm-dsh-pop-head">
-        <span>会话记忆模式</span>
-        <span className="plm-dsh-pop-sub">仅作用于当前对话</span>
-      </div>
+  const label = state.mode === 'body' ? state.bodyName || '记忆助手' : '无记忆';
 
-      <div className="plm-dsh-pop-section">记忆体（独立人格与长程记忆）</div>
-      <div className="plm-dsh-pop-list">
-        {bodies.map((b) => {
-          const active = state.mode === 'body' && state.bodyId === b.id;
-          return (
-            <button
-              key={b.id}
-              type="button"
-              disabled={busy}
-              className={`plm-dsh-pop-item ${active ? 'active' : ''}`}
-              onClick={() => selectMode({ mode: 'body', bodyId: b.id })}
-            >
-              <span className="plm-dsh-dot" style={{ background: b.color || '#2563eb' }} />
-              <span className="plm-dsh-pop-item-main">
-                <span className="plm-dsh-pop-item-title">
-                  {b.name}
-                  {b.isDefault && <span className="plm-dsh-mini-badge">默认</span>}
-                </span>
-                {b.tagline && <span className="plm-dsh-pop-item-desc">{b.tagline}</span>}
-              </span>
-              {active && <span className="plm-dsh-check">✓</span>}
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="plm-dsh-pop-divider" />
-
-      <button
-        type="button"
-        disabled={busy}
-        className={`plm-dsh-pop-item ${state.mode === 'stateless' ? 'active' : ''}`}
-        onClick={() => selectMode({ mode: 'stateless' })}
+  if (state.locked) {
+    return (
+      <span
+        className={`plm-dsh-readonly ${state.mode === 'stateless' ? 'is-stateless' : ''}`}
+        title="对话已开始，如需切换请新建对话"
       >
-        <span className="plm-dsh-dot stateless" />
-        <span className="plm-dsh-pop-item-main">
-          <span className="plm-dsh-pop-item-title">工作模式（无记忆）</span>
-          <span className="plm-dsh-pop-item-desc">不注入记忆提示词，隐藏记忆工具</span>
-        </span>
-        {state.mode === 'stateless' && <span className="plm-dsh-check">✓</span>}
-      </button>
-
-      {state.mode === 'body' && (
-        <>
-          <div className="plm-dsh-pop-divider" />
-          <label className="plm-dsh-pop-toggle">
-            <span>每轮自动联想预取</span>
-            <input
-              type="checkbox"
-              checked={Boolean(state.autoPrefetch)}
-              disabled={busy}
-              onChange={(e) => updateSessionState(sessionId, { autoPrefetch: e.target.checked })}
-            />
-          </label>
-        </>
-      )}
-
-      <div className="plm-dsh-pop-divider" />
-      <button
-        type="button"
-        className="plm-dsh-pop-footer-btn"
-        onClick={() => {
-          if (state.bodyId) setActiveCenterBodyId(state.bodyId);
-          onClose?.();
-          openMemoryCenter?.();
-        }}
-      >
-        打开记忆中心管理记忆体 →
-      </button>
-    </>
-  );
-}
-
-/**
- * 插槽 1：新建对话 Hero 顶排（紧邻 Desktop v / PTC 模式 v）
- */
-export function HeroMemorySelector({ sessionId, openMemoryCenter }) {
-  const { state, bodies } = useSessionMemory(sessionId);
-  const [open, setOpen] = useState(false);
-  const btnRef = useRef(null);
+        <span
+          className={`plm-dsh-dot ${state.mode === 'stateless' ? 'stateless' : ''}`}
+          style={state.mode === 'body' ? { background: state.bodyColor || '#2563eb' } : undefined}
+        />
+        <span>{label}</span>
+      </span>
+    );
+  }
 
   return (
     <>
@@ -207,27 +152,69 @@ export function HeroMemorySelector({ sessionId, openMemoryCenter }) {
         type="button"
         className={`plm-dsh-trigger plm-dsh-trigger-hero ${state.mode === 'stateless' ? 'is-stateless' : ''}`}
         onClick={() => {
+          setErrMsg('');
           refreshBodies().catch(() => {});
+          refreshSessionState(sessionId).catch(() => {});
           setOpen((v) => !v);
         }}
-        title="切换当前对话的记忆体或无记忆工作模式"
+        title="开始对话前可选择记忆 AI 或无记忆"
       >
         <span
           className={`plm-dsh-dot ${state.mode === 'stateless' ? 'stateless' : ''}`}
           style={state.mode === 'body' ? { background: state.bodyColor || '#2563eb' } : undefined}
         />
-        <span>{state.mode === 'body' ? state.bodyName || '记忆体' : '无记忆'}</span>
+        <span>{label}</span>
         <ChevronDown />
       </button>
       {open && (
         <MemoryPopover anchorEl={btnRef.current} placement="down" onClose={() => setOpen(false)}>
-          <ModeSwitcherMenu
-            sessionId={sessionId}
-            state={state}
-            bodies={bodies}
-            onClose={() => setOpen(false)}
-            openMemoryCenter={openMemoryCenter}
-          />
+          <div className="plm-dsh-pop-head">
+            <span>选择记忆</span>
+            <span className="plm-dsh-pop-sub">开始对话后锁定</span>
+          </div>
+
+          {errMsg && <div className="plm-dsh-pop-err">{errMsg}</div>}
+
+          <div className="plm-dsh-pop-list">
+            {bodies.map((b) => {
+              const active = state.mode === 'body' && state.bodyId === b.id;
+              return (
+                <button
+                  key={b.id}
+                  type="button"
+                  disabled={busy}
+                  className={`plm-dsh-pop-item ${active ? 'active' : ''}`}
+                  onClick={() => selectMode({ mode: 'body', bodyId: b.id })}
+                >
+                  <span className="plm-dsh-dot" style={{ background: b.color || '#2563eb' }} />
+                  <span className="plm-dsh-pop-item-main">
+                    <span className="plm-dsh-pop-item-title">
+                      {b.name}
+                      {b.isDefault && <span className="plm-dsh-mini-badge">默认</span>}
+                    </span>
+                    {b.tagline && <span className="plm-dsh-pop-item-desc">{b.tagline}</span>}
+                  </span>
+                  {active && <span className="plm-dsh-check">✓</span>}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="plm-dsh-pop-divider" />
+
+          <button
+            type="button"
+            disabled={busy}
+            className={`plm-dsh-pop-item ${state.mode === 'stateless' ? 'active' : ''}`}
+            onClick={() => selectMode({ mode: 'stateless' })}
+          >
+            <span className="plm-dsh-dot stateless" />
+            <span className="plm-dsh-pop-item-main">
+              <span className="plm-dsh-pop-item-title">无记忆</span>
+              <span className="plm-dsh-pop-item-desc">纯对话，不读取也不记录记忆</span>
+            </span>
+            {state.mode === 'stateless' && <span className="plm-dsh-check">✓</span>}
+          </button>
         </MemoryPopover>
       )}
     </>
@@ -235,56 +222,44 @@ export function HeroMemorySelector({ sessionId, openMemoryCenter }) {
 }
 
 /**
- * 插槽 2：输入框底部左侧工具栏（紧邻 + / 工作区内修改 v）
+ * 插槽 2：对话框底部左侧工具栏
+ * - 新建对话 Hero 阶段不重复渲染（上方已有唯一选择入口）
+ * - 对话开始后仅显示安静的只读标识，不可再中途切换
  */
-export function ComposerMemoryButton({ sessionId, openMemoryCenter }) {
-  const { state, bodies } = useSessionMemory(sessionId);
-  const [open, setOpen] = useState(false);
-  const btnRef = useRef(null);
+export function ComposerMemoryBadge({ sessionId }) {
+  const { state, heroActive } = useSessionMemory(sessionId);
+
+  // 新建对话尚未发言时，Hero 上方已有唯一选择入口，下方不重复显示
+  if (heroActive && !state.locked) return null;
+
+  const label = state.mode === 'body' ? state.bodyName || '记忆助手' : '无记忆';
 
   return (
-    <>
-      <button
-        ref={btnRef}
-        type="button"
-        className={`plm-dsh-trigger ${state.mode === 'stateless' ? 'is-stateless' : ''}`}
-        onClick={() => {
-          refreshBodies().catch(() => {});
-          setOpen((v) => !v);
-        }}
-        title={state.mode === 'body' ? `当前记忆体：${state.bodyName}` : '当前处于无记忆工作模式'}
-      >
-        <span
-          className={`plm-dsh-dot ${state.mode === 'stateless' ? 'stateless' : ''}`}
-          style={state.mode === 'body' ? { background: state.bodyColor || '#2563eb' } : undefined}
-        />
-        <span>{state.mode === 'body' ? state.bodyName || '记忆体' : '无记忆'}</span>
-        <ChevronDown />
-      </button>
-      {open && (
-        <MemoryPopover anchorEl={btnRef.current} placement="up" onClose={() => setOpen(false)}>
-          <ModeSwitcherMenu
-            sessionId={sessionId}
-            state={state}
-            bodies={bodies}
-            onClose={() => setOpen(false)}
-            openMemoryCenter={openMemoryCenter}
-          />
-        </MemoryPopover>
-      )}
-    </>
+    <span
+      className={`plm-dsh-readonly ${state.mode === 'stateless' ? 'is-stateless' : ''}`}
+      title={
+        state.mode === 'body'
+          ? `当前由「${label}」陪伴记忆，如需切换请新建对话`
+          : '当前为无记忆对话，如需启用记忆请新建对话'
+      }
+    >
+      <span
+        className={`plm-dsh-dot ${state.mode === 'stateless' ? 'stateless' : ''}`}
+        style={state.mode === 'body' ? { background: state.bodyColor || '#2563eb' } : undefined}
+      />
+      <span>{label}</span>
+    </span>
   );
 }
 
 /**
- * 插槽 3：对话顶栏右侧工具区（仅记忆体模式下展示，点击查看本轮主动预取与有效事实）
+ * 插槽 3：对话顶栏右侧（仅记忆模式下显示，点击可查看本轮想起的记忆片段）
  */
-export function HeaderRecallBadge({ sessionId, openMemoryCenter }) {
+export function HeaderRecallBadge({ sessionId }) {
   const { state } = useSessionMemory(sessionId);
   const [open, setOpen] = useState(false);
   const btnRef = useRef(null);
 
-  // 轻量轮询刷新当前会话最新预取状态（当弹窗打开或处于记忆体模式时）
   useEffect(() => {
     if (!open || !sessionId) return;
     refreshSessionState(sessionId).catch(() => {});
@@ -293,6 +268,7 @@ export function HeaderRecallBadge({ sessionId, openMemoryCenter }) {
   if (state.mode !== 'body') return null;
 
   const hits = (state.lastRecall?.hitsCount || 0) + (state.lastRecall?.factsCount || 0);
+  if (hits === 0 && !open) return null;
 
   return (
     <>
@@ -304,11 +280,10 @@ export function HeaderRecallBadge({ sessionId, openMemoryCenter }) {
           if (sessionId) refreshSessionState(sessionId).catch(() => {});
           setOpen((v) => !v);
         }}
-        title={`当前记忆体：${state.bodyName}（点击查看本轮记忆召回）`}
+        title="查看本轮想起的记忆"
       >
         <span className="plm-dsh-dot" style={{ background: state.bodyColor || '#2563eb' }} />
-        <span>{state.bodyName}</span>
-        {hits > 0 && <span className="plm-dsh-pill-count">{hits}</span>}
+        <span>想起 {hits} 条记忆</span>
       </button>
 
       {open && (
@@ -316,51 +291,26 @@ export function HeaderRecallBadge({ sessionId, openMemoryCenter }) {
           <div className="plm-dsh-pop-head">
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <span className="plm-dsh-dot" style={{ background: state.bodyColor || '#2563eb' }} />
-              {state.bodyName}
-            </span>
-            <span className="plm-dsh-pop-sub">
-              {state.lastRecall ? `${state.lastRecall.elapsedMs}ms` : '待触发预取'}
+              {state.bodyName} · 本轮记忆
             </span>
           </div>
 
-          {!state.lastRecall ? (
-            <div className="plm-dsh-recall-empty">
-              发送消息后，这里会实时展示本轮通过三路混合检索与双时态事实层联想到的记忆片段。
-            </div>
-          ) : (
-            <div className="plm-dsh-recall-list">
-              {(state.lastRecall.facts || []).map((f) => (
-                <div key={f.id} className="plm-dsh-recall-card">
-                  <div className="plm-dsh-recall-path">事实 · {f.subject} · {f.predicate}</div>
-                  <div className="plm-dsh-recall-snippet">{f.object}</div>
+          <div className="plm-dsh-recall-list">
+            {(state.lastRecall?.facts || []).map((f) => (
+              <div key={f.id} className="plm-dsh-recall-card">
+                <div className="plm-dsh-recall-path">事实 · {f.subject} · {f.predicate}</div>
+                <div className="plm-dsh-recall-snippet">{f.object}</div>
+              </div>
+            ))}
+            {(state.lastRecall?.results || []).map((r, i) => (
+              <div key={`${r.path}:${r.lineStart}:${i}`} className="plm-dsh-recall-card">
+                <div className="plm-dsh-recall-path">
+                  {r.path} (L{r.lineStart}-{r.lineEnd})
                 </div>
-              ))}
-              {(state.lastRecall.results || []).map((r, i) => (
-                <div key={`${r.path}:${r.lineStart}:${i}`} className="plm-dsh-recall-card">
-                  <div className="plm-dsh-recall-path">
-                    {r.path} (L{r.lineStart}-{r.lineEnd})
-                  </div>
-                  <div className="plm-dsh-recall-snippet">{String(r.snippet || '').slice(0, 110)}</div>
-                </div>
-              ))}
-              {hits === 0 && (
-                <div className="plm-dsh-recall-empty">上一轮未命中额外外部片段（已注入核心人设记忆）。</div>
-              )}
-            </div>
-          )}
-
-          <div className="plm-dsh-pop-divider" />
-          <button
-            type="button"
-            className="plm-dsh-pop-footer-btn"
-            onClick={() => {
-              if (state.bodyId) setActiveCenterBodyId(state.bodyId);
-              onClose?.();
-              openMemoryCenter?.();
-            }}
-          >
-            打开「{state.bodyName}」记忆中心 →
-          </button>
+                <div className="plm-dsh-recall-snippet">{String(r.snippet || '').slice(0, 110)}</div>
+              </div>
+            ))}
+          </div>
         </MemoryPopover>
       )}
     </>

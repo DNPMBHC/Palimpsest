@@ -2,6 +2,7 @@ import { palimpsestRpc } from './rpc.js';
 
 const listeners = new Set();
 const sessionMap = new Map();
+const heroSessions = new Set();
 let bodiesSnapshot = { defaultMode: 'body', defaultBodyId: 'default', defaultMergePolicy: 'auto', bodies: [] };
 let activeCenterBodyId = '';
 let bodiesLoaded = false;
@@ -19,6 +20,18 @@ function notify() {
 export function subscribePalimpsestStore(fn) {
   listeners.add(fn);
   return () => listeners.delete(fn);
+}
+
+export function markHeroMounted(sessionId, mounted) {
+  const sid = String(sessionId || '__default__');
+  const changed = mounted ? !heroSessions.has(sid) : heroSessions.has(sid);
+  if (mounted) heroSessions.add(sid);
+  else heroSessions.delete(sid);
+  if (changed) notify();
+}
+
+export function isHeroMounted(sessionId) {
+  return heroSessions.has(String(sessionId || '__default__'));
 }
 
 export function getBodiesSnapshot() {

@@ -854,3 +854,30 @@ body[data-ds-dark-theme] .plm-dsh-popover,
 .plm-cap-fill.over {
   background: var(--plm-danger);
 }
+
+.plm-dsh-readonly {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  color: var(--dsw-alias-label-secondary, #5a6070);
+  font-family: inherit;
+  font-size: 12.2px;
+  font-weight: 500;
+  white-space: nowrap;
+  user-select: none;
+  cursor: default;
+}
+.plm-dsh-readonly.is-stateless {
+  color: var(--dsw-alias-label-tertiary, #8c92a2);
+}
+.plm-dsh-pop-err {
+  margin: 4px 6px 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(220, 38, 38, 0.1);
+  color: #dc2626;
+  font-size: 11.5px;
+}

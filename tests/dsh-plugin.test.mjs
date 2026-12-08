@@ -156,7 +156,8 @@ test('DSH Host 产物 (lib/index.js): 多记忆体隔离、无记忆模式 0 注
     const prefix1 = harness.sections[0].text({ agent: { sessionId: 'sess-default' } });
     const prefix2 = harness.sections[0].text({ agent: { sessionId: 'sess-default' } });
     assert.equal(prefix1, prefix2);
-    assert.ok(prefix1.includes('Palimpsest'));
+    assert.ok(prefix1.includes('默认记忆助手'), '默认记忆 AI 名称应与插件名解耦');
+    assert.ok(!prefix1.includes('Palimpsest 四层混合'), '系统提示词中不应混入插件架构名称');
 
     // 2. 会话切换到「无记忆工作模式」：0 字节前缀注入、0 动态预取、7 个工具全部隐藏
     const sw = await callFetchRpc(route, 'session:setState', { sessionId: 'sess-work', mode: 'stateless' });
@@ -199,7 +200,7 @@ test('DSH Host 产物 (lib/index.js): 多记忆体隔离、无记忆模式 0 注
     assert.equal(archFiles.result.some((f) => f.path === 'notes/a.md'), true);
     assert.equal(archFiles.result.some((f) => f.path === 'notes/b.md'), true);
 
-    // 4. 自动预取验证（sess-default 收到消息后，session:getState 应可查看 lastRecall 详情）
+    // 4. 自动预取与首条消息自动锁定验证：发过消息后不可更改为无记忆或其他记忆 AI
     harness.ctx.emit(
       'session/event',
       { id: 'sess-default' },
@@ -209,7 +210,14 @@ test('DSH Host 产物 (lib/index.js): 多记忆体隔离、无记忆模式 0 注
     const dynCtx = harness.contexts[0].text({ agent: { sessionId: 'sess-default' } });
     assert.ok(dynCtx.includes('SQLite FTS5 trigram'));
     const sessInfo = await callFetchRpc(route, 'session:getState', { sessionId: 'sess-default' });
+    assert.equal(sessInfo.result.locked, true, '发过第一条消息后会话必须自动锁定');
     assert.ok(sessInfo.result.lastRecall && sessInfo.result.lastRecall.hitsCount >= 1);
+
+    // 锁定后尝试改为无记忆或其他记忆 AI 必须被后端拒绝
+    const lockedToStateless = await callFetchRpc(route, 'session:setState', { sessionId: 'sess-default', mode: 'stateless' });
+    assert.equal(lockedToStateless.ok, false, '锁定后的会话不得更改为无记忆');
+    const lockedToOther = await callFetchRpc(route, 'session:setState', { sessionId: 'sess-default', mode: 'body', bodyId: archBodyId });
+    assert.equal(lockedToOther.ok, false, '锁定后的会话不得更换其他记忆 AI');
 
     // 5. 单文件历史版本回滚验证
     await writeTool.execute(
@@ -327,10 +335,11 @@ test('DSH Client 产物 (lib/client.js): 5 大原生插槽注册（含对话界�
   assert.ok(slotNames.includes('conversation.input.left'));
   assert.ok(slotNames.includes('conversation.session.header.utilities'));
 
-  // 验证对话插槽提供的 openMemoryCenter 可一键跳转至记忆中心主面板
+  // 验证对话插槽注入 sessionId，且不再暴露多余的自动预取开关或无效打开记忆中心文案
+  const heroSlot = registeredSlots.find((s) => s.meta.name === 'conversation.hero.options');
+  assert.equal(heroSlot.meta.inject('sess-123').sessionId, 'sess-123');
   const composerSlot = registeredSlots.find((s) => s.meta.name === 'conversation.input.left');
-  const injectedProps = composerSlot.meta.inject('sess-123');
-  assert.equal(injectedProps.sessionId, 'sess-123');
-  injectedProps.openMemoryCenter();
-  assert.equal(selectedPanel, 'palimpsest-memory');
+  assert.equal(composerSlot.meta.inject('sess-123').sessionId, 'sess-123');
+  assert.ok(!clientCode.includes('每轮自动联想预取'), '不应再向用户暴露奇怪的自动联想预取开关');
+  assert.ok(!clientCode.includes('打开记忆中心管理记忆体'), '对话框中不应再包含多余的打开记忆中心按钮');
 });
