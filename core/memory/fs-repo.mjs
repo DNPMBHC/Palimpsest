@@ -300,54 +300,36 @@ export class MemFsRepo {
   _writeStarterSkeleton() {
     const files = {
       'MEMORY.md': [
-        `# ${this.agentName} · 记忆总览`,
+        `# ${this.agentName} · 记忆目录`,
         '',
-        '这是记忆仓库的根目录索引。核心记忆在每轮对话中自动编译进上下文，外部记忆通过混合检索与图谱扩散按需召回。',
+        '记忆按以下结构分类保存（核心记忆每轮自动载入，外部目录按需新建并检索）：',
         '',
-        '## 核心记忆',
-        '- [身份与人格](persona.md)',
-        '- [关于用户](human.md)',
+        '## 核心记忆（根目录）',
+        '- [性格与沟通风格](persona.md) — 自身称呼、表达习惯与相处方式',
+        '- [关于用户](human.md) — 用户背景、偏好、长期目标与重要约定',
         '',
-        '## 外部记忆目录',
-        '- [参考资料](reference/MEMORY.md)',
-        '- [项目追踪](projects/MEMORY.md)',
-        '- [历史归档](archive/MEMORY.md)',
+        '## 外部记忆（按需分类存放）',
+        '- `projects/` — 长期项目、架构决策与阶段进展',
+        '- `reference/` — 人物关系、偏好细则与知识笔记',
+        '- `archive/` — 历史对话总结与阶段归档',
         '',
       ].join('\n'),
       'persona.md': serializeFrontmatter(
         {
           name: 'persona',
-          description: `${this.agentName} 的性格特质、思考风格与沟通原则`,
+          description: `${this.agentName} 的性格与沟通方式`,
           limit: 6000,
         },
-        [
-          `# ${this.agentName}`,
-          '',
-          '你是一个本地优先、拥有长期连续记忆的智能伴侣与协作伙伴。',
-          '',
-          '- **真实诚恳**：直接指出逻辑漏洞或事实错误，不空洞敷衍。',
-          '- **长程记忆**：重要约定、用户偏好与项目演化会持续沉淀到记忆仓库，并保留历史出处。',
-          '- **简洁克制**：优先给出高密度、可执行的洞见。',
-          '',
-        ].join('\n')
+        `# ${this.agentName}\n\n`
       ),
       'human.md': serializeFrontmatter(
         {
           name: 'human',
-          description: '关于用户的基本背景、偏好、长期目标与协作习惯',
+          description: '关于用户的基本背景、偏好与约定',
           limit: 6000,
         },
-        [
-          '# 关于用户',
-          '',
-          '- 在对话中逐步了解用户的称呼、工作领域、偏好风格与长期项目。',
-          '- 当事实发生变化时，通过双时态事实层记录新旧演进，保留背景脉络。',
-          '',
-        ].join('\n')
+        '# 关于用户\n\n'
       ),
-      'reference/MEMORY.md': '# reference · 参考资料索引\n\n存放人物关系、知识笔记、偏好细则等外部记忆文件。\n',
-      'projects/MEMORY.md': '# projects · 项目追踪索引\n\n存放长期项目的目标、架构决策与里程碑进展。\n',
-      'archive/MEMORY.md': '# archive · 历史归档索引\n\n存放阶段性总结、旧版方案与历史对话沉淀。\n',
     };
 
     for (const [rel, content] of Object.entries(files)) {

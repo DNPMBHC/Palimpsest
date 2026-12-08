@@ -169,7 +169,13 @@ test('DSH Host 产物 (lib/index.js): 多记忆体隔离、无记忆模式 0 注
       assert.equal(opt.when({ agent: { sessionId: 'sess-work' } }), false, `无记忆模式下工具 ${toolName} 必须隐藏`);
     }
 
-    // 3. 多记忆体创建 & 跨会话严格隔离 & 并发写锁
+    // 3. 多记忆体创建 & 纯净框架初始化校验 & 跨会话严格隔离 & 并发写锁
+    const blankBody = await callFetchRpc(route, 'bodies:create', { name: '白纸助手' });
+    assert.equal(blankBody.ok, true);
+    assert.equal(blankBody.result.filesCount, 3, '新建空白记忆 AI 应仅初始化 3 个目录框架文件（MEMORY.md / persona.md / human.md）');
+    assert.equal(blankBody.result.factsStats.active, 0, '新建空白记忆 AI 不应从框架模板抽出假事实');
+    assert.equal(blankBody.result.tagline, '', '未填写简介时不应残留旧默认副标题');
+
     const createdBody = await callFetchRpc(route, 'bodies:create', {
       name: '架构顾问',
       tagline: '专注系统设计与代码评审',
@@ -344,4 +350,6 @@ test('DSH Client 产物 (lib/client.js): 5 大原生插槽注册（含对话界�
   assert.ok(!clientCode.includes('每轮自动联想预取'), '不应再向用户暴露奇怪的自动联想预取开关');
   assert.ok(!clientCode.includes('打开记忆中心管理记忆体'), '对话框中不应再包含多余的打开记忆中心按钮');
   assert.ok(clientCode.includes('.plm-modal-backdrop') && clientCode.includes('--plm-elevated'), 'Portal 弹窗必须继承 --plm-* 主题变量');
+  assert.ok(clientCode.includes('.plm-diff-item') && clientCode.includes('flex-shrink: 0'), 'Diff 文件项必须声明 flex-shrink: 0 防止纵向挤压裁切');
+  assert.ok(!clientCode.includes('MEMORY PROFILE') && !clientCode.includes('01 / PROFILES'), '不应保留生硬英文装饰标签');
 });

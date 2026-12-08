@@ -46,7 +46,7 @@ export function detectMemfsDir(inputDir) {
 
 export function guessPersonaInfo(memoryDir, fallbackName = '默认记忆助手') {
   let name = fallbackName;
-  let tagline = '拥有长期记忆的个人助手';
+  let tagline = '';
   try {
     const persona = path.join(memoryDir, 'persona.md');
     if (fs.existsSync(persona)) {
@@ -214,7 +214,9 @@ export class MemoryBodyManager {
     facts.restoreFromBackupIfEmpty();
 
     await index.syncFromRepo(repo);
-    if (facts.getStats().total === 0) {
+    // 仅针对「接入已有本地记忆库（mounted）」执行存量启发式事实扫描；
+    // 新建空白记忆 AI 保持 0 条初始事实，避免从空框架里抽出假事实。
+    if (meta.mounted && facts.getStats().total === 0) {
       facts.extractHeuristicFactsFromRepo(repo);
     }
 
@@ -322,7 +324,7 @@ export class MemoryBodyManager {
     const meta = {
       id,
       name: cleanName,
-      tagline: String(tagline || '').trim() || '本地优先 · 长程连续记忆体',
+      tagline: String(tagline || '').trim(),
       color: chosenColor,
       memoryDir,
       mounted: false,
@@ -401,7 +403,7 @@ export class MemoryBodyManager {
     if (!meta) throw new Error(`未找到记忆体: ${bodyId}`);
 
     if (typeof patch.name === 'string' && patch.name.trim()) meta.name = patch.name.trim();
-    if (typeof patch.tagline === 'string') meta.tagline = patch.tagline.trim() || meta.tagline;
+    if (typeof patch.tagline === 'string') meta.tagline = patch.tagline.trim();
     if (typeof patch.color === 'string' && patch.color.trim()) meta.color = patch.color.trim();
     if (patch.setAsDefault === true) this.config.defaultBodyId = meta.id;
 
