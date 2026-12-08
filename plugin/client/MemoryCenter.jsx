@@ -103,8 +103,10 @@ function computeGraphLayout(nodes = []) {
 
     labels.push({
       name: GROUP_LABELS[gName] || gName,
-      x: (minX + maxX) / 2,
-      y: minY + 4,
+      x: minX,
+      y: minY,
+      w: Math.max(96, maxX - minX),
+      h: Math.max(82, maxY - minY),
       minX,
       maxX,
       minY,
@@ -198,21 +200,29 @@ function GraphCanvas({ graph, onOpenFile }) {
           setZoom((z) => Math.max(0.45, Math.min(2.6, Number((z * (e.deltaY < 0 ? 1.12 : 0.89)).toFixed(3)))));
         }}
       >
-        {/* 去除生硬分组框线，仅留极轻分类字标 */}
+        {/* 无粗硬边框的柔和圆角色块分组域，保持空间层次而不杂乱 */}
         {layout.labels.map((b) => (
-          <text
-            key={b.name + b.x}
-            x={b.x}
-            y={b.y}
-            textAnchor="middle"
-            fill="var(--plm-fg-3)"
-            fontSize="10"
-            fontWeight="500"
-            letterSpacing="0.06em"
-            opacity="0.72"
-          >
-            {b.name}
-          </text>
+          <g key={b.name + b.x}>
+            <rect
+              x={b.x}
+              y={b.y}
+              width={b.w}
+              height={b.h}
+              rx="12"
+              fill="var(--plm-group-tint)"
+              stroke="none"
+            />
+            <text
+              x={b.x + 10}
+              y={b.y - 7}
+              fill="var(--plm-fg-3)"
+              fontSize="10"
+              fontWeight="500"
+              letterSpacing="0.06em"
+            >
+              {b.name}
+            </text>
+          </g>
         ))}
 
         {edges.map((e, i) => {
@@ -229,14 +239,15 @@ function GraphCanvas({ graph, onOpenFile }) {
               x2={t.x}
               y2={t.y}
               stroke={hl ? 'var(--plm-primary)' : 'var(--plm-border-strong)'}
-              strokeWidth={hl ? 1.6 : 1}
-              strokeOpacity={dim ? 0.12 : hl ? 0.9 : 0.45}
+              strokeWidth={hl ? 1.8 : 1}
+              strokeOpacity={dim ? 0.12 : hl ? 0.92 : 0.48}
               strokeDasharray={e.kind === 'index' ? '3 3' : undefined}
             />
           );
         })}
 
         {[...layout.nodeMap.values()].map((n) => {
+          const isHovered = hoveredId === n.id;
           const dim = connectedSet && !connectedSet.has(n.id);
           const shortLabel = n.label.length > 14 ? `${n.label.slice(0, 12)}…` : n.label;
           return (
@@ -249,7 +260,10 @@ function GraphCanvas({ graph, onOpenFile }) {
               onMouseLeave={() => setHoveredId(null)}
               onClick={() => n.isMarkdown && onOpenFile?.(n.path)}
             >
-              <circle r={n.r} fill={nodeColor(n.tier)} stroke="var(--plm-surface)" strokeWidth="2" />
+              {isHovered && (
+                <circle r={n.r + 6} fill={nodeColor(n.tier)} opacity="0.16" />
+              )}
+              <circle r={n.r} fill={nodeColor(n.tier)} stroke="var(--plm-canvas)" strokeWidth="2" />
               <text y={n.r + 14} textAnchor="middle" fill="var(--plm-fg-2)" fontSize="10" fontFamily="var(--plm-mono)">
                 {shortLabel}
               </text>
@@ -268,19 +282,29 @@ function GraphCanvas({ graph, onOpenFile }) {
         </div>
       )}
 
-      {/* 单行极轻图例，不套方框 */}
-      <div className="plm-legend-line">
-        <span className="plm-legend-item">
-          <span style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--plm-primary)' }} />
-          核心
-        </span>
-        <span className="plm-legend-item">
-          <span style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--plm-fg-2)' }} />
-          外部
-        </span>
-        <span>·</span>
-        <span>实线 引用</span>
-        <span>虚线 索引</span>
+      {/* 毛玻璃 3 栏图例浮层 */}
+      <div className="plm-legend-glass">
+        <div className="plm-legend-col">
+          <span className="plm-legend-head">层级</span>
+          <span className="plm-legend-item">
+            <span style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--plm-primary)' }} />
+            核心
+          </span>
+          <span className="plm-legend-item">
+            <span style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--plm-fg-2)' }} />
+            外部
+          </span>
+        </div>
+        <div className="plm-legend-col">
+          <span className="plm-legend-head">篇幅</span>
+          <span>大圆 ≥ 10k</span>
+          <span>小圆 &lt; 2k</span>
+        </div>
+        <div className="plm-legend-col">
+          <span className="plm-legend-head">连线</span>
+          <span>实线 · 引用</span>
+          <span>虚线 · 索引</span>
+        </div>
       </div>
 
       <div className="plm-zoom-stack">
@@ -357,12 +381,7 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile }
     <div className="plm-history-root">
       <div className="plm-heatmap-section">
         <div className="plm-section-head">
-          <div style={{ display: 'flex', alignItems: 'baseline', gap: 10 }}>
-            <span className="plm-section-title">演化记录</span>
-            <span className="plm-section-meta">
-              近 6 个月 {history?.totalLast6Months ?? commits.length} 次变动
-            </span>
-          </div>
+          <span className="plm-section-title">最近记忆演化</span>
           <button className="plm-btn plm-btn-sm" onClick={onRefresh}>刷新</button>
         </div>
         <div style={{ display: 'flex', gap: 3, overflowX: 'auto', paddingBottom: 2 }}>
@@ -370,10 +389,22 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile }
             <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
               <span style={{ height: 14, fontSize: 10, color: 'var(--plm-fg-3)', whiteSpace: 'nowrap' }}>{w.label}</span>
               {w.cells.map((c) => (
-                <div key={c.date} className={`plm-heatmap-cell l${c.level}`} title={`${c.date}：${c.count} 次变动`} />
+                <div key={c.date} className={`plm-heatmap-cell l${c.level}`} title={`${c.date}：${c.count} 次演化`} />
               ))}
             </div>
           ))}
+        </div>
+        <div className="plm-heatmap-foot">
+          <span>过去 6 个月共 {history?.totalLast6Months ?? commits.length} 次演化</span>
+          <span className="plm-heatmap-scale">
+            <span>少</span>
+            <span className="plm-heatmap-cell" />
+            <span className="plm-heatmap-cell l1" />
+            <span className="plm-heatmap-cell l2" />
+            <span className="plm-heatmap-cell l3" />
+            <span className="plm-heatmap-cell l4" />
+            <span>多</span>
+          </span>
         </div>
       </div>
 
