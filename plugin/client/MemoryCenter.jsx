@@ -545,6 +545,11 @@ export default function MemoryCenter() {
   const [editingBodyId, setEditingBodyId] = useState('');
   const [editBodyName, setEditBodyName] = useState('');
   const [editBodyTagline, setEditBodyTagline] = useState('');
+  // 两次确认删除状态：step 1（选择范围）-> step 2（输入 AI 名称最终确认）
+  const [deleteTarget, setDeleteTarget] = useState(null); // body meta
+  const [deleteStep, setDeleteStep] = useState(0); // 0 | 1 | 2
+  const [deleteFilesFlag, setDeleteFilesFlag] = useState(false);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
   const [newBodyName, setNewBodyName] = useState('');
   const [newBodyTagline, setNewBodyTagline] = useState('');
   const [newBodyPersona, setNewBodyPersona] = useState('');
@@ -552,7 +557,7 @@ export default function MemoryCenter() {
   const [mountName, setMountName] = useState('');
   const [busy, setBusy] = useState(false);
 
-  // 同步外部（例如对话顶栏点击「打开记忆中心」）切换的目标记忆体
+  // 同步外部切换的目标记忆体
   useEffect(() => {
     return subscribePalimpsestStore(() => {
       const target = getActiveCenterBodyId();
@@ -566,22 +571,37 @@ export default function MemoryCenter() {
     setError('');
     try {
       const bid = targetBodyId || undefined;
-      const [st, fl, gr, hi, fa, dr, fb, rep] = await Promise.all([
-        palimpsestRpc('status', { bodyId: bid }),
-        palimpsestRpc('memory:list', { bodyId: bid }),
-        palimpsestRpc('memory:graph', { bodyId: bid }),
-        palimpsestRpc('memory:history', { bodyId: bid, limit: 80 }),
-        palimpsestRpc('facts:list', { bodyId: bid, status: 'all', limit: 150 }),
-        palimpsestRpc('dream:list', { bodyId: bid }),
-        palimpsestRpc('curator:listFeedback', { bodyId: bid }).catch(() => []),
-        palimpsestRpc('curator:listReports', { bodyId: bid }).catch(() => []),
-      ]);
+      const st = await palimpsestRpc('status', { bodyId: bid });
       setStatus(st);
       setBodies(st.bodies || []);
-      if (st.bodyId && st.bodyId !== activeBodyId) {
+      if (st.empty || !st.bodyId) {
+        setFiles([]);
+        setGraph({ nodes: [], edges: [] });
+        setHistory({ commits: [], heatmap: { cells: [] } });
+        setFacts([]);
+        setDreams([]);
+        setFeedbackList([]);
+        setAuditReports([]);
+        setSelectedPath('');
+        setContent('');
+        setSavedContent('');
+        return;
+      }
+
+      if (st.bodyId !== activeBodyId) {
         setActiveBodyId(st.bodyId);
         setActiveCenterBodyId(st.bodyId);
       }
+
+      const [fl, gr, hi, fa, dr, fb, rep] = await Promise.all([
+        palimpsestRpc('memory:list', { bodyId: st.bodyId }),
+        palimpsestRpc('memory:graph', { bodyId: st.bodyId }),
+        palimpsestRpc('memory:history', { bodyId: st.bodyId, limit: 80 }),
+        palimpsestRpc('facts:list', { bodyId: st.bodyId, status: 'all', limit: 150 }),
+        palimpsestRpc('dream:list', { bodyId: st.bodyId }),
+        palimpsestRpc('curator:listFeedback', { bodyId: st.bodyId }).catch(() => []),
+        palimpsestRpc('curator:listReports', { bodyId: st.bodyId }).catch(() => []),
+      ]);
       setFiles(fl);
       setGraph(gr);
       setHistory(hi);
@@ -619,76 +639,137 @@ export default function MemoryCenter() {
     }
   };
 
+  const resetDeleteFlow = () => {
+    setDeleteTarget(null);
+    setDeleteStep(0);
+    setDeleteFilesFlag(false);
+    setDeleteConfirmInput('');
+  };
+
   const pendingDreams = dreams.filter((d) => d.status === 'pending_review');
   const currentBodyColor = status?.color || '#2563eb';
+  const isEmpty = Boolean(status?.empty || (status && bodies.length === 0));
 
   return (
     <div className="plm-root">
-      <header className="plm-header">
-        <div className="plm-title-row">
-          <span className="plm-dsh-dot" style={{ width: 9, height: 9, background: currentBodyColor }} />
-          {bodies.length > 1 ? (
-            <select
-              className="plm-select"
-              style={{ width: 'auto', padding: '4px 10px', fontWeight: 600, fontSize: 14.5 }}
-              value={activeBodyId}
-              onChange={(e) => {
-                setActiveBodyId(e.target.value);
-                setActiveCenterBodyId(e.target.value);
+      {/* 顶部独立记忆 AI 切换条（清晰传达不同记忆 AI 各自独立拥有记忆） */}
+      <nav className="plm-body-strip" aria-label="切换记忆 AI">
+        <span className="plm-body-strip-label">记忆 AI</span>
+        {bodies.map((b) => {
+          const active = b.id === activeBodyId && !isEmpty;
+          return (
+            <button
+              key={b.id}
+              type="button"
+              className={`plm-body-tab ${active ? 'active' : ''}`}
+              onClick={() => {
+                setActiveBodyId(b.id);
+                setActiveCenterBodyId(b.id);
               }}
-              aria-label="切换当前记忆体"
             >
-              {bodies.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.name}{b.isDefault ? '（默认）' : ''}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <span className="plm-title">{status?.agentName || '默认记忆助手'}</span>
-          )}
-          <span className="plm-meta-pill">
-            {status?.filesCount || 0} 篇记忆 · {status?.factsStats?.active || 0} 条事实
-            {status?.overLimitCount > 0 ? ` · ${status.overLimitCount} 篇超长` : ''}
-          </span>
-        </div>
+              <span className="plm-dsh-dot" style={{ background: b.color || '#2563eb' }} />
+              <span>{b.name}</span>
+              {b.isDefault && <span className="plm-body-tab-count">默认</span>}
+              {typeof b.filesCount === 'number' && (
+                <span className="plm-body-tab-count">· {b.filesCount}</span>
+              )}
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          className="plm-body-tab"
+          style={{ marginLeft: 'auto', color: 'var(--plm-fg-3)' }}
+          onClick={() => {
+            resetDeleteFlow();
+            setModal('bodies');
+          }}
+        >
+          + 新建 / 管理 AI
+        </button>
+      </nav>
 
-        <div className="plm-actions">
-          <div className="plm-seg">
-            {[
-              ['graph', '关系图'],
-              ['files', '记忆文件'],
-              ['facts', '关键事实'],
-              ['recall', '搜索记忆'],
-            ].map(([k, label]) => (
-              <button key={k} className={`plm-seg-btn ${mode === k ? 'active' : ''}`} onClick={() => setMode(k)}>
-                {label}
-              </button>
-            ))}
+      {isEmpty ? (
+        <div className="plm-empty-hero">
+          <div className="plm-ed-kicker">00 / MEMORY SPACE</div>
+          <h2>还没有记忆 AI</h2>
+          <p>
+            每个记忆 AI 都拥有自己独立的人格、关系记忆和历史时间线。你可以创建一个新的记忆 AI，或直接导入本地已有的记忆目录。
+          </p>
+          <div style={{ display: 'flex', gap: 10 }}>
+            <button
+              className="plm-btn plm-btn-primary"
+              onClick={() => {
+                resetDeleteFlow();
+                setModal('bodies');
+              }}
+            >
+              创建或导入第一个记忆 AI
+            </button>
+            <button className="plm-btn" onClick={() => setModal('import')}>
+              导入聊天记录
+            </button>
           </div>
-
-          <button className="plm-btn" onClick={() => setModal('import')}>
-            导入记忆
-          </button>
-          <button
-            className={`plm-btn ${feedbackList.length > 0 || pendingDreams.length > 0 ? 'plm-btn-primary' : ''}`}
-            onClick={async () => {
-              setOrganizeTab('audit');
-              setModal('organize');
-              palimpsestRpc('curator:listModels').then(setModelsInfo).catch(() => {});
-              palimpsestRpc('import:listDshSessions', { bodyId: activeBodyId })
-                .then((r) => setDshSessions((r.sessions || []).slice(0, 12)))
-                .catch(() => {});
-              palimpsestRpc('memory:lint', { bodyId: activeBodyId }).then(setLintReport).catch(() => {});
-            }}
-          >
-            {feedbackList.length > 0 ? `整理记忆 (${feedbackList.length})` : '整理记忆'}
-          </button>
-          <button className="plm-btn" onClick={() => setModal('bodies')}>
-            管理 AI
-          </button>
         </div>
-      </header>
+      ) : (
+        <>
+          <header className="plm-ed-head">
+            <div>
+              <div className="plm-ed-kicker" style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                <span className="plm-dsh-dot" style={{ background: currentBodyColor }} />
+                <span>{status?.mounted ? 'MOUNTED MEMORY' : 'MEMORY PROFILE'}</span>
+                <span>·</span>
+                <span style={{ fontVariantNumeric: 'tabular-nums' }}>
+                  {status?.filesCount || 0} 篇记忆 · {status?.factsStats?.active || 0} 条事实
+                  {status?.overLimitCount > 0 ? ` · ${status.overLimitCount} 篇超长` : ''}
+                </span>
+              </div>
+              <h1 className="plm-ed-h1">{status?.agentName || '默认记忆助手'}</h1>
+              {status?.tagline && <div className="plm-ed-lead">{status.tagline}</div>}
+            </div>
+
+            <div className="plm-actions">
+              <div className="plm-seg">
+                {[
+                  ['graph', '关系图'],
+                  ['files', '记忆文件'],
+                  ['facts', '关键事实'],
+                  ['recall', '搜索记忆'],
+                ].map(([k, label]) => (
+                  <button key={k} className={`plm-seg-btn ${mode === k ? 'active' : ''}`} onClick={() => setMode(k)}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <button className="plm-btn" onClick={() => setModal('import')}>
+                导入记忆
+              </button>
+              <button
+                className={`plm-btn ${feedbackList.length > 0 || pendingDreams.length > 0 ? 'plm-btn-primary' : ''}`}
+                onClick={async () => {
+                  setOrganizeTab('audit');
+                  setModal('organize');
+                  palimpsestRpc('curator:listModels').then(setModelsInfo).catch(() => {});
+                  palimpsestRpc('import:listDshSessions', { bodyId: activeBodyId })
+                    .then((r) => setDshSessions((r.sessions || []).slice(0, 12)))
+                    .catch(() => {});
+                  palimpsestRpc('memory:lint', { bodyId: activeBodyId }).then(setLintReport).catch(() => {});
+                }}
+              >
+                {feedbackList.length > 0 ? `整理记忆 (${feedbackList.length})` : '整理记忆'}
+              </button>
+              <button
+                className="plm-btn"
+                onClick={() => {
+                  resetDeleteFlow();
+                  setModal('bodies');
+                }}
+              >
+                管理 AI
+              </button>
+            </div>
+          </header>
 
       <div className="plm-body">
         {error && (
@@ -875,9 +956,12 @@ export default function MemoryCenter() {
         )}
 
         {mode === 'facts' && (
-          <div className="plm-card" style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontWeight: 600 }}>关键事实（自动追踪最新状态与历史变化）</span>
+          <div className="plm-card" style={{ flex: 1, overflowY: 'auto', padding: '18px 24px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', paddingBottom: 14, borderBottom: '1px solid var(--plm-border)' }}>
+              <div>
+                <div className="plm-ed-kicker">TEMPORAL FACTS</div>
+                <div style={{ fontSize: 16, fontWeight: 600, letterSpacing: '-0.015em' }}>关键事实与变化记录</div>
+              </div>
               <button
                 className="plm-btn"
                 onClick={async () => {
@@ -889,36 +973,39 @@ export default function MemoryCenter() {
               </button>
             </div>
             {facts.length === 0 ? (
-              <div style={{ color: 'var(--plm-fg-3)', padding: 24, textAlign: 'center' }}>暂无记录的关键事实。</div>
+              <div style={{ color: 'var(--plm-fg-3)', padding: 36, textAlign: 'center' }}>暂无记录的关键事实。</div>
             ) : (
-              facts.map((f) => (
-                <div
-                  key={f.id}
-                  style={{
-                    padding: '10px 12px',
-                    borderRadius: 9,
-                    border: '1px solid var(--plm-border)',
-                    background: f.status === 'superseded' ? 'transparent' : 'var(--plm-subtle)',
-                    opacity: f.status === 'superseded' ? 0.65 : 1,
-                  }}
-                >
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <span className={`plm-tag ${f.status === 'active' ? 'plm-tag-ok' : 'plm-tag-warn'}`}>
-                      {f.status === 'active' ? '最新' : '已更新'}
-                    </span>
-                    <strong>{f.subject}</strong>
-                    <span style={{ color: 'var(--plm-fg-3)' }}>·</span>
-                    <span>{f.predicate}</span>
+              <div className="plm-rule-list">
+                {facts.map((f) => (
+                  <div
+                    key={f.id}
+                    className="plm-rule-item"
+                    style={{ opacity: f.status === 'superseded' ? 0.55 : 1 }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 12, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <span style={{ fontSize: 11, fontFamily: 'var(--plm-mono)', color: f.status === 'active' ? 'var(--plm-success)' : 'var(--plm-fg-3)' }}>
+                          {f.status === 'active' ? '● 最新' : '○ 已更新'}
+                        </span>
+                        <strong style={{ fontSize: 14 }}>{f.subject}</strong>
+                        <span style={{ color: 'var(--plm-fg-3)' }}>·</span>
+                        <span style={{ color: 'var(--plm-fg-2)' }}>{f.predicate}</span>
+                      </div>
+                      <span style={{ fontSize: 11.5, color: 'var(--plm-fg-3)', fontFamily: 'var(--plm-mono)' }}>
+                        {f.valid_from || f.recorded_at?.slice(0, 10)}{f.valid_to ? ` → ${f.valid_to}` : ' → 至今'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 13.5, lineHeight: 1.65, textDecoration: f.status === 'superseded' ? 'line-through' : 'none' }}>
+                      {f.object}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--plm-fg-3)' }}>
+                      <span style={{ cursor: 'pointer', color: 'var(--plm-primary)', fontFamily: 'var(--plm-mono)' }} onClick={() => openFile(f.source_path, true)}>
+                        来源：{f.source_path}
+                      </span>
+                    </div>
                   </div>
-                  <div style={{ marginTop: 6, textDecoration: f.status === 'superseded' ? 'line-through' : 'none' }}>{f.object}</div>
-                  <div style={{ marginTop: 5, fontSize: 11.5, color: 'var(--plm-fg-3)', display: 'flex', gap: 12 }}>
-                    <span>{f.valid_from || f.recorded_at?.slice(0, 10)}{f.valid_to ? ` → ${f.valid_to}` : ' → 至今'}</span>
-                    <span style={{ cursor: 'pointer', color: 'var(--plm-primary)', fontFamily: 'var(--plm-mono)' }} onClick={() => openFile(f.source_path, true)}>
-                      来源：{f.source_path}
-                    </span>
-                  </div>
-                </div>
-              ))
+                ))}
+              </div>
             )}
           </div>
         )}
@@ -927,7 +1014,7 @@ export default function MemoryCenter() {
           <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
             <form
               className="plm-card"
-              style={{ padding: 12, display: 'flex', gap: 10 }}
+              style={{ padding: '12px 16px', display: 'flex', gap: 10 }}
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!recallQuery.trim()) return;
@@ -936,45 +1023,55 @@ export default function MemoryCenter() {
             >
               <input
                 className="plm-input"
-                placeholder="输入关键词或问题，搜索 TA 记得的内容…"
+                placeholder={`搜索「${status?.agentName || '当前记忆 AI'}」记得的内容…`}
                 value={recallQuery}
                 onChange={(e) => setRecallQuery(e.target.value)}
               />
               <button className="plm-btn plm-btn-primary" type="submit">搜索</button>
             </form>
 
-            <div className="plm-card" style={{ flex: 1, overflowY: 'auto', padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {!recallRes && <div style={{ color: 'var(--plm-fg-3)', textAlign: 'center', padding: 32 }}>输入想查的事情，立刻查看相关的记忆片段。</div>}
+            <div className="plm-card" style={{ flex: 1, overflowY: 'auto', padding: '16px 24px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {!recallRes && <div style={{ color: 'var(--plm-fg-3)', textAlign: 'center', padding: 40 }}>输入关键词或问题，立刻检索 TA 记得的片段。</div>}
               {recallRes && (
                 <>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <span className="plm-tag">找到 {recallRes.results?.length || 0} 条相关记忆</span>
-                    <span className="plm-tag plm-tag-info">{recallRes.debug?.elapsedMs} ms</span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 12, borderBottom: '1px solid var(--plm-border)', fontSize: 12, color: 'var(--plm-fg-2)', fontVariantNumeric: 'tabular-nums' }}>
+                    <span>找到 <strong>{recallRes.results?.length || 0}</strong> 条相关记忆</span>
+                    <span style={{ fontFamily: 'var(--plm-mono)', color: 'var(--plm-fg-3)' }}>{recallRes.debug?.elapsedMs} ms</span>
                   </div>
-                  {(recallRes.results || []).map((r, idx) => (
-                    <div key={idx} style={{ padding: 12, borderRadius: 10, border: '1px solid var(--plm-border)', background: 'var(--plm-subtle)' }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <strong style={{ fontFamily: 'var(--plm-mono)', fontSize: 12.5 }}>
-                          #{idx + 1} {r.path} (L{r.lineStart}-L{r.lineEnd})
-                        </strong>
-                        <button className="plm-btn" style={{ padding: '3px 9px' }} onClick={() => openFile(r.path, true)}>查看原文</button>
+                  <div className="plm-rule-list">
+                    {(recallRes.results || []).map((r, idx) => (
+                      <div key={idx} className="plm-rule-item">
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                            <span style={{ fontFamily: 'var(--plm-mono)', fontSize: 11.5, color: 'var(--plm-fg-3)' }}>
+                              {String(idx + 1).padStart(2, '0')}
+                            </span>
+                            <strong style={{ fontFamily: 'var(--plm-mono)', fontSize: 12.8 }}>
+                              {r.path}
+                            </strong>
+                            <span style={{ fontSize: 11.5, color: 'var(--plm-fg-3)', fontFamily: 'var(--plm-mono)' }}>
+                              L{r.lineStart}–{r.lineEnd}
+                            </span>
+                            <span style={{ fontSize: 11.5, color: 'var(--plm-fg-3)' }}>
+                              {[r.ftsRank && '关键词', r.vecRank && '语义', r.pprRank && '关联'].filter(Boolean).join(' · ')}
+                            </span>
+                          </div>
+                          <button className="plm-btn" style={{ padding: '3px 9px' }} onClick={() => openFile(r.path, true)}>查看原文</button>
+                        </div>
+                        <div style={{ fontSize: 13, lineHeight: 1.65, color: 'var(--plm-fg-2)', whiteSpace: 'pre-wrap', paddingLeft: 24 }}>
+                          {r.snippet}
+                        </div>
                       </div>
-                      <div style={{ display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
-                        {r.ftsRank && <span className="plm-tag">关键词匹配</span>}
-                        {r.vecRank && <span className="plm-tag">语义相关</span>}
-                        {r.pprRank && <span className="plm-tag plm-tag-info">关联记忆</span>}
-                      </div>
-                      <pre style={{ margin: '8px 0 0', padding: 10, borderRadius: 8, background: 'var(--plm-canvas)', fontSize: 12, whiteSpace: 'pre-wrap', fontFamily: 'var(--plm-mono)' }}>
-                        {r.snippet}
-                      </pre>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
                 </>
               )}
             </div>
           </div>
         )}
       </div>
+        </>
+      )}
 
       {/* 三阶段选择性导入向导 */}
       {modal === 'import' && (
@@ -1263,230 +1360,325 @@ export default function MemoryCenter() {
               )}
 
               {modal === 'bodies' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>我的记忆 AI（新建对话默认使用「默认」项）</div>
-                    {bodies.map((b) => {
-                      const isEditing = editingBodyId === b.id;
-                      return (
-                        <div
-                          key={b.id}
-                          style={{
-                            padding: '10px 12px',
-                            borderRadius: 10,
-                            border: '1px solid var(--plm-border)',
-                            background: b.id === activeBodyId ? 'var(--plm-subtle)' : 'transparent',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 8,
-                          }}
-                        >
-                          {isEditing ? (
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                              <div style={{ display: 'flex', gap: 8 }}>
-                                <input
-                                  className="plm-input"
-                                  placeholder="自定义名称（如：梓清、工作助手）"
-                                  value={editBodyName}
-                                  onChange={(e) => setEditBodyName(e.target.value)}
-                                  autoFocus
-                                />
-                                <input
-                                  className="plm-input"
-                                  placeholder="一句话介绍（可选）"
-                                  value={editBodyTagline}
-                                  onChange={(e) => setEditBodyTagline(e.target.value)}
-                                />
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
-                                <button className="plm-btn" onClick={() => setEditingBodyId('')}>取消</button>
-                                <button
-                                  className="plm-btn plm-btn-primary"
-                                  disabled={busy || !editBodyName.trim()}
-                                  onClick={async () => {
-                                    setBusy(true);
-                                    try {
-                                      await palimpsestRpc('bodies:update', {
-                                        bodyId: b.id,
-                                        name: editBodyName.trim(),
-                                        tagline: editBodyTagline.trim(),
-                                      });
-                                      setEditingBodyId('');
-                                      await refreshBodies();
-                                      await loadAll(activeBodyId);
-                                    } finally {
-                                      setBusy(false);
-                                    }
-                                  }}
-                                >
-                                  保存名称
-                                </button>
-                              </div>
-                            </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {/* 两次确认删除面板（Step 1: 选删除范围 -> Step 2: 手动输入名称最终确认） */}
+                  {deleteTarget && deleteStep > 0 && (
+                    <div className="plm-danger-box" style={{ marginBottom: 14 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div>
+                          <div className="plm-ed-kicker" style={{ color: 'var(--plm-danger)' }}>
+                            {deleteStep === 1 ? 'CONFIRM 1 / 2' : 'FINAL CONFIRM 2 / 2'}
+                          </div>
+                          <strong style={{ fontSize: 15, color: 'var(--plm-danger)' }}>
+                            {deleteStep === 1
+                              ? `准备删除记忆 AI「${deleteTarget.name}」`
+                              : `最终确认：即将删除「${deleteTarget.name}」`}
+                          </strong>
+                        </div>
+                        <button className="plm-btn" onClick={resetDeleteFlow}>取消</button>
+                      </div>
+
+                      {deleteStep === 1 ? (
+                        <>
+                          <div style={{ fontSize: 12.8, color: 'var(--plm-fg)', lineHeight: 1.6 }}>
+                            目录：<code style={{ fontFamily: 'var(--plm-mono)', fontSize: 11.8 }}>{deleteTarget.memoryDir}</code>
+                          </div>
+                          {!deleteTarget.mounted ? (
+                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.8, cursor: 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={deleteFilesFlag}
+                                onChange={(e) => setDeleteFilesFlag(e.target.checked)}
+                              />
+                              <span>同时永久删除磁盘上的记忆文件与历史（不可恢复）</span>
+                            </label>
                           ) : (
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
-                                  <span className="plm-dsh-dot" style={{ background: b.color || '#2563eb' }} />
-                                  <span>{b.name}</span>
-                                  {b.isDefault && <span className="plm-tag plm-tag-ok">默认</span>}
-                                  {b.mounted && <span className="plm-tag">本地导入</span>}
-                                </div>
-                                {b.tagline && (
-                                  <div style={{ fontSize: 12, color: 'var(--plm-fg-2)', marginTop: 2 }}>{b.tagline}</div>
-                                )}
-                                <div style={{ fontSize: 11, color: 'var(--plm-fg-3)', fontFamily: 'var(--plm-mono)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                  {b.memoryDir}
-                                </div>
-                              </div>
-                              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                                <button
-                                  className="plm-btn"
-                                  onClick={() => {
-                                    setEditingBodyId(b.id);
-                                    setEditBodyName(b.name || '');
-                                    setEditBodyTagline(b.tagline || '');
-                                  }}
-                                >
-                                  改名
-                                </button>
-                                {!b.isDefault && (
-                                  <button
-                                    className="plm-btn"
-                                    disabled={busy}
-                                    onClick={async () => {
-                                      setBusy(true);
-                                      try {
-                                        await palimpsestRpc('bodies:update', { bodyId: b.id, setAsDefault: true });
-                                        await refreshBodies();
-                                        await loadAll(activeBodyId);
-                                      } finally {
-                                        setBusy(false);
-                                      }
-                                    }}
-                                  >
-                                    设为默认
-                                  </button>
-                                )}
-                                <button
-                                  className="plm-btn"
-                                  onClick={() => {
-                                    setActiveBodyId(b.id);
-                                    setActiveCenterBodyId(b.id);
-                                    setModal('');
-                                  }}
-                                >
-                                  查看
-                                </button>
-                                {bodies.length > 1 && (
-                                  <button
-                                    className="plm-btn plm-btn-danger"
-                                    disabled={busy}
-                                    title="仅从列表移除，不会删除本地记忆文件"
-                                    onClick={async () => {
-                                      setBusy(true);
-                                      try {
-                                        const res = await palimpsestRpc('bodies:delete', { bodyId: b.id });
-                                        await refreshBodies();
-                                        const nextId = b.id === activeBodyId ? res.defaultBodyId : activeBodyId;
-                                        setActiveBodyId(nextId);
-                                        setActiveCenterBodyId(nextId);
-                                        await loadAll(nextId);
-                                      } finally {
-                                        setBusy(false);
-                                      }
-                                    }}
-                                  >
-                                    移除
-                                  </button>
-                                )}
-                              </div>
+                            <div style={{ fontSize: 12, color: 'var(--plm-fg-2)' }}>
+                              这是外部导入的本地目录，出于安全保护仅从列表移除，不会删除你磁盘上的原始文件夹。
                             </div>
                           )}
-                        </div>
-                      );
-                    })}
+                          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                            <button className="plm-btn" onClick={resetDeleteFlow}>先不删</button>
+                            <button className="plm-btn plm-btn-danger" onClick={() => setDeleteStep(2)}>
+                              下一步：输入名称确认 →
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div style={{ fontSize: 12.8, color: 'var(--plm-fg)', lineHeight: 1.6 }}>
+                            请输入完整的记忆 AI 名称 <strong>{deleteTarget.name}</strong> 以完成二次确认
+                            {deleteFilesFlag ? '（将同时删除磁盘记忆文件）' : '（仅从列表移除，保留本地文件）'}：
+                          </div>
+                          <input
+                            className="plm-input"
+                            placeholder={`请输入：${deleteTarget.name}`}
+                            value={deleteConfirmInput}
+                            onChange={(e) => setDeleteConfirmInput(e.target.value)}
+                            autoFocus
+                          />
+                          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                            <button className="plm-btn" onClick={() => setDeleteStep(1)}>← 返回上一步</button>
+                            <button
+                              className="plm-btn plm-btn-danger"
+                              disabled={busy || deleteConfirmInput.trim() !== deleteTarget.name}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const res = await palimpsestRpc('bodies:delete', {
+                                    bodyId: deleteTarget.id,
+                                    deleteFiles: deleteFilesFlag,
+                                  });
+                                  const removedName = deleteTarget.name;
+                                  resetDeleteFlow();
+                                  await refreshBodies();
+                                  const nextId = deleteTarget.id === activeBodyId ? (res.defaultBodyId || '') : activeBodyId;
+                                  setActiveBodyId(nextId);
+                                  setActiveCenterBodyId(nextId);
+                                  setNotice(`已删除记忆 AI「${removedName}」${res.filesDeleted ? '（已清理磁盘文件）' : '（已保留本地文件）'}`);
+                                  await loadAll(nextId);
+                                } catch (err) {
+                                  setError(err.message);
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              {busy ? '删除中…' : '永久确认删除'}
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="plm-ed-grid">
+                    <div>
+                      <div className="plm-ed-anchor-num">01 / PROFILES</div>
+                      <div className="plm-ed-anchor-title">已有记忆 AI</div>
+                      <div className="plm-ed-anchor-desc">
+                        每个记忆 AI 拥有独立的记忆库。新建对话默认使用标记「默认」的 AI。
+                      </div>
+                    </div>
+                    <div className="plm-rule-list">
+                      {bodies.length === 0 ? (
+                        <div style={{ color: 'var(--plm-fg-3)', padding: '12px 0' }}>暂无记忆 AI，请在下方新建或导入。</div>
+                      ) : (
+                        bodies.map((b) => {
+                          const isEditing = editingBodyId === b.id;
+                          return (
+                            <div key={b.id} className="plm-rule-item">
+                              {isEditing ? (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                                  <div style={{ display: 'flex', gap: 8 }}>
+                                    <input
+                                      className="plm-input"
+                                      placeholder="自定义名称（如：梓清、工作搭档）"
+                                      value={editBodyName}
+                                      onChange={(e) => setEditBodyName(e.target.value)}
+                                      autoFocus
+                                    />
+                                    <input
+                                      className="plm-input"
+                                      placeholder="一句话介绍（可选）"
+                                      value={editBodyTagline}
+                                      onChange={(e) => setEditBodyTagline(e.target.value)}
+                                    />
+                                  </div>
+                                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                    <button className="plm-btn" onClick={() => setEditingBodyId('')}>取消</button>
+                                    <button
+                                      className="plm-btn plm-btn-primary"
+                                      disabled={busy || !editBodyName.trim()}
+                                      onClick={async () => {
+                                        setBusy(true);
+                                        try {
+                                          await palimpsestRpc('bodies:update', {
+                                            bodyId: b.id,
+                                            name: editBodyName.trim(),
+                                            tagline: editBodyTagline.trim(),
+                                          });
+                                          setEditingBodyId('');
+                                          await refreshBodies();
+                                          await loadAll(activeBodyId);
+                                        } finally {
+                                          setBusy(false);
+                                        }
+                                      }}
+                                    >
+                                      保存名称
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: 14 }}>
+                                      <span className="plm-dsh-dot" style={{ background: b.color || '#2563eb' }} />
+                                      <span>{b.name}</span>
+                                      {b.isDefault && <span className="plm-tag plm-tag-ok">默认</span>}
+                                      {b.mounted && <span className="plm-tag">本地导入</span>}
+                                    </div>
+                                    {b.tagline && (
+                                      <div style={{ fontSize: 12.2, color: 'var(--plm-fg-2)', marginTop: 2 }}>{b.tagline}</div>
+                                    )}
+                                    <div style={{ fontSize: 11, color: 'var(--plm-fg-3)', fontFamily: 'var(--plm-mono)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                      {b.memoryDir}
+                                    </div>
+                                  </div>
+                                  <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                                    <button
+                                      className="plm-btn"
+                                      onClick={() => {
+                                        setEditingBodyId(b.id);
+                                        setEditBodyName(b.name || '');
+                                        setEditBodyTagline(b.tagline || '');
+                                      }}
+                                    >
+                                      改名
+                                    </button>
+                                    {!b.isDefault && (
+                                      <button
+                                        className="plm-btn"
+                                        disabled={busy}
+                                        onClick={async () => {
+                                          setBusy(true);
+                                          try {
+                                            await palimpsestRpc('bodies:update', { bodyId: b.id, setAsDefault: true });
+                                            await refreshBodies();
+                                            await loadAll(activeBodyId);
+                                          } finally {
+                                            setBusy(false);
+                                          }
+                                        }}
+                                      >
+                                        设为默认
+                                      </button>
+                                    )}
+                                    <button
+                                      className="plm-btn"
+                                      onClick={() => {
+                                        setActiveBodyId(b.id);
+                                        setActiveCenterBodyId(b.id);
+                                        setModal('');
+                                      }}
+                                    >
+                                      切换
+                                    </button>
+                                    <button
+                                      className="plm-btn plm-btn-danger"
+                                      disabled={busy}
+                                      onClick={() => {
+                                        setDeleteTarget(b);
+                                        setDeleteStep(1);
+                                        setDeleteFilesFlag(false);
+                                        setDeleteConfirmInput('');
+                                      }}
+                                    >
+                                      删除
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
                   </div>
 
-                  <div style={{ borderTop: '1px solid var(--plm-border)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>新建记忆 AI</div>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <input className="plm-input" placeholder="给 TA 起个名字（如：梓清、工作搭档）" value={newBodyName} onChange={(e) => setNewBodyName(e.target.value)} />
-                      <input className="plm-input" placeholder="一句话介绍（可选）" value={newBodyTagline} onChange={(e) => setNewBodyTagline(e.target.value)} />
+                  <div className="plm-ed-grid">
+                    <div>
+                      <div className="plm-ed-anchor-num">02 / CREATE</div>
+                      <div className="plm-ed-anchor-title">新建记忆 AI</div>
+                      <div className="plm-ed-anchor-desc">
+                        从零创建一个独立人格与专属记忆库。
+                      </div>
                     </div>
-                    <textarea
-                      className="plm-textarea"
-                      rows={3}
-                      placeholder="性格与沟通风格说明（可选）"
-                      value={newBodyPersona}
-                      onChange={(e) => setNewBodyPersona(e.target.value)}
-                    />
-                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                      <button
-                        className="plm-btn plm-btn-primary"
-                        disabled={busy || !newBodyName.trim()}
-                        onClick={async () => {
-                          setBusy(true);
-                          try {
-                            const created = await palimpsestRpc('bodies:create', {
-                              name: newBodyName.trim(),
-                              tagline: newBodyTagline.trim(),
-                              personaPrompt: newBodyPersona.trim(),
-                            });
-                            setNewBodyName('');
-                            setNewBodyTagline('');
-                            setNewBodyPersona('');
-                            await refreshBodies();
-                            setActiveBodyId(created.bodyId);
-                            setActiveCenterBodyId(created.bodyId);
-                            setModal('');
-                          } catch (err) {
-                            setError(err.message);
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        {busy ? '创建中…' : '创建'}
-                      </button>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <input className="plm-input" placeholder="给 TA 起个名字（如：梓清、工作搭档）" value={newBodyName} onChange={(e) => setNewBodyName(e.target.value)} />
+                        <input className="plm-input" placeholder="一句话介绍（可选）" value={newBodyTagline} onChange={(e) => setNewBodyTagline(e.target.value)} />
+                      </div>
+                      <textarea
+                        className="plm-textarea"
+                        rows={3}
+                        placeholder="性格与沟通风格说明（可选）"
+                        value={newBodyPersona}
+                        onChange={(e) => setNewBodyPersona(e.target.value)}
+                      />
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        <button
+                          className="plm-btn plm-btn-primary"
+                          disabled={busy || !newBodyName.trim()}
+                          onClick={async () => {
+                            setBusy(true);
+                            try {
+                              const created = await palimpsestRpc('bodies:create', {
+                                name: newBodyName.trim(),
+                                tagline: newBodyTagline.trim(),
+                                personaPrompt: newBodyPersona.trim(),
+                              });
+                              setNewBodyName('');
+                              setNewBodyTagline('');
+                              setNewBodyPersona('');
+                              await refreshBodies();
+                              setActiveBodyId(created.bodyId);
+                              setActiveCenterBodyId(created.bodyId);
+                              setModal('');
+                            } catch (err) {
+                              setError(err.message);
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                        >
+                          {busy ? '创建中…' : '创建'}
+                        </button>
+                      </div>
                     </div>
                   </div>
 
-                  <div style={{ borderTop: '1px solid var(--plm-border)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>导入已有本地记忆目录</div>
-                    <div style={{ fontSize: 12, color: 'var(--plm-fg-3)' }}>
-                      填入本地记忆文件夹路径，原地无损读取并保留所有历史记录。
+                  <div className="plm-ed-grid">
+                    <div>
+                      <div className="plm-ed-anchor-num">03 / MOUNT</div>
+                      <div className="plm-ed-anchor-title">导入本地记忆库</div>
+                      <div className="plm-ed-anchor-desc">
+                        直接接入本地已有的记忆文件夹，保留原有全部历史记录。
+                      </div>
                     </div>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <input className="plm-input" placeholder="本地路径，如 ~/Desktop/my-memory" value={mountPath} onChange={(e) => setMountPath(e.target.value)} />
-                      <input className="plm-input" style={{ width: 170, flexShrink: 0 }} placeholder="自定义名字（可选）" value={mountName} onChange={(e) => setMountName(e.target.value)} />
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                      <button
-                        className="plm-btn"
-                        disabled={busy || !mountPath.trim()}
-                        onClick={async () => {
-                          setBusy(true);
-                          try {
-                            const mounted = await palimpsestRpc('bodies:mount', {
-                              path: mountPath.trim(),
-                              name: mountName.trim(),
-                            });
-                            setMountPath('');
-                            setMountName('');
-                            await refreshBodies();
-                            setActiveBodyId(mounted.bodyId);
-                            setActiveCenterBodyId(mounted.bodyId);
-                            setModal('');
-                          } catch (err) {
-                            setError(err.message);
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        {busy ? '导入中…' : '导入'}
-                      </button>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <input className="plm-input" placeholder="本地路径，如 ~/Desktop/my-memory" value={mountPath} onChange={(e) => setMountPath(e.target.value)} />
+                        <input className="plm-input" style={{ width: 170, flexShrink: 0 }} placeholder="自定义名字（可选）" value={mountName} onChange={(e) => setMountName(e.target.value)} />
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        <button
+                          className="plm-btn"
+                          disabled={busy || !mountPath.trim()}
+                          onClick={async () => {
+                            setBusy(true);
+                            try {
+                              const mounted = await palimpsestRpc('bodies:mount', {
+                                path: mountPath.trim(),
+                                name: mountName.trim(),
+                              });
+                              setMountPath('');
+                              setMountName('');
+                              await refreshBodies();
+                              setActiveBodyId(mounted.bodyId);
+                              setActiveCenterBodyId(mounted.bodyId);
+                              setModal('');
+                            } catch (err) {
+                              setError(err.message);
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                        >
+                          {busy ? '导入中…' : '导入目录'}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>

@@ -110,12 +110,13 @@ export class MemoryBodyManager {
 
   _loadOrMigrateRegistry(options = {}) {
     const existing = readJsonSafe(this.registryPath, null);
-    if (existing && Array.isArray(existing.bodies) && existing.bodies.length > 0) {
+    if (existing && Array.isArray(existing.bodies)) {
       return {
         defaultMode: existing.defaultMode || 'body',
-        defaultBodyId: existing.defaultBodyId || existing.bodies[0].id,
+        defaultBodyId: existing.bodies.some((b) => b.id === existing.defaultBodyId)
+          ? existing.defaultBodyId
+          : existing.bodies[0]?.id || null,
         defaultMergePolicy: existing.defaultMergePolicy || 'auto',
-        autoPrefetch: existing.autoPrefetch ?? true,
         prefetchTopK: Number(existing.prefetchTopK ?? 5),
         prefetchTokenBudget: Number(existing.prefetchTokenBudget ?? 1500),
         autoDreamStepInterval: Number(existing.autoDreamStepInterval ?? 12),
@@ -166,7 +167,9 @@ export class MemoryBodyManager {
   }
 
   async init() {
-    await this.getBodyInstance(this.config.defaultBodyId);
+    if (this.config.defaultBodyId) {
+      await this.getBodyInstance(this.config.defaultBodyId);
+    }
     return this.getOverview();
   }
 
@@ -178,8 +181,9 @@ export class MemoryBodyManager {
   }
 
   getBodyMeta(bodyId) {
+    if (!this.config.bodies.length) return null;
     const id = bodyId || this.config.defaultBodyId;
-    return this.config.bodies.find((b) => b.id === id) || this.config.bodies[0];
+    return this.config.bodies.find((b) => b.id === id) || this.config.bodies[0] || null;
   }
 
   async getBodyInstance(bodyId) {
@@ -326,6 +330,7 @@ export class MemoryBodyManager {
     };
 
     this.config.bodies.push(meta);
+    if (!this.config.defaultBodyId) this.config.defaultBodyId = id;
     this._saveRegistry();
 
     const inst = await this.getBodyInstance(id);
@@ -384,7 +389,7 @@ export class MemoryBodyManager {
     };
 
     this.config.bodies.push(meta);
-    if (setAsDefault) this.config.defaultBodyId = id;
+    if (setAsDefault || !this.config.defaultBodyId) this.config.defaultBodyId = id;
     this._saveRegistry();
 
     await this.getBodyInstance(id);
@@ -409,33 +414,56 @@ export class MemoryBodyManager {
     return this.getBodySummary(meta.id);
   }
 
-  deleteBody(bodyId) {
-    if (this.config.bodies.length <= 1) {
-      throw new Error('至少需要保留一个记忆体');
-    }
+  deleteBody(bodyId, { deleteFiles = false } = {}) {
     const idx = this.config.bodies.findIndex((b) => b.id === bodyId);
-    if (idx === -1) throw new Error(`未找到记忆体: ${bodyId}`);
+    if (idx === -1) throw new Error(`未找到记忆 AI: ${bodyId}`);
 
+    const meta = this.config.bodies[idx];
     const inst = this.instances.get(bodyId);
+    const stateDirToClean = inst?.stateDir || path.join(this.stateDir, 'bodies-state', bodyId);
     if (inst) {
       inst.index?.close();
       this.instances.delete(bodyId);
     }
 
-    // 只从注册表移除（绝不删除用户本地磁盘上的 Git 记忆文件，确保零误删！）
+    // 仅当用户明确勾选彻底删除，且目录安全位于插件 stateDir 内部（非外部挂载目录）时才删盘，绝不误删用户外部目录
+    let filesDeleted = false;
+    if (deleteFiles === true && !meta.mounted) {
+      const resolvedMem = path.resolve(meta.memoryDir || '');
+      const resolvedState = path.resolve(this.stateDir);
+      if (resolvedMem.startsWith(resolvedState + path.sep)) {
+        fs.rmSync(resolvedMem, { recursive: true, force: true });
+        filesDeleted = true;
+      }
+      const resolvedBodyState = path.resolve(stateDirToClean);
+      if (resolvedBodyState !== resolvedState && resolvedBodyState.startsWith(resolvedState + path.sep)) {
+        fs.rmSync(resolvedBodyState, { recursive: true, force: true });
+      }
+    }
+
     this.config.bodies.splice(idx, 1);
     if (this.config.defaultBodyId === bodyId) {
-      this.config.defaultBodyId = this.config.bodies[0].id;
+      this.config.defaultBodyId = this.config.bodies[0]?.id || null;
     }
 
     for (const [sid, state] of this.sessionBindings.entries()) {
       if (state.bodyId === bodyId) {
-        this.sessionBindings.set(sid, { ...state, bodyId: this.config.defaultBodyId });
+        if (this.config.defaultBodyId) {
+          this.sessionBindings.set(sid, { ...state, bodyId: this.config.defaultBodyId });
+        } else {
+          this.sessionBindings.set(sid, { ...state, mode: 'stateless', bodyId: null });
+        }
       }
     }
     this._saveRegistry();
     this._saveSessions();
-    return { removed: bodyId, defaultBodyId: this.config.defaultBodyId };
+    return {
+      removed: bodyId,
+      removedName: meta.name,
+      filesDeleted,
+      defaultBodyId: this.config.defaultBodyId,
+      remainingCount: this.config.bodies.length,
+    };
   }
 
   updateGlobalSettings(patch = {}) {
@@ -481,7 +509,9 @@ export class MemoryBodyManager {
   getSessionState(sessionId) {
     const sid = String(sessionId || '__default__');
     const saved = this.sessionBindings.get(sid);
-    const mode = saved?.mode || this.config.defaultMode || 'body';
+    const hasBodies = this.config.bodies.length > 0;
+    const rawMode = saved?.mode || this.config.defaultMode || 'body';
+    const mode = hasBodies ? rawMode : 'stateless';
     const bodyId =
       mode === 'stateless'
         ? null
@@ -667,6 +697,34 @@ export class MemoryBodyManager {
   }
 
   async getBodySummary(bodyId) {
+    if (!this.config.bodies.length) {
+      return {
+        empty: true,
+        bodyId: null,
+        agentName: '',
+        tagline: '',
+        color: '#2563eb',
+        mounted: false,
+        isDefault: false,
+        memoryDir: '',
+        configuredDir: '',
+        filesCount: 0,
+        coreFilesCount: 0,
+        overLimitCount: 0,
+        pendingDreamCount: 0,
+        indexStats: { files: 0, chunks: 0, edges: 0 },
+        factsStats: { total: 0, active: 0, superseded: 0 },
+        git: { isGit: false, branch: '', dirtyFiles: [], commitCount: 0 },
+        settings: {
+          defaultMode: this.config.defaultMode,
+          defaultBodyId: null,
+          defaultMergePolicy: this.config.defaultMergePolicy,
+          prefetchTopK: this.config.prefetchTopK,
+          autoDreamStepInterval: this.config.autoDreamStepInterval,
+        },
+        bodies: [],
+      };
+    }
     const inst = await this.getBodyInstance(bodyId);
     const files = inst.repo.listFiles({ includeAssets: false });
     const coreFiles = files.filter((f) => f.tier === 'core' && f.isMarkdown);

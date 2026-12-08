@@ -343,4 +343,5 @@ test('DSH Client 产物 (lib/client.js): 5 大原生插槽注册（含对话界�
   assert.equal(composerSlot.meta.inject('sess-123').sessionId, 'sess-123');
   assert.ok(!clientCode.includes('每轮自动联想预取'), '不应再向用户暴露奇怪的自动联想预取开关');
   assert.ok(!clientCode.includes('打开记忆中心管理记忆体'), '对话框中不应再包含多余的打开记忆中心按钮');
+  assert.ok(clientCode.includes('.plm-modal-backdrop') && clientCode.includes('--plm-elevated'), 'Portal 弹窗必须继承 --plm-* 主题变量');
 });

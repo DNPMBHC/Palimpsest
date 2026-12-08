@@ -14,11 +14,13 @@ import crypto from 'node:crypto';
 import { MemoryBodyManager } from '../../core/memory/body-manager.mjs';
 import {
   listDshHostSessions,
+  listDshWorkspaces,
   loadImportedIds,
   markImportedIds,
   parseUploadedExport,
   readDshHostSession,
   summarizeConversation,
+  writeConversationToDshSession,
 } from '../../core/memory/chat-importer.mjs';
 import {
   extractMemoriesFromConversations,
@@ -50,6 +52,7 @@ export class PalimpsestRuntime {
       agentDefaultModel: options.agentDefaultModel || null,
       sessionQuery: options.sessionQuery || null,
       sessionPersistence: options.sessionPersistence || null,
+      workspaceRegistry: options.workspaceRegistry || null,
     };
     // 临时存放用户上传解析出来的压缩包/文件批次（供向导第 2 步筛选勾选，不落盘污染）
     this.uploadBatches = new Map(); // batchId -> { filename, createdAt, conversations: Map<id, conv> }
@@ -128,7 +131,7 @@ export class PalimpsestRuntime {
       case 'bodies:update':
         return this.manager.updateBody(params.bodyId || bodyId, params || {});
       case 'bodies:delete':
-        return this.manager.deleteBody(params.bodyId);
+        return this.manager.deleteBody(params.bodyId, { deleteFiles: Boolean(params.deleteFiles) });
 
       // --- 会话模式绑定（无记忆工作模式 <-> 指定记忆体） ---
       case 'session:getState':
@@ -287,8 +290,8 @@ export class PalimpsestRuntime {
         const convMap = new Map(conversations.map((c) => [c.id, c]));
         this.uploadBatches.set(batchId, { filename, createdAt: Date.now(), conversations: convMap });
 
-        const inst = await this.resolveBody(bodyId);
-        const importedSet = loadImportedIds(this.manager._importedFile(inst));
+        const inst = this.manager.config.bodies.length > 0 ? await this.resolveBody(bodyId) : null;
+        const importedSet = inst ? loadImportedIds(this.manager._importedFile(inst)) : new Set();
         return {
           batchId,
           filename,
@@ -298,10 +301,14 @@ export class PalimpsestRuntime {
       }
 
       case 'import:listDshSessions': {
-        const inst = await this.resolveBody(bodyId);
-        const importedSet = loadImportedIds(this.manager._importedFile(inst));
+        const inst = this.manager.config.bodies.length > 0 ? await this.resolveBody(bodyId) : null;
+        const importedSet = inst ? loadImportedIds(this.manager._importedFile(inst)) : new Set();
         const sessions = await listDshHostSessions(this.hostServices, importedSet);
         return { sessions };
+      }
+
+      case 'import:listWorkspaces': {
+        return { workspaces: listDshWorkspaces(this.hostServices) };
       }
 
       case 'import:previewConversation': {
@@ -331,7 +338,13 @@ export class PalimpsestRuntime {
       }
 
       case 'import:startExtract': {
-        const inst = await this.resolveBody(bodyId);
+        const extractToMemory = params.extractToMemory !== false;
+        const saveToDshSessions = Boolean(params.saveToDshSessions);
+        if (!extractToMemory && !saveToDshSessions) {
+          throw new Error('请至少勾选一项操作（提取到记忆 AI 或 导入为历史对话）');
+        }
+
+        const inst = extractToMemory ? await this.resolveBody(bodyId) : null;
         const selectedConversations = [];
 
         if (params.batchId && Array.isArray(params.conversationIds)) {
@@ -360,43 +373,82 @@ export class PalimpsestRuntime {
         const jobId = `job-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
         const job = {
           id: jobId,
-          bodyId: inst.meta.id,
-          bodyName: inst.meta.name,
+          bodyId: inst?.meta?.id || null,
+          bodyName: inst?.meta?.name || '',
           status: 'running',
           stage: 'starting',
           current: 0,
           total: selectedConversations.length + 2,
-          message: '正在准备无记忆工作 AI 处理选中对话…',
+          message: '正在准备处理选中的对话记录…',
           result: null,
           error: null,
           createdAt: Date.now(),
         };
         this.importJobs.set(jobId, job);
 
-        const runPromise = extractMemoriesFromConversations({
-          hostServices: this.hostServices,
-          bodyInstance: inst,
-          conversations: selectedConversations,
-          modelOverride: params.modelOverride || null,
-          onProgress: (p) => {
-            job.stage = p.stage;
-            job.current = p.current;
-            job.total = p.total;
-            job.message = p.message;
-          },
-          addFeedback: (fb) => {
-            this.manager.addFeedback(inst.meta.id, fb).catch(() => {});
-          },
-        })
-          .then((result) => {
+        const runPromise = (async () => {
+          const importedDshSessions = [];
+          if (saveToDshSessions) {
+            job.stage = 'saving-sessions';
+            job.message = `正在将 ${selectedConversations.length} 条对话写入左侧历史对话列表…`;
+            const targetCwd =
+              params.workspaceCwd ||
+              listDshWorkspaces(this.hostServices)[0]?.path ||
+              '';
+            if (!targetCwd) {
+              throw new Error('未找到目标工作区，请先选择要导入对话的工作区');
+            }
+            for (let i = 0; i < selectedConversations.length; i += 1) {
+              const c = selectedConversations[i];
+              // 已来自 DSH 本地的会话不重复写入
+              if (c.source === 'dsh') continue;
+              const written = await writeConversationToDshSession(this.hostServices, c, targetCwd);
+              if (written) importedDshSessions.push(written);
+            }
+          }
+
+          let memoryResult = null;
+          if (extractToMemory && inst) {
+            memoryResult = await extractMemoriesFromConversations({
+              hostServices: this.hostServices,
+              bodyInstance: inst,
+              conversations: selectedConversations,
+              modelOverride: params.modelOverride || null,
+              onProgress: (p) => {
+                job.stage = p.stage;
+                job.current = p.current;
+                job.total = p.total;
+                job.message = p.message;
+              },
+              addFeedback: (fb) => {
+                this.manager.addFeedback(inst.meta.id, fb).catch(() => {});
+              },
+            });
             markImportedIds(
               this.manager._importedFile(inst),
               selectedConversations.map((c) => c.id)
             );
+          }
+
+          return {
+            conversationsCount: selectedConversations.length,
+            importedDshCount: importedDshSessions.length,
+            writtenFiles: memoryResult?.writtenFiles || [],
+            factsWritten: memoryResult?.factsWritten || 0,
+            momentsExtracted: memoryResult?.momentsExtracted || 0,
+            eventsExtracted: memoryResult?.eventsExtracted || 0,
+            frictionHintsFound: memoryResult?.frictionHintsFound || 0,
+            modelUsed: memoryResult?.modelUsed || '',
+            summary:
+              memoryResult?.summary ||
+              `已成功将 ${importedDshSessions.length} 条对话导入到左侧历史对话列表。`,
+          };
+        })()
+          .then((result) => {
             job.status = 'done';
             job.stage = 'done';
             job.current = job.total;
-            job.message = '记忆提取与归并已完成';
+            job.message = '处理完成';
             job.result = result;
           })
           .catch((err) => {
@@ -405,7 +457,6 @@ export class PalimpsestRuntime {
             job.message = job.error;
           });
 
-        // 测试或同步调用方可选传 wait: true
         if (params.wait === true) {
           await runPromise;
         }
@@ -515,6 +566,12 @@ export function apply(ctx, config = {}) {
     runtime.hostServices.sessionPersistence = scope.sessionPersistence;
     scope.effect(() => () => {
       if (runtime.hostServices.sessionPersistence === scope.sessionPersistence) runtime.hostServices.sessionPersistence = null;
+    });
+  });
+  ctx.inject(['workspaceRegistry'], (scope) => {
+    runtime.hostServices.workspaceRegistry = scope.workspaceRegistry;
+    scope.effect(() => () => {
+      if (runtime.hostServices.workspaceRegistry === scope.workspaceRegistry) runtime.hostServices.workspaceRegistry = null;
     });
   });
 

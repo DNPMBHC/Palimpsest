@@ -22,10 +22,11 @@ function formatDateShort(iso) {
 }
 
 export default function ImportWizardModal({ initialBodyId = '', onClose, onCompleted }) {
-  const [step, setStep] = useState(1); // 1: 选来源 | 2: 选会话 | 3: 提取记忆
-  const [sourceTab, setSourceTab] = useState('upload'); // upload | dsh
+  const [step, setStep] = useState(1); // 1: 选来源 | 2: 选会话 | 3: 处理与导入
   const [bodies, setBodies] = useState(() => getBodiesSnapshot().bodies || []);
   const [targetBodyId, setTargetBodyId] = useState(() => initialBodyId || getActiveCenterBodyId());
+  const [workspaces, setWorkspaces] = useState([]);
+  const [workspaceCwd, setWorkspaceCwd] = useState('');
 
   // 步骤 1：解析结果
   const [batchId, setBatchId] = useState('');
@@ -41,7 +42,9 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
   const [previewData, setPreviewData] = useState(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
-  // 步骤 3：模型选择（方案 A）与任务进度
+  // 步骤 3：双目标配置（提取到记忆 AI + 同步导入为左侧历史对话）
+  const [extractToMemory, setExtractToMemory] = useState(true);
+  const [saveToDshSessions, setSaveToDshSessions] = useState(false);
   const [modelsInfo, setModelsInfo] = useState({ available: true, options: [], defaultSelection: null });
   const [selectedModelKey, setSelectedModelKey] = useState('__default__');
   const [job, setJob] = useState(null);
@@ -50,11 +53,24 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
   useEffect(() => {
     refreshBodies()
       .then((snap) => {
-        setBodies(snap.bodies || []);
-        if (!targetBodyId) setTargetBodyId(snap.defaultBodyId || snap.bodies?.[0]?.id || 'default');
+        const list = snap.bodies || [];
+        setBodies(list);
+        if (list.length === 0) {
+          setExtractToMemory(false);
+          setSaveToDshSessions(true);
+        } else if (!targetBodyId || !list.some((b) => b.id === targetBodyId)) {
+          setTargetBodyId(snap.defaultBodyId || list[0].id);
+        }
       })
       .catch(() => {});
     palimpsestRpc('curator:listModels').then(setModelsInfo).catch(() => {});
+    palimpsestRpc('import:listWorkspaces')
+      .then((res) => {
+        const ws = res?.workspaces || [];
+        setWorkspaces(ws);
+        if (ws[0]?.path) setWorkspaceCwd(ws[0].path);
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -65,7 +81,6 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
     return () => document.removeEventListener('keydown', onKey);
   }, [job, onClose]);
 
-  // 轮询异步提取进度
   useEffect(() => {
     if (!job || job.status !== 'running') return undefined;
     const timer = setInterval(async () => {
@@ -86,18 +101,19 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
     setError('');
     setParsing(true);
     try {
-      const res = await palimpsestRpc('import:listDshSessions', { bodyId: targetBodyId });
+      const res = await palimpsestRpc('import:listDshSessions', { bodyId: targetBodyId || undefined });
       const list = res.sessions || [];
       if (list.length === 0) {
-        setError('暂未读取到本机已有历史对话，你可以切换到左侧直接上传聊天记录压缩包或文件。');
+        setError('当前软件里还没有可读取的历史对话，你可以直接从上方上传聊天记录压缩包。');
         return;
       }
       setBatchId('');
-      setUploadName('DeepSeek Harness 本地对话');
+      setUploadName('本机已有历史对话');
       setConversations(list);
       setSelectedIds(new Set());
       setPreviewId('');
       setPreviewData(null);
+      setSaveToDshSessions(false); // 已来自本机对话，默认仅提取记忆
       setStep(2);
     } catch (err) {
       setError(err.message);
@@ -114,7 +130,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
       const buf = await file.arrayBuffer();
       const base64 = arrayBufferToBase64(buf);
       const res = await palimpsestRpc('import:parseUpload', {
-        bodyId: targetBodyId,
+        bodyId: targetBodyId || undefined,
         filename: file.name,
         base64,
       });
@@ -190,10 +206,13 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
     }
     try {
       const started = await palimpsestRpc('import:startExtract', {
-        bodyId: targetBodyId,
+        bodyId: targetBodyId || undefined,
         batchId: batchId || undefined,
         conversationIds: batchId ? [...selectedIds] : undefined,
         dshSessionIds: batchId ? undefined : [...selectedIds],
+        extractToMemory,
+        saveToDshSessions: Boolean(batchId && saveToDshSessions),
+        workspaceCwd: workspaceCwd || undefined,
         modelOverride,
       });
       setJob(started);
@@ -209,14 +228,17 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
   return createPortal(
     <div className="plm-modal-backdrop" onClick={() => job?.status !== 'running' && onClose?.()}>
       <div className="plm-modal plm-modal-wide" onClick={(e) => e.stopPropagation()}>
-        <div className="plm-modal-head">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <strong style={{ fontSize: 15 }}>导入聊天记录到记忆</strong>
+        <div className="plm-modal-head" style={{ padding: '16px 24px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 18, flexWrap: 'wrap' }}>
+            <div>
+              <div className="plm-ed-kicker">IMPORT & DISTILL</div>
+              <div style={{ fontSize: 16.5, fontWeight: 650, letterSpacing: '-0.02em' }}>导入聊天记录</div>
+            </div>
             <div className="plm-steps">
               {[
-                [1, '1. 选文件/来源'],
-                [2, '2. 勾选对话'],
-                [3, '3. 提取记忆'],
+                [1, '01 选择来源'],
+                [2, '02 挑选对话'],
+                [3, '03 导入与提取'],
               ].map(([n, label]) => (
                 <span key={n} className={`plm-step-pill ${step === n ? 'active' : step > n ? 'done' : ''}`}>
                   {label}
@@ -229,26 +251,24 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
           </button>
         </div>
 
-        <div className="plm-modal-body" style={{ minHeight: 420, display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="plm-modal-body" style={{ padding: '18px 24px 22px', minHeight: 430, display: 'flex', flexDirection: 'column', gap: 14 }}>
           {error && (
-            <div className="plm-card" style={{ padding: '9px 12px', borderColor: 'var(--plm-danger)', color: 'var(--plm-danger)', fontSize: 12.5 }}>
+            <div style={{ padding: '10px 14px', borderRadius: 8, border: '1px solid rgba(220,38,38,0.35)', background: 'var(--plm-danger-soft)', color: 'var(--plm-danger)', fontSize: 12.5 }}>
               {error}
             </div>
           )}
 
           {step === 1 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1 }}>
-              <div className="plm-seg" style={{ alignSelf: 'flex-start' }}>
-                <button className={`plm-seg-btn ${sourceTab === 'upload' ? 'active' : ''}`} onClick={() => setSourceTab('upload')}>
-                  上传导出压缩包 / 文件
-                </button>
-                <button className={`plm-seg-btn ${sourceTab === 'dsh' ? 'active' : ''}`} onClick={() => setSourceTab('dsh')}>
-                  从本机已有对话挑选
-                </button>
-              </div>
-
-              {sourceTab === 'upload' ? (
-                <label className="plm-dropzone">
+            <div style={{ display: 'flex', flexDirection: 'column', flex: 1 }}>
+              <div className="plm-ed-grid">
+                <div>
+                  <div className="plm-ed-anchor-num">01 / ARCHIVE</div>
+                  <div className="plm-ed-anchor-title">压缩包或文件</div>
+                  <div className="plm-ed-anchor-desc">
+                    支持 DeepSeek 网页版导出的 .zip 压缩包、ChatGPT 导出文件，以及 Markdown / TXT。
+                  </div>
+                </div>
+                <label className="plm-dropzone" style={{ minHeight: 168 }}>
                   <input
                     type="file"
                     accept=".zip,.json,.md,.txt"
@@ -256,56 +276,58 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                     disabled={parsing}
                     onChange={(e) => handleFilePick(e.target.files?.[0])}
                   />
-                  <div style={{ fontSize: 15, fontWeight: 600 }}>
-                    {parsing ? '正在解析压缩包目录…' : '点击选择 DeepSeek 网页版导出的 .zip 压缩包'}
+                  <div style={{ fontSize: 14.5, fontWeight: 600, color: 'var(--plm-fg)' }}>
+                    {parsing ? '正在读取压缩包目录…' : '点击选择聊天记录压缩包（.zip / .json / .md / .txt）'}
                   </div>
-                  <div style={{ fontSize: 12.5, color: 'var(--plm-fg-2)', marginTop: 6 }}>
-                    也支持 ChatGPT 导出的 .zip / conversations.json、Markdown 或纯文本聊天记录
-                  </div>
-                  <div style={{ fontSize: 11.8, color: 'var(--plm-fg-3)', marginTop: 10 }}>
-                    仅读取目录供你挑选特定对话，不会一次性导入全部聊天记录
+                  <div style={{ fontSize: 12.2, color: 'var(--plm-fg-2)', marginTop: 6 }}>
+                    下一步可逐条预览并勾选，只处理你真正想留下的对话，不会全量灌入
                   </div>
                 </label>
-              ) : (
-                <div className="plm-dropzone" style={{ cursor: 'default' }}>
-                  <div style={{ fontSize: 14.5, fontWeight: 600 }}>读取当前 DeepSeek Harness 中的历史对话</div>
-                  <div style={{ fontSize: 12.5, color: 'var(--plm-fg-2)', marginTop: 6 }}>
-                    包括你平时聊过的对话，以及通过官方导入功能导进来的网页版聊天记录
+              </div>
+
+              <div className="plm-ed-grid">
+                <div>
+                  <div className="plm-ed-anchor-num">02 / LOCAL</div>
+                  <div className="plm-ed-anchor-title">本机已有对话</div>
+                  <div className="plm-ed-anchor-desc">
+                    直接从 DeepSeek Harness 已保存的历史对话中挑选几段，补充提取记忆。
+                  </div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16, padding: '14px 16px', borderRadius: 10, background: 'var(--plm-subtle)', border: '1px solid var(--plm-border)' }}>
+                  <div style={{ fontSize: 12.8, color: 'var(--plm-fg-2)', lineHeight: 1.6 }}>
+                    列出当前软件内的历史会话，按时间排序并过滤噪音后提取关键信息与相处默契。
                   </div>
                   <button
-                    className="plm-btn plm-btn-primary"
-                    style={{ marginTop: 14 }}
+                    className="plm-btn"
+                    style={{ flexShrink: 0 }}
                     disabled={parsing}
                     onClick={loadDshSessions}
                   >
-                    {parsing ? '正在读取对话列表…' : '读取对话列表'}
+                    {parsing ? '读取中…' : '浏览对话列表'}
                   </button>
                 </div>
-              )}
+              </div>
             </div>
           )}
 
           {step === 2 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, flex: 1, minHeight: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 220 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1, minHeight: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 240 }}>
                   <input
                     className="plm-input"
-                    style={{ padding: '6px 10px' }}
-                    placeholder={`在「${uploadName}」的 ${conversations.length} 条对话中搜索…`}
+                    style={{ padding: '7px 11px' }}
+                    placeholder={`在「${uploadName}」共 ${conversations.length} 条对话中搜索标题或关键词…`}
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                   />
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--plm-fg-2)', whiteSpace: 'nowrap', cursor: 'pointer' }}>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.2, color: 'var(--plm-fg-2)', whiteSpace: 'nowrap', cursor: 'pointer' }}>
                     <input type="checkbox" checked={hideImported} onChange={(e) => setHideImported(e.target.checked)} />
                     隐藏已提取
                   </label>
                 </div>
                 <div style={{ display: 'flex', gap: 6 }}>
-                  <button
-                    className="plm-btn"
-                    onClick={() => setSelectedIds(new Set(filteredConversations.map((c) => c.id)))}
-                  >
+                  <button className="plm-btn" onClick={() => setSelectedIds(new Set(filteredConversations.map((c) => c.id)))}>
                     全选当前
                   </button>
                   <button className="plm-btn" onClick={() => setSelectedIds(new Set())}>
@@ -317,7 +339,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
               <div className="plm-import-grid">
                 <div className="plm-import-list">
                   {filteredConversations.length === 0 ? (
-                    <div style={{ color: 'var(--plm-fg-3)', padding: 24, textAlign: 'center' }}>没有匹配的对话</div>
+                    <div style={{ color: 'var(--plm-fg-3)', padding: 28, textAlign: 'center' }}>没有符合条件的对话</div>
                   ) : (
                     filteredConversations.map((c) => {
                       const checked = selectedIds.has(c.id);
@@ -329,21 +351,22 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                         >
                           <input
                             type="checkbox"
+                            style={{ marginTop: 3 }}
                             checked={checked}
                             onClick={(e) => e.stopPropagation()}
                             onChange={() => toggleSelect(c.id)}
                           />
                           <div style={{ flex: 1, minWidth: 0 }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <span style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                              <span style={{ fontWeight: 500, fontSize: 13.2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                 {c.title}
                               </span>
                               {c.alreadyImported && <span className="plm-tag">已提取</span>}
-                              {c.isLong && <span className="plm-tag plm-tag-info">长对话 · {c.estimatedChunks} 段</span>}
+                              {c.isLong && <span className="plm-tag plm-tag-info">{c.estimatedChunks} 段</span>}
                             </div>
-                            <div style={{ fontSize: 11.2, color: 'var(--plm-fg-3)', marginTop: 2 }}>
+                            <div style={{ fontSize: 11.5, color: 'var(--plm-fg-3)', marginTop: 2, fontVariantNumeric: 'tabular-nums' }}>
                               {formatDateShort(c.updatedAt || c.createdAt)} · {c.messageCount} 条消息
-                              {c.totalChars ? ` · 約 ${Math.max(1, Math.round(c.totalChars / 1000))}k 字` : ''}
+                              {c.totalChars ? ` · 约 ${Math.max(1, Math.round(c.totalChars / 1000))}k 字` : ''}
                             </div>
                           </div>
                         </div>
@@ -354,23 +377,25 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
 
                 <div className="plm-import-preview">
                   {!previewId ? (
-                    <div style={{ color: 'var(--plm-fg-3)', padding: 28, textAlign: 'center', fontSize: 12.5 }}>
-                      点击左侧任意对话，可快速预览内容片段再决定是否勾选
+                    <div style={{ color: 'var(--plm-fg-3)', padding: 32, textAlign: 'center', fontSize: 12.5, lineHeight: 1.7 }}>
+                      点击左侧任意一条对话<br />即可快速预览首尾内容再决定是否勾选
                     </div>
                   ) : previewLoading ? (
-                    <div style={{ color: 'var(--plm-fg-3)', padding: 28, textAlign: 'center' }}>加载预览中…</div>
+                    <div style={{ color: 'var(--plm-fg-3)', padding: 32, textAlign: 'center' }}>加载预览中…</div>
                   ) : previewData ? (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      <div style={{ fontWeight: 600, fontSize: 13.5 }}>{previewData.title}</div>
-                      <div style={{ fontSize: 11.5, color: 'var(--plm-fg-3)' }}>
-                        共 {previewData.messageCount} 条消息 · {formatDateShort(previewData.createdAt)} ~ {formatDateShort(previewData.updatedAt)}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div style={{ paddingBottom: 8, borderBottom: '1px solid var(--plm-border)' }}>
+                        <div style={{ fontWeight: 600, fontSize: 14 }}>{previewData.title}</div>
+                        <div style={{ fontSize: 11.5, color: 'var(--plm-fg-3)', marginTop: 2 }}>
+                          共 {previewData.messageCount} 条消息 · {formatDateShort(previewData.createdAt)} — {formatDateShort(previewData.updatedAt)}
+                        </div>
                       </div>
                       {(previewData.sample || []).map((m, idx) => (
                         <div key={idx} className={`plm-preview-msg ${m.role}`}>
-                          <div style={{ fontSize: 11, color: 'var(--plm-fg-3)', marginBottom: 2 }}>
-                            {m.role === 'user' ? '我' : m.role === 'assistant' ? 'AI' : '提示'}
+                          <div style={{ fontSize: 11, color: 'var(--plm-fg-3)', marginBottom: 3, fontWeight: 500 }}>
+                            {m.role === 'user' ? '我' : m.role === 'assistant' ? 'AI' : '省略'}
                           </div>
-                          <div style={{ whiteSpace: 'pre-wrap', fontSize: 12.2 }}>
+                          <div style={{ whiteSpace: 'pre-wrap', fontSize: 12.5, lineHeight: 1.6 }}>
                             {String(m.text || '').slice(0, 320)}{String(m.text || '').length > 320 ? '…' : ''}
                           </div>
                         </div>
@@ -380,12 +405,12 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                 </div>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 6, borderTop: '1px solid var(--plm-border)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 10, borderTop: '1px solid var(--plm-border)' }}>
                 <button className="plm-btn" onClick={() => setStep(1)}>← 重选来源</button>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                  <span style={{ fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                  <span style={{ fontSize: 12.5, color: 'var(--plm-fg-2)', fontVariantNumeric: 'tabular-nums' }}>
                     已选 <strong>{selectedIds.size}</strong> 条对话
-                    {selectedIds.size > 0 && `（预计自动分段 ${totalEstimatedSegments} 段）`}
+                    {selectedIds.size > 0 && ` · 预计分段 ${totalEstimatedSegments} 段`}
                   </span>
                   <button
                     className="plm-btn plm-btn-primary"
@@ -396,7 +421,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                       setStep(3);
                     }}
                   >
-                    下一步：提取记忆 →
+                    下一步：配置处理 →
                   </button>
                 </div>
               </div>
@@ -404,87 +429,143 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
           )}
 
           {step === 3 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1 }}>
-              <div className="plm-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-                  <label style={{ flex: '1 1 200px', display: 'flex', flexDirection: 'column', gap: 5 }}>
-                    <span style={{ fontSize: 12, color: 'var(--plm-fg-2)' }}>写入到哪个记忆 AI</span>
-                    <select
-                      className="plm-select"
-                      disabled={job?.status === 'running'}
-                      value={targetBodyId}
-                      onChange={(e) => setTargetBodyId(e.target.value)}
-                    >
-                      {bodies.map((b) => (
-                        <option key={b.id} value={b.id}>{b.name}{b.isDefault ? '（默认）' : ''}</option>
-                      ))}
-                    </select>
+            <div style={{ display: 'flex', flexDirection: 'column', flex: 1, gap: 6 }}>
+              <div className="plm-ed-grid">
+                <div>
+                  <div className="plm-ed-anchor-num">01 / MEMORY</div>
+                  <div className="plm-ed-anchor-title">提取为记忆</div>
+                  <div className="plm-ed-anchor-desc">
+                    按时间顺序分段提炼信息核心与情感核心，写入指定记忆 AI。
+                  </div>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontWeight: 500, cursor: bodies.length > 0 ? 'pointer' : 'not-allowed' }}>
+                    <input
+                      type="checkbox"
+                      checked={extractToMemory}
+                      disabled={job?.status === 'running' || bodies.length === 0}
+                      onChange={(e) => setExtractToMemory(e.target.checked)}
+                    />
+                    <span>
+                      {bodies.length > 0
+                        ? `将选中的 ${selectedList.length} 条对话（约 ${totalEstimatedSegments} 段）分析并写入记忆 AI`
+                        : '当前还没有创建记忆 AI（请先在「记忆 → 管理 AI」中新建）'}
+                    </span>
                   </label>
 
-                  <label style={{ flex: '1 1 220px', display: 'flex', flexDirection: 'column', gap: 5 }}>
-                    <span style={{ fontSize: 12, color: 'var(--plm-fg-2)' }}>分析提取使用的模型（无记忆工作 AI）</span>
-                    <select
-                      className="plm-select"
-                      disabled={job?.status === 'running'}
-                      value={selectedModelKey}
-                      onChange={(e) => setSelectedModelKey(e.target.value)}
-                    >
-                      <option value="__default__">
-                        {modelsInfo.defaultSelection
-                          ? `当前默认模型（${modelsInfo.defaultSelection.model}）`
-                          : '当前默认模型'}
-                      </option>
-                      {(modelsInfo.options || [])
-                        .filter((o) => !o.isDefault)
-                        .map((o) => (
-                          <option key={`${o.provider}::${o.model}`} value={`${o.provider}::${o.model}`}>
-                            {o.label}
+                  {extractToMemory && bodies.length > 0 && (
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                        <span style={{ fontSize: 11.8, color: 'var(--plm-fg-3)' }}>写入到哪个记忆 AI</span>
+                        <select
+                          className="plm-select"
+                          disabled={job?.status === 'running'}
+                          value={targetBodyId}
+                          onChange={(e) => setTargetBodyId(e.target.value)}
+                        >
+                          {bodies.map((b) => (
+                            <option key={b.id} value={b.id}>{b.name}{b.isDefault ? '（默认）' : ''}</option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                        <span style={{ fontSize: 11.8, color: 'var(--plm-fg-3)' }}>无记忆工作模型</span>
+                        <select
+                          className="plm-select"
+                          disabled={job?.status === 'running'}
+                          value={selectedModelKey}
+                          onChange={(e) => setSelectedModelKey(e.target.value)}
+                        >
+                          <option value="__default__">
+                            {modelsInfo.defaultSelection ? `当前默认（${modelsInfo.defaultSelection.model}）` : '当前默认模型'}
                           </option>
-                        ))}
-                    </select>
-                  </label>
-                </div>
-
-                <div style={{ fontSize: 12.2, color: 'var(--plm-fg-2)', lineHeight: 1.6, background: 'var(--plm-subtle)', padding: '10px 12px', borderRadius: 8 }}>
-                  即将按真实时间顺序处理 <strong>{selectedList.length}</strong> 条对话（约 <strong>{totalEstimatedSegments}</strong> 个语义段）：
-                  分别提炼 <strong>信息核心</strong>（时间线、背景、关键事实）与 <strong>情感核心</strong>（共同瞬间与相处默契），并自动归并入记忆库，不会破坏原有性格人设。
-                </div>
-              </div>
-
-              {job && (
-                <div className="plm-card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
-                    <strong>
-                      {job.status === 'running' ? '正在提取并归并记忆…' : job.status === 'done' ? '记忆导入完成' : '处理失败'}
-                    </strong>
-                    <span style={{ fontSize: 12, color: 'var(--plm-fg-2)', fontVariantNumeric: 'tabular-nums' }}>{pct}%</span>
-                  </div>
-                  <div className="plm-progress-track">
-                    <div className="plm-progress-fill" style={{ width: `${pct}%` }} />
-                  </div>
-                  <div style={{ fontSize: 12.2, color: job.status === 'error' ? 'var(--plm-danger)' : 'var(--plm-fg-2)' }}>
-                    {job.message}
-                  </div>
-
-                  {job.status === 'done' && job.result && (
-                    <div style={{ marginTop: 6, padding: '10px 12px', borderRadius: 8, background: 'var(--plm-subtle)', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                      <div style={{ fontSize: 13 }}>{job.result.summary}</div>
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
-                        <span className="plm-tag plm-tag-ok">更新 {job.result.writtenFiles?.length || 0} 篇记忆</span>
-                        <span className="plm-tag">关键事实 +{job.result.factsWritten || 0}</span>
-                        <span className="plm-tag">情感瞬间 +{job.result.momentsExtracted || 0}</span>
-                        {job.result.frictionHintsFound > 0 && (
-                          <span className="plm-tag plm-tag-warn">
-                            发现 {job.result.frictionHintsFound} 条风格线索（可在整理记忆中优化）
-                          </span>
-                        )}
-                      </div>
+                          {(modelsInfo.options || [])
+                            .filter((o) => !o.isDefault)
+                            .map((o) => (
+                              <option key={`${o.provider}::${o.model}`} value={`${o.provider}::${o.model}`}>
+                                {o.label}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
                     </div>
                   )}
                 </div>
+              </div>
+
+              {batchId && (
+                <div className="plm-ed-grid">
+                  <div>
+                    <div className="plm-ed-anchor-num">02 / SESSIONS</div>
+                    <div className="plm-ed-anchor-title">保存为对话</div>
+                    <div className="plm-ed-anchor-desc">
+                      替代官方全量导入，仅将勾选出的对话写入左侧对话列表。
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontWeight: 500, cursor: workspaces.length > 0 ? 'pointer' : 'not-allowed' }}>
+                      <input
+                        type="checkbox"
+                        checked={saveToDshSessions}
+                        disabled={job?.status === 'running' || workspaces.length === 0}
+                        onChange={(e) => setSaveToDshSessions(e.target.checked)}
+                      />
+                      <span>同时将勾选的 {selectedList.length} 条对话导入到左侧历史对话列表</span>
+                    </label>
+                    {saveToDshSessions && workspaces.length > 0 && (
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 5, maxWidth: 340 }}>
+                        <span style={{ fontSize: 11.8, color: 'var(--plm-fg-3)' }}>导入到目标工作区</span>
+                        <select
+                          className="plm-select"
+                          disabled={job?.status === 'running'}
+                          value={workspaceCwd}
+                          onChange={(e) => setWorkspaceCwd(e.target.value)}
+                        >
+                          {workspaces.map((w) => (
+                            <option key={w.id || w.path} value={w.path}>{w.title} ({w.path})</option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                  </div>
+                </div>
               )}
 
-              <div style={{ marginTop: 'auto', display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 8, borderTop: '1px solid var(--plm-border)' }}>
+              {job && (
+                <div className="plm-ed-grid">
+                  <div>
+                    <div className="plm-ed-anchor-num">03 / STATUS</div>
+                    <div className="plm-ed-anchor-title">
+                      {job.status === 'running' ? '处理进度' : job.status === 'done' ? '已完成' : '处理中断'}
+                    </div>
+                    <div className="plm-ed-anchor-desc" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                      {pct}%
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div className="plm-progress-track">
+                      <div className="plm-progress-fill" style={{ width: `${pct}%` }} />
+                    </div>
+                    <div style={{ fontSize: 12.8, color: job.status === 'error' ? 'var(--plm-danger)' : 'var(--plm-fg-2)' }}>
+                      {job.message}
+                    </div>
+                    {job.status === 'done' && job.result && (
+                      <div style={{ paddingTop: 6, borderTop: '1px solid var(--plm-border)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <div style={{ fontSize: 13.5, lineHeight: 1.65 }}>{job.result.summary}</div>
+                        <div style={{ fontSize: 12, color: 'var(--plm-fg-2)', display: 'flex', gap: 14, flexWrap: 'wrap', fontVariantNumeric: 'tabular-nums' }}>
+                          {job.result.importedDshCount > 0 && <span>已导入左侧对话：{job.result.importedDshCount} 条</span>}
+                          {job.result.writtenFiles?.length > 0 && <span>更新记忆文件：{job.result.writtenFiles.length} 篇</span>}
+                          {job.result.factsWritten > 0 && <span>新增关键事实：{job.result.factsWritten} 条</span>}
+                          {job.result.momentsExtracted > 0 && <span>情感与默契：{job.result.momentsExtracted} 条</span>}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div style={{ marginTop: 'auto', display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 12, borderTop: '1px solid var(--plm-border)' }}>
                 <button className="plm-btn" disabled={job?.status === 'running'} onClick={() => setStep(2)}>
                   ← 返回修改勾选
                 </button>
@@ -495,10 +576,10 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                 ) : (
                   <button
                     className="plm-btn plm-btn-primary"
-                    disabled={job?.status === 'running' || selectedList.length === 0}
+                    disabled={job?.status === 'running' || (!extractToMemory && !saveToDshSessions)}
                     onClick={startExtract}
                   >
-                    {job?.status === 'running' ? '正在分析提取…' : '开始提取记忆'}
+                    {job?.status === 'running' ? '正在处理…' : '开始导入与处理'}
                   </button>
                 )}
               </div>
@@ -512,7 +593,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
 }
 
 /**
- * 注册到 DeepSeek Harness 左侧栏对话操作区（sidebar.session.action）的扩展入口按钮
+ * 侧边栏对话操作区（sidebar.session.action）唯一整合入口按钮
  */
 export function SidebarImportAction() {
   const [open, setOpen] = useState(false);
@@ -523,7 +604,7 @@ export function SidebarImportAction() {
         type="button"
         className="plm-dsh-sidebar-action"
         onClick={() => setOpen(true)}
-        title="选择性导入聊天记录并提取到记忆 AI"
+        title="导入聊天记录（支持挑选特定对话并提取为记忆）"
       >
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
           <path d="M8 2.5v7.5" />

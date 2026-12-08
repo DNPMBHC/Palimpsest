@@ -306,6 +306,50 @@ test('CuratorEngine: 三阶段选择性导入（双核提取 + persona.md 保护
     const reports = await runtime.handleRpc('curator:listReports');
     assert.equal(reports.length, 1);
     assert.equal(reports[0].id, report.id);
+
+    // 5. 验证整合官方“导入选中对话到左侧工作区历史对话”功能
+    const writtenSessions = [];
+    runtime.hostServices.workspaceRegistry = {
+      list: () => [{ id: 'ws-1', title: '测试工作区', path: dir }],
+    };
+    runtime.hostServices.sessionPersistence = {
+      async create(header) {
+        const appended = [];
+        return {
+          async append(evs) {
+            appended.push(...evs);
+          },
+          async flush() {},
+          async close() {
+            writtenSessions.push({ header, events: appended });
+          },
+        };
+      },
+    };
+    const wsRes = await runtime.handleRpc('import:listWorkspaces');
+    assert.equal(wsRes.workspaces.length, 1);
+    const saveJob = await runtime.handleRpc('import:startExtract', {
+      batchId: parsed.batchId,
+      conversationIds: ['ds-conv-2'],
+      extractToMemory: false,
+      saveToDshSessions: true,
+      workspaceCwd: dir,
+      wait: true,
+    });
+    assert.equal(saveJob.status, 'done');
+    assert.equal(saveJob.result.importedDshCount, 1);
+    assert.equal(writtenSessions.length, 1);
+    assert.ok(writtenSessions[0].events.some((e) => e.type === 'user/message'));
+    assert.ok(writtenSessions[0].events.some((e) => e.type === 'session/title'));
+
+    // 6. 验证允许删除最后一个记忆 AI（含删空兜底与 deleteFiles 安全清理）
+    const delRes = await runtime.handleRpc('bodies:delete', { bodyId: 'default', deleteFiles: true });
+    assert.equal(delRes.remainingCount, 0);
+    assert.equal(delRes.filesDeleted, true);
+    const emptyStatus = await runtime.handleRpc('status');
+    assert.equal(emptyStatus.empty, true);
+    const emptySess = await runtime.handleRpc('session:getState', { sessionId: 'new-sess' });
+    assert.equal(emptySess.mode, 'stateless');
   } finally {
     runtime.close();
     fs.rmSync(dir, { recursive: true, force: true });

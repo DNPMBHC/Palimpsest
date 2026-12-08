@@ -603,3 +603,154 @@ export function markImportedIds(stateFile, ids = []) {
   fs.writeFileSync(stateFile, JSON.stringify([...set], null, 2), 'utf8');
   return set;
 }
+
+/**
+ * 列出 DeepSeek Harness 当前注册的所有工作区（用于“同时导入为左侧历史对话”）
+ */
+export function listDshWorkspaces(hostServices = {}) {
+  const { workspaceRegistry } = hostServices;
+  if (!workspaceRegistry || typeof workspaceRegistry.list !== 'function') return [];
+  try {
+    const list = workspaceRegistry.list() || [];
+    return list
+      .map((w) => ({
+        id: String(w.id || ''),
+        title: String(w.title || path.basename(w.path || '') || '默认工作区'),
+        path: String(w.path || ''),
+      }))
+      .filter((w) => w.path);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 将选中的单条对话写入 DeepSeek Harness 本地会话持久化（完整整合官方导入为对话功能）
+ */
+export async function writeConversationToDshSession(hostServices = {}, conv, cwd) {
+  const { sessionPersistence } = hostServices;
+  if (!sessionPersistence || typeof sessionPersistence.create !== 'function') {
+    throw new Error('当前宿主环境未提供会话写入服务');
+  }
+  if (!cwd) throw new Error('请选择要导入到的目标工作区');
+
+  const msgs = (conv?.messages || []).filter((m) => m.role === 'user' || m.role === 'assistant');
+  if (msgs.length === 0) return null;
+
+  const baseTime = conv.createdAt ? new Date(conv.createdAt).getTime() || Date.now() : Date.now();
+  let curTime = baseTime;
+  const events = [];
+  const pushEv = (ev) => {
+    const seq = events.length;
+    events.push({ ...ev, seq, time: curTime });
+    return seq;
+  };
+  const advanceTo = (iso) => {
+    const ms = iso ? new Date(iso).getTime() : NaN;
+    if (Number.isFinite(ms)) curTime = Math.max(curTime, ms);
+    else curTime += 1000;
+  };
+
+  // 将连续消息按 user -> assistant 配对为标准 DSH Turn
+  const pairs = [];
+  let i = 0;
+  while (i < msgs.length) {
+    if (msgs[i].role === 'user') {
+      const u = msgs[i];
+      const a = msgs[i + 1]?.role === 'assistant' ? msgs[i + 1] : null;
+      pairs.push({ user: u, assistant: a });
+      i += a ? 2 : 1;
+    } else {
+      i += 1;
+    }
+  }
+  if (pairs.length === 0) return null;
+
+  for (let idx = 0; idx < pairs.length; idx += 1) {
+    const turn = idx + 1;
+    const step = 1;
+    const { user, assistant } = pairs[idx];
+    advanceTo(user.timestamp);
+    pushEv({ type: 'turn/start', data: { turn } });
+    pushEv({ type: 'step/start', data: { turn, step } });
+
+    if (turn === 1) {
+      pushEv({
+        type: 'system/message',
+        data: {
+          turn,
+          step,
+          message: {
+            id: crypto.randomUUID(),
+            role: 'system',
+            content: [],
+            source: { kind: 'system-prompt' },
+          },
+        },
+        surfaceOp: 'append',
+      });
+    }
+
+    pushEv({
+      type: 'user/message',
+      data: {
+        id: crypto.randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text: user.text }],
+        source: { kind: 'palimpsest-import' },
+      },
+      surfaceOp: 'append',
+    });
+
+    if (assistant) {
+      advanceTo(assistant.timestamp);
+      pushEv({
+        type: 'assistant/message',
+        data: {
+          turn,
+          step,
+          message: {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: [{ type: 'text', text: assistant.text }],
+            source: { kind: 'model', provider: 'deepseek-import', model: 'imported' },
+          },
+          stream: [],
+        },
+        surfaceOp: 'append',
+      });
+      pushEv({ type: 'step/end', data: { turn, step } });
+      pushEv({ type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
+    } else {
+      pushEv({ type: 'step/end', data: { turn, step } });
+      pushEv({
+        type: 'turn/end',
+        data: { turn, reason: { kind: 'completed' } },
+      });
+    }
+  }
+
+  if (conv.title) {
+    pushEv({
+      type: 'session/title',
+      data: { title: String(conv.title).slice(0, 120), source: 'import' },
+    });
+  }
+
+  const sessionId = `session-${crypto.randomUUID()}`;
+  const header = {
+    version: 4,
+    id: sessionId,
+    createdAt: baseTime,
+    cwd,
+    isSeeded: false,
+  };
+  const handle = await sessionPersistence.create(header);
+  try {
+    await handle.append(events);
+    await handle.flush();
+  } finally {
+    await handle.close();
+  }
+  return { sessionId, title: conv.title, cwd };
+}
