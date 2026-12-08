@@ -137,7 +137,7 @@ test('DSH Host 产物 (lib/index.js): 多记忆体隔离、无记忆模式 0 注
     const route = harness.getFetchRoute();
     assert.ok(route && route.path === '/api/palimpsest/rpc');
     assert.equal(harness.getRpcInterceptor(), null, '不得占用 /api 共享 RPC 拦截器');
-    assert.equal(harness.tools.size, 7, '应注册 7 个原生记忆工具');
+    assert.equal(harness.tools.size, 8, '应注册 8 个原生记忆工具（含风格反馈记录工具）');
 
     // 1. 选项 B 验证：新会话默认绑定默认记忆体，工具激活、系统前缀冻结稳定
     const writeTool = harness.tools.get('palimpsest_memory_write');
@@ -334,6 +334,7 @@ test('DSH Client 产物 (lib/client.js): 5 大原生插槽注册（含对话界�
   assert.ok(slotNames.includes('conversation.hero.options'));
   assert.ok(slotNames.includes('conversation.input.left'));
   assert.ok(slotNames.includes('conversation.session.header.utilities'));
+  assert.ok(slotNames.includes('sidebar.session.action'));
 
   // 验证对话插槽注入 sessionId，且不再暴露多余的自动预取开关或无效打开记忆中心文案
   const heroSlot = registeredSlots.find((s) => s.meta.name === 'conversation.hero.options');

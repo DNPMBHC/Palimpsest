@@ -10,7 +10,22 @@
  * - 7 个原生模型工具（通过 when() 按会话动态显隐，只读工具支持并行）
  * - 独立受鉴权保护的 Fetch 路由 /api/palimpsest/rpc（不占用 /api 共享拦截器，与 DSH apiGateway 零冲突）
  */
+import crypto from 'node:crypto';
 import { MemoryBodyManager } from '../../core/memory/body-manager.mjs';
+import {
+  listDshHostSessions,
+  loadImportedIds,
+  markImportedIds,
+  parseUploadedExport,
+  readDshHostSession,
+  summarizeConversation,
+} from '../../core/memory/chat-importer.mjs';
+import {
+  extractMemoriesFromConversations,
+  listAuditReports,
+  listAvailableWorkModels,
+  runRootCausePersonaAudit,
+} from '../../core/memory/curator-engine.mjs';
 
 export const name = 'palimpsest';
 export const inject = [];
@@ -30,6 +45,27 @@ function resolveSessionId(ctxObj) {
 export class PalimpsestRuntime {
   constructor(options = {}) {
     this.manager = new MemoryBodyManager(options);
+    this.hostServices = {
+      llm: options.llm || null,
+      agentDefaultModel: options.agentDefaultModel || null,
+      sessionQuery: options.sessionQuery || null,
+      sessionPersistence: options.sessionPersistence || null,
+    };
+    // 临时存放用户上传解析出来的压缩包/文件批次（供向导第 2 步筛选勾选，不落盘污染）
+    this.uploadBatches = new Map(); // batchId -> { filename, createdAt, conversations: Map<id, conv> }
+    // 异步提取/整理任务进度表
+    this.importJobs = new Map(); // jobId -> { id, status, stage, current, total, message, result, error, createdAt }
+  }
+
+  _pruneUploadBatches() {
+    const now = Date.now();
+    for (const [id, b] of this.uploadBatches.entries()) {
+      if (now - b.createdAt > 60 * 60 * 1000) this.uploadBatches.delete(id);
+    }
+    while (this.uploadBatches.size > 6) {
+      const oldest = this.uploadBatches.keys().next().value;
+      this.uploadBatches.delete(oldest);
+    }
   }
 
   async init() {
@@ -229,6 +265,209 @@ export class PalimpsestRuntime {
         return inst.repo.withWriteLock(() => inst.dream.rejectDream(params.runId));
       }
 
+      // --- 全套选择性聊天导入与双核记忆提取 ---
+      case 'import:parseUpload': {
+        this._pruneUploadBatches();
+        const filename = String(params.filename || 'export.zip');
+        let buffer;
+        if (typeof params.base64 === 'string' && params.base64) {
+          buffer = Buffer.from(params.base64, 'base64');
+        } else if (typeof params.text === 'string') {
+          buffer = Buffer.from(params.text, 'utf8');
+        } else {
+          throw new Error('缺少上传的文件内容');
+        }
+
+        const conversations = parseUploadedExport(filename, buffer);
+        if (conversations.length === 0) {
+          throw new Error('未能从该文件中解析出有效对话，请确认是否为 DeepSeek / ChatGPT 导出的压缩包、JSON 或文本聊天记录');
+        }
+
+        const batchId = `batch-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+        const convMap = new Map(conversations.map((c) => [c.id, c]));
+        this.uploadBatches.set(batchId, { filename, createdAt: Date.now(), conversations: convMap });
+
+        const inst = await this.resolveBody(bodyId);
+        const importedSet = loadImportedIds(this.manager._importedFile(inst));
+        return {
+          batchId,
+          filename,
+          totalCount: conversations.length,
+          conversations: conversations.map((c) => summarizeConversation(c, importedSet)),
+        };
+      }
+
+      case 'import:listDshSessions': {
+        const inst = await this.resolveBody(bodyId);
+        const importedSet = loadImportedIds(this.manager._importedFile(inst));
+        const sessions = await listDshHostSessions(this.hostServices, importedSet);
+        return { sessions };
+      }
+
+      case 'import:previewConversation': {
+        let conv = null;
+        if (params.batchId) {
+          const batch = this.uploadBatches.get(params.batchId);
+          conv = batch?.conversations.get(String(params.conversationId)) || null;
+        } else if (params.sessionId) {
+          conv = await readDshHostSession(this.hostServices, params.sessionId);
+        }
+        if (!conv) throw new Error('未找到对应的对话记录（上传批次可能已过期，请重新选择文件）');
+        const msgs = conv.messages || [];
+        const total = msgs.length;
+        // 返回前 6 条 + 末尾 4 条供快速判断是否有价值
+        const sample =
+          total <= 12
+            ? msgs
+            : [...msgs.slice(0, 6), { role: 'system', text: `… 中间省略 ${total - 10} 条消息 …`, timestamp: '' }, ...msgs.slice(-4)];
+        return {
+          id: conv.id,
+          title: conv.title,
+          createdAt: conv.createdAt,
+          updatedAt: conv.updatedAt,
+          messageCount: total,
+          sample,
+        };
+      }
+
+      case 'import:startExtract': {
+        const inst = await this.resolveBody(bodyId);
+        const selectedConversations = [];
+
+        if (params.batchId && Array.isArray(params.conversationIds)) {
+          const batch = this.uploadBatches.get(params.batchId);
+          if (!batch) throw new Error('上传批次已过期，请重新选择压缩包或文件');
+          for (const cid of params.conversationIds) {
+            const c = batch.conversations.get(String(cid));
+            if (c) selectedConversations.push(c);
+          }
+        }
+        if (Array.isArray(params.dshSessionIds) && params.dshSessionIds.length > 0) {
+          for (const sid of params.dshSessionIds) {
+            try {
+              const c = await readDshHostSession(this.hostServices, sid);
+              if (c && c.messages.length > 0) selectedConversations.push(c);
+            } catch {
+              // skip unreadable session
+            }
+          }
+        }
+
+        if (selectedConversations.length === 0) {
+          throw new Error('请至少勾选一条包含有效内容的对话记录');
+        }
+
+        const jobId = `job-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+        const job = {
+          id: jobId,
+          bodyId: inst.meta.id,
+          bodyName: inst.meta.name,
+          status: 'running',
+          stage: 'starting',
+          current: 0,
+          total: selectedConversations.length + 2,
+          message: '正在准备无记忆工作 AI 处理选中对话…',
+          result: null,
+          error: null,
+          createdAt: Date.now(),
+        };
+        this.importJobs.set(jobId, job);
+
+        const runPromise = extractMemoriesFromConversations({
+          hostServices: this.hostServices,
+          bodyInstance: inst,
+          conversations: selectedConversations,
+          modelOverride: params.modelOverride || null,
+          onProgress: (p) => {
+            job.stage = p.stage;
+            job.current = p.current;
+            job.total = p.total;
+            job.message = p.message;
+          },
+          addFeedback: (fb) => {
+            this.manager.addFeedback(inst.meta.id, fb).catch(() => {});
+          },
+        })
+          .then((result) => {
+            markImportedIds(
+              this.manager._importedFile(inst),
+              selectedConversations.map((c) => c.id)
+            );
+            job.status = 'done';
+            job.stage = 'done';
+            job.current = job.total;
+            job.message = '记忆提取与归并已完成';
+            job.result = result;
+          })
+          .catch((err) => {
+            job.status = 'error';
+            job.error = err?.message || String(err);
+            job.message = job.error;
+          });
+
+        // 测试或同步调用方可选传 wait: true
+        if (params.wait === true) {
+          await runPromise;
+        }
+        return job;
+      }
+
+      case 'import:getJob': {
+        const job = this.importJobs.get(String(params.jobId || ''));
+        if (!job) throw new Error('未找到对应的导入任务');
+        return job;
+      }
+
+      // --- 无记忆工作 AI 根因反查与人设松绑 ---
+      case 'curator:listModels':
+        return listAvailableWorkModels(this.hostServices);
+
+      case 'curator:listFeedback':
+        return this.manager.listFeedback(bodyId, { includeResolved: Boolean(params.includeResolved) });
+
+      case 'curator:addFeedback':
+        return this.manager.addFeedback(bodyId, params || {});
+
+      case 'curator:deleteFeedback':
+        return this.manager.deleteFeedback(bodyId, params.id);
+
+      case 'curator:listReports': {
+        const inst = await this.resolveBody(bodyId);
+        return listAuditReports(this.manager._auditReportsFile(inst));
+      }
+
+      case 'curator:runAudit': {
+        const inst = await this.resolveBody(bodyId);
+        const pendingFeedback = await this.manager.listFeedback(inst.meta.id, { includeResolved: false });
+        const sampleConversations = [];
+        if (Array.isArray(params.dshSessionIds)) {
+          for (const sid of params.dshSessionIds.slice(0, 3)) {
+            try {
+              const c = await readDshHostSession(this.hostServices, sid);
+              if (c) sampleConversations.push(c);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        const report = await runRootCausePersonaAudit({
+          hostServices: this.hostServices,
+          bodyInstance: inst,
+          userNote: String(params.userNote || '').trim(),
+          feedbackItems: pendingFeedback,
+          sampleConversations,
+          modelOverride: params.modelOverride || null,
+          reportsFile: this.manager._auditReportsFile(inst),
+        });
+        if (pendingFeedback.length > 0) {
+          await this.manager.resolveFeedback(
+            inst.meta.id,
+            pendingFeedback.map((f) => f.id)
+          );
+        }
+        return report;
+      }
+
       default:
         throw new Error(`未知 Palimpsest RPC 方法: ${method}`);
     }
@@ -251,6 +490,32 @@ export function apply(ctx, config = {}) {
 
   const readyPromise = runtime.init().catch((err) => {
     ctx.logger?.warn?.('[palimpsest] 初始化记忆引擎失败:', err?.message || err);
+  });
+
+  // 0. 按需无侵入挂载宿主 LLM 与历史对话读取服务（供无记忆工作 AI 与选择性导入使用，零阻塞）
+  ctx.inject(['llm'], (scope) => {
+    runtime.hostServices.llm = scope.llm;
+    scope.effect(() => () => {
+      if (runtime.hostServices.llm === scope.llm) runtime.hostServices.llm = null;
+    });
+  });
+  ctx.inject(['agentDefaultModel'], (scope) => {
+    runtime.hostServices.agentDefaultModel = scope.agentDefaultModel;
+    scope.effect(() => () => {
+      if (runtime.hostServices.agentDefaultModel === scope.agentDefaultModel) runtime.hostServices.agentDefaultModel = null;
+    });
+  });
+  ctx.inject(['sessionQuery'], (scope) => {
+    runtime.hostServices.sessionQuery = scope.sessionQuery;
+    scope.effect(() => () => {
+      if (runtime.hostServices.sessionQuery === scope.sessionQuery) runtime.hostServices.sessionQuery = null;
+    });
+  });
+  ctx.inject(['sessionPersistence'], (scope) => {
+    runtime.hostServices.sessionPersistence = scope.sessionPersistence;
+    scope.effect(() => () => {
+      if (runtime.hostServices.sessionPersistence === scope.sessionPersistence) runtime.hostServices.sessionPersistence = null;
+    });
   });
 
   ctx.effect(() => () => {
@@ -488,6 +753,34 @@ export function apply(ctx, config = {}) {
               validFrom: args.valid_from,
               sourcePath: args.source_path,
               sourceQuote: args.source_quote,
+            });
+          },
+        }),
+
+        registerRaw({
+          name: 'palimpsest_record_feedback',
+          description: '当用户在对话中表示对你的说话风格、语气或回应方式不舒服时调用：记录原始反馈与语境线索，留给客观整理 AI 从根因上松绑人设（不要自己往 persona.md 里堆叠禁令）。',
+          parameters: {
+            type: 'object',
+            properties: {
+              issue: { type: 'string', description: '用户觉得不舒服或希望调整的具体点' },
+              context: { type: 'string', description: '当时的对话语境与你触发该反馈的原话简述' },
+            },
+            required: ['issue'],
+            additionalProperties: false,
+          },
+          output: {
+            schema: { type: 'object', additionalProperties: true },
+            render: (_args, val) => [
+              { type: 'text', text: `已记录风格反馈线索（ID: ${val.id}），后续整理记忆时将由无记忆整理 AI 反查根因并优化人设。` },
+            ],
+          },
+          async execute(args, exec) {
+            const inst = await requireBody(exec);
+            return runtime.manager.addFeedback(inst.meta.id, {
+              issue: args.issue,
+              context: args.context || '',
+              source: 'chat',
             });
           },
         }),

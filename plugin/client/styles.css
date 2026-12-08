@@ -881,3 +881,137 @@ body[data-ds-dark-theme] .plm-dsh-popover,
   color: #dc2626;
   font-size: 11.5px;
 }
+
+/* === 三阶段导入向导与根因诊疗弹窗（中性无紫，原生风格） === */
+.plm-dsh-sidebar-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #5a6070);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+.plm-dsh-sidebar-action:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.06));
+  color: var(--dsw-alias-label-primary, #17191f);
+}
+
+.plm-modal-wide {
+  width: min(860px, 94vw);
+  max-height: 86vh;
+}
+.plm-steps {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.plm-step-pill {
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  color: var(--plm-fg-3);
+  background: var(--plm-subtle);
+  border: 1px solid var(--plm-border);
+}
+.plm-step-pill.active {
+  color: var(--plm-bg);
+  background: var(--plm-fg);
+  border-color: var(--plm-fg);
+}
+.plm-step-pill.done {
+  color: var(--plm-success);
+  border-color: rgba(22, 163, 74, 0.35);
+}
+
+.plm-dropzone {
+  flex: 1;
+  min-height: 240px;
+  border: 1.5px dashed var(--plm-border-strong);
+  border-radius: 12px;
+  background: var(--plm-subtle);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 28px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.plm-dropzone:hover {
+  border-color: var(--plm-primary);
+  background: var(--plm-hover);
+}
+
+.plm-import-grid {
+  display: flex;
+  gap: 12px;
+  flex: 1;
+  min-height: 310px;
+  max-height: 440px;
+  overflow: hidden;
+}
+.plm-import-list {
+  flex: 1 1 52%;
+  overflow-y: auto;
+  border: 1px solid var(--plm-border);
+  border-radius: 10px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.plm-import-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 110ms ease;
+}
+.plm-import-row:hover {
+  background: var(--plm-hover);
+}
+.plm-import-row.active {
+  background: var(--plm-subtle);
+}
+.plm-import-preview {
+  flex: 1 1 48%;
+  overflow-y: auto;
+  border: 1px solid var(--plm-border);
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--plm-canvas);
+}
+.plm-preview-msg {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--plm-elevated);
+  border: 1px solid var(--plm-border);
+}
+.plm-preview-msg.system {
+  background: transparent;
+  border-style: dashed;
+  color: var(--plm-fg-3);
+  text-align: center;
+}
+
+.plm-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--plm-border);
+  overflow: hidden;
+}
+.plm-progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--plm-fg);
+  transition: width 260ms ease;
+}

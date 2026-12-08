@@ -1,5 +1,6 @@
 import React from 'react';
 import MemoryCenter from './MemoryCenter.jsx';
+import { SidebarImportAction } from './ImportWizardModal.jsx';
 import {
   ComposerMemoryBadge,
   HeaderRecallBadge,
@@ -144,6 +145,21 @@ export function apply(ctx) {
             ...slotBase,
           },
           HeaderRecallBadge
+        )
+      )
+    );
+
+    // 侧边栏对话操作区：扩展选择性聊天记录导入与记忆提取向导
+    disposers.push(
+      ctx.slots.inject('sidebar.session.action', () =>
+        ctx.slots.register(
+          {
+            name: 'sidebar.session.action',
+            id: 'palimpsest-selective-import',
+            order: 20,
+            ...slotBase,
+          },
+          SidebarImportAction
         )
       )
     );

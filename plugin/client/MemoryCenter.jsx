@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { palimpsestRpc } from './rpc.js';
+import ImportWizardModal from './ImportWizardModal.jsx';
 import {
   getActiveCenterBodyId,
   refreshBodies,
@@ -530,9 +531,17 @@ export default function MemoryCenter() {
   const [recallQuery, setRecallQuery] = useState('');
   const [recallRes, setRecallRes] = useState(null);
 
-  // 弹窗：dream | lint | bodies
+  // 弹窗：import | organize | bodies
   const [modal, setModal] = useState('');
+  const [organizeTab, setOrganizeTab] = useState('audit'); // audit | lint | history
   const [lintReport, setLintReport] = useState(null);
+  const [feedbackList, setFeedbackList] = useState([]);
+  const [auditReports, setAuditReports] = useState([]);
+  const [auditNote, setAuditNote] = useState('');
+  const [auditModelKey, setAuditModelKey] = useState('__default__');
+  const [modelsInfo, setModelsInfo] = useState({ available: true, options: [], defaultSelection: null });
+  const [dshSessions, setDshSessions] = useState([]);
+  const [auditSessionIds, setAuditSessionIds] = useState(() => new Set());
   const [editingBodyId, setEditingBodyId] = useState('');
   const [editBodyName, setEditBodyName] = useState('');
   const [editBodyTagline, setEditBodyTagline] = useState('');
@@ -557,13 +566,15 @@ export default function MemoryCenter() {
     setError('');
     try {
       const bid = targetBodyId || undefined;
-      const [st, fl, gr, hi, fa, dr] = await Promise.all([
+      const [st, fl, gr, hi, fa, dr, fb, rep] = await Promise.all([
         palimpsestRpc('status', { bodyId: bid }),
         palimpsestRpc('memory:list', { bodyId: bid }),
         palimpsestRpc('memory:graph', { bodyId: bid }),
         palimpsestRpc('memory:history', { bodyId: bid, limit: 80 }),
         palimpsestRpc('facts:list', { bodyId: bid, status: 'all', limit: 150 }),
         palimpsestRpc('dream:list', { bodyId: bid }),
+        palimpsestRpc('curator:listFeedback', { bodyId: bid }).catch(() => []),
+        palimpsestRpc('curator:listReports', { bodyId: bid }).catch(() => []),
       ]);
       setStatus(st);
       setBodies(st.bodies || []);
@@ -576,6 +587,8 @@ export default function MemoryCenter() {
       setHistory(hi);
       setFacts(fa);
       setDreams(dr);
+      setFeedbackList(fb || []);
+      setAuditReports(rep || []);
       const keepSelected = selectedPath && fl.some((f) => f.path === selectedPath && f.isMarkdown);
       if (!keepSelected && fl.length > 0) {
         const first = fl.find((f) => f.isMarkdown);
@@ -654,17 +667,22 @@ export default function MemoryCenter() {
             ))}
           </div>
 
-          <button className={`plm-btn ${pendingDreams.length > 0 ? 'plm-btn-primary' : ''}`} onClick={() => setModal('dream')}>
-            {pendingDreams.length > 0 ? `待确认整理 (${pendingDreams.length})` : '整理记忆'}
+          <button className="plm-btn" onClick={() => setModal('import')}>
+            导入记忆
           </button>
           <button
-            className="plm-btn"
+            className={`plm-btn ${feedbackList.length > 0 || pendingDreams.length > 0 ? 'plm-btn-primary' : ''}`}
             onClick={async () => {
-              setModal('lint');
-              setLintReport(await palimpsestRpc('memory:lint', { bodyId: activeBodyId }));
+              setOrganizeTab('audit');
+              setModal('organize');
+              palimpsestRpc('curator:listModels').then(setModelsInfo).catch(() => {});
+              palimpsestRpc('import:listDshSessions', { bodyId: activeBodyId })
+                .then((r) => setDshSessions((r.sessions || []).slice(0, 12)))
+                .catch(() => {});
+              palimpsestRpc('memory:lint', { bodyId: activeBodyId }).then(setLintReport).catch(() => {});
             }}
           >
-            健康检查
+            {feedbackList.length > 0 ? `整理记忆 (${feedbackList.length})` : '整理记忆'}
           </button>
           <button className="plm-btn" onClick={() => setModal('bodies')}>
             管理 AI
@@ -958,25 +976,253 @@ export default function MemoryCenter() {
         )}
       </div>
 
-      {/* 弹窗：整理记忆 / 健康检查 / 管理 AI */}
-      {modal && (
+      {/* 三阶段选择性导入向导 */}
+      {modal === 'import' && (
+        <ImportWizardModal
+          initialBodyId={activeBodyId}
+          onClose={() => setModal('')}
+          onCompleted={() => loadAll(activeBodyId)}
+        />
+      )}
+
+      {/* 弹窗：整理记忆（根因松绑 / 格式检查 / 整理历史） / 管理 AI */}
+      {(modal === 'organize' || modal === 'bodies') && (
         <div className="plm-modal-backdrop" onClick={() => setModal('')}>
-          <div className="plm-modal" onClick={(e) => e.stopPropagation()}>
+          <div className={`plm-modal ${modal === 'organize' ? 'plm-modal-wide' : ''}`} onClick={(e) => e.stopPropagation()}>
             <div className="plm-modal-head">
-              <strong style={{ fontSize: 15 }}>
-                {modal === 'dream' ? '整理记忆' : modal === 'lint' ? '记忆健康检查' : '管理记忆 AI'}
-              </strong>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                <strong style={{ fontSize: 15 }}>
+                  {modal === 'organize' ? '整理记忆' : '管理记忆 AI'}
+                </strong>
+                {modal === 'organize' && (
+                  <div className="plm-seg">
+                    {[
+                      ['audit', `根因与人设松绑${feedbackList.length > 0 ? ` (${feedbackList.length})` : ''}`],
+                      ['lint', '格式检查'],
+                      ['history', '整理历史'],
+                    ].map(([k, lbl]) => (
+                      <button key={k} className={`plm-seg-btn ${organizeTab === k ? 'active' : ''}`} onClick={() => setOrganizeTab(k)}>
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
               <button className="plm-btn plm-btn-ghost" onClick={() => setModal('')}>关闭</button>
             </div>
             <div className="plm-modal-body">
-              {modal === 'dream' && (
+              {modal === 'organize' && organizeTab === 'audit' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                  <div style={{ fontSize: 12.5, color: 'var(--plm-fg-2)', lineHeight: 1.6, background: 'var(--plm-subtle)', padding: '10px 12px', borderRadius: 9 }}>
+                    由<strong>无记忆的客观工作 AI</strong>来检查当前人设与记忆：不只是记下“你不喜欢什么”，而是反向找出<strong>为什么 TA 会那样说话</strong>，删除过时或冲突的死板规则，为人设松绑。
+                  </div>
+
+                  {feedbackList.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div style={{ fontWeight: 600, fontSize: 13 }}>待处理的风格反馈线索（{feedbackList.length}）</div>
+                      {feedbackList.map((fb) => (
+                        <div key={fb.id} style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid var(--plm-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                          <div style={{ fontSize: 12.5 }}>
+                            <div>{fb.issue}</div>
+                            {fb.context && <div style={{ fontSize: 11.5, color: 'var(--plm-fg-3)', marginTop: 2 }}>语境：{fb.context}</div>}
+                          </div>
+                          <button
+                            className="plm-btn plm-btn-ghost"
+                            style={{ padding: '2px 7px', fontSize: 11.5 }}
+                            onClick={async () => {
+                              await palimpsestRpc('curator:deleteFeedback', { bodyId: activeBodyId, id: fb.id });
+                              loadAll(activeBodyId);
+                            }}
+                          >
+                            移除
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 500 }}>觉得 TA 最近哪里说话别扭或不舒服？（可选，留空也会主动排查僵硬规则）</span>
+                      <textarea
+                        className="plm-textarea"
+                        rows={2}
+                        placeholder="例如：最近聊日常时太爱给建议和说教了，或者语气太端着不够自然…"
+                        value={auditNote}
+                        onChange={(e) => setAuditNote(e.target.value)}
+                      />
+                    </label>
+
+                    <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.2, color: 'var(--plm-fg-2)' }}>
+                        <span>工作模型：</span>
+                        <select
+                          className="plm-select"
+                          style={{ width: 'auto', padding: '5px 9px' }}
+                          value={auditModelKey}
+                          onChange={(e) => setAuditModelKey(e.target.value)}
+                        >
+                          <option value="__default__">
+                            {modelsInfo.defaultSelection ? `当前默认（${modelsInfo.defaultSelection.model}）` : '当前默认模型'}
+                          </option>
+                          {(modelsInfo.options || [])
+                            .filter((o) => !o.isDefault)
+                            .map((o) => (
+                              <option key={`${o.provider}::${o.model}`} value={`${o.provider}::${o.model}`}>
+                                {o.label}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+
+                      <button
+                        className="plm-btn plm-btn-primary"
+                        style={{ marginLeft: 'auto' }}
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          setError('');
+                          try {
+                            let modelOverride = null;
+                            if (auditModelKey !== '__default__') {
+                              const [provider, model] = auditModelKey.split('::');
+                              if (provider && model) modelOverride = { provider, model };
+                            }
+                            const rep = await palimpsestRpc('curator:runAudit', {
+                              bodyId: activeBodyId,
+                              userNote: auditNote,
+                              dshSessionIds: [...auditSessionIds],
+                              modelOverride,
+                            });
+                            setAuditNote('');
+                            setAuditSessionIds(new Set());
+                            setNotice(`根因整理完成：${rep.summary}`);
+                            await loadAll(activeBodyId);
+                          } catch (err) {
+                            setError(err.message);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        {busy ? '正在分析根因并松绑人设…' : '用无记忆 AI 分析根因并优化'}
+                      </button>
+                    </div>
+
+                    {dshSessions.length > 0 && (
+                      <details style={{ fontSize: 12, color: 'var(--plm-fg-2)' }}>
+                        <summary style={{ cursor: 'pointer' }}>
+                          附加最近觉得别扭的对话片段供对照分析（已选 {auditSessionIds.size} 条，最多 3 条）
+                        </summary>
+                        <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 150, overflowY: 'auto' }}>
+                          {dshSessions.map((s) => {
+                            const checked = auditSessionIds.has(s.id);
+                            return (
+                              <label key={s.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 6px', cursor: 'pointer' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  disabled={!checked && auditSessionIds.size >= 3}
+                                  onChange={() => {
+                                    setAuditSessionIds((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(s.id)) next.delete(s.id);
+                                      else if (next.size < 3) next.add(s.id);
+                                      return next;
+                                    });
+                                  }}
+                                />
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.title}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+
+                  {auditReports.length > 0 && (
+                    <div style={{ borderTop: '1px solid var(--plm-border)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div style={{ fontWeight: 600, fontSize: 13 }}>最近根因诊断报告</div>
+                      {auditReports.slice(0, 6).map((rep) => (
+                        <div key={rep.id} className="plm-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                            <strong>{rep.summary}</strong>
+                            <span style={{ fontSize: 11, color: 'var(--plm-fg-3)', whiteSpace: 'nowrap' }}>
+                              {rep.createdAt?.slice(0, 10)}
+                            </span>
+                          </div>
+                          {(rep.rootCauses || []).length > 0 && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                              <div style={{ fontSize: 11.5, color: 'var(--plm-fg-3)' }}>找到的根因：</div>
+                              {rep.rootCauses.map((rc, i) => (
+                                <div key={i} style={{ fontSize: 12.2, padding: '6px 9px', borderRadius: 7, background: 'var(--plm-subtle)' }}>
+                                  <span style={{ fontFamily: 'var(--plm-mono)', fontSize: 11, color: 'var(--plm-fg-2)' }}>[{rc.file}]</span>{' '}
+                                  {rc.quote && <span>「{rc.quote}」— </span>}
+                                  <span>{rc.reason}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {(rep.changes || []).length > 0 && (
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                              {rep.changes.map((ch, i) => (
+                                <span key={i} className="plm-tag">
+                                  {ch.type === 'remove' ? '删除' : ch.type === 'soften' ? '软化' : '重组'} · {ch.file}：{ch.explanation}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {modal === 'organize' && organizeTab === 'lint' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {lintReport ? (
+                    <>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <strong>健康评分：{lintReport.score} / 100</strong>
+                        {lintReport.issues.some((i) => i.fixable) && (
+                          <button
+                            className="plm-btn plm-btn-primary"
+                            onClick={async () => {
+                              const res = await palimpsestRpc('memory:autoFixLint', { bodyId: activeBodyId });
+                              setLintReport(res.after);
+                              loadAll(activeBodyId);
+                            }}
+                          >
+                            一键自动修复
+                          </button>
+                        )}
+                      </div>
+                      {lintReport.issues.length === 0 ? (
+                        <div style={{ color: 'var(--plm-success)' }}>全部记忆文件格式良好，无需修复。</div>
+                      ) : (
+                        lintReport.issues.map((iss) => (
+                          <div key={iss.id} style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--plm-subtle)', fontSize: 12.5 }}>
+                            {iss.message}
+                          </div>
+                        ))
+                      )}
+                    </>
+                  ) : (
+                    <div style={{ color: 'var(--plm-fg-3)' }}>正在检查记忆格式…</div>
+                  )}
+                </div>
+              )}
+
+              {modal === 'organize' && organizeTab === 'history' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
                     <span style={{ color: 'var(--plm-fg-2)', fontSize: 12.5 }}>
-                      自动整理记忆格式并保存版本，有需要时可在「关系图 → 历史」中一键恢复
+                      离线快速规范整理（不消耗模型额度），改动均保存在版本历史中可随时恢复
                     </span>
                     <button
-                      className="plm-btn plm-btn-primary"
+                      className="plm-btn"
                       disabled={busy}
                       onClick={async () => {
                         setBusy(true);
@@ -988,7 +1234,7 @@ export default function MemoryCenter() {
                         }
                       }}
                     >
-                      {busy ? '整理中…' : '立即整理'}
+                      {busy ? '整理中…' : '运行一次格式整理'}
                     </button>
                   </div>
                   {dreams.length === 0 && <div style={{ color: 'var(--plm-fg-3)', padding: 16 }}>暂无整理记录。</div>}
@@ -1013,35 +1259,6 @@ export default function MemoryCenter() {
                       </div>
                     </div>
                   ))}
-                </div>
-              )}
-
-              {modal === 'lint' && lintReport && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <strong>健康评分：{lintReport.score} / 100</strong>
-                    {lintReport.issues.some((i) => i.fixable) && (
-                      <button
-                        className="plm-btn plm-btn-primary"
-                        onClick={async () => {
-                          const res = await palimpsestRpc('memory:autoFixLint', { bodyId: activeBodyId });
-                          setLintReport(res.after);
-                          loadAll(activeBodyId);
-                        }}
-                      >
-                        一键自动修复
-                      </button>
-                    )}
-                  </div>
-                  {lintReport.issues.length === 0 ? (
-                    <div style={{ color: 'var(--plm-success)' }}>全部记忆文件状态良好，无需修复。</div>
-                  ) : (
-                    lintReport.issues.map((iss) => (
-                      <div key={iss.id} style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--plm-subtle)', fontSize: 12.5 }}>
-                        {iss.message}
-                      </div>
-                    ))
-                  )}
                 </div>
               )}
 

@@ -223,6 +223,7 @@ export class MemoryBodyManager {
 
     const inst = {
       meta,
+      stateDir: bodyStateDir,
       repo,
       index,
       facts,
@@ -232,6 +233,62 @@ export class MemoryBodyManager {
     };
     this.instances.set(meta.id, inst);
     return inst;
+  }
+
+  _feedbackFile(inst) {
+    return path.join(inst.stateDir, 'feedback-queue.json');
+  }
+
+  _importedFile(inst) {
+    return path.join(inst.stateDir, 'imported-sessions.json');
+  }
+
+  _auditReportsFile(inst) {
+    return path.join(inst.stateDir, 'audit-reports.json');
+  }
+
+  async listFeedback(bodyId, { includeResolved = false } = {}) {
+    const inst = await this.getBodyInstance(bodyId);
+    const items = readJsonSafe(this._feedbackFile(inst), []);
+    return includeResolved ? items : items.filter((f) => f.status !== 'resolved');
+  }
+
+  async addFeedback(bodyId, { issue, context = '', source = 'chat' } = {}) {
+    const cleanIssue = String(issue || '').trim();
+    if (!cleanIssue) throw new Error('反馈内容不能为空');
+    const inst = await this.getBodyInstance(bodyId);
+    const file = this._feedbackFile(inst);
+    const items = readJsonSafe(file, []);
+    const item = {
+      id: `fb-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      issue: cleanIssue.slice(0, 500),
+      context: String(context || '').trim().slice(0, 800),
+      source,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    };
+    items.unshift(item);
+    writeJsonAtomic(file, items.slice(0, 100));
+    return item;
+  }
+
+  async resolveFeedback(bodyId, ids = []) {
+    const inst = await this.getBodyInstance(bodyId);
+    const file = this._feedbackFile(inst);
+    const idSet = new Set(ids);
+    const items = readJsonSafe(file, []).map((f) =>
+      idSet.has(f.id) ? { ...f, status: 'resolved', resolvedAt: new Date().toISOString() } : f
+    );
+    writeJsonAtomic(file, items);
+    return items;
+  }
+
+  async deleteFeedback(bodyId, id) {
+    const inst = await this.getBodyInstance(bodyId);
+    const file = this._feedbackFile(inst);
+    const items = readJsonSafe(file, []).filter((f) => f.id !== id);
+    writeJsonAtomic(file, items);
+    return { deleted: id };
   }
 
   listBodies() {
@@ -513,8 +570,8 @@ export class MemoryBodyManager {
     const { stablePrefix } = inst.repo.compileFrozenSystemPrefix({
       systemInstructions: [
         `你当前作为拥有长期记忆的个人 AI「${inst.meta.name}」与用户对话。`,
-        '请保持一致的人格与记忆连续性，优先依据下方核心记忆、目录索引与每轮自动关联的相关记忆作答；遇到新偏好、重要约定或事实变更时，主动调用记忆工具记录和更新。',
-        '若用户在对话中纠正了过往记忆或事实，请直接调用工具修正对应记录，不必反复询问确认。',
+        '请保持自然、真诚与记忆连续性，优先依据下方核心记忆、目录索引与每轮自动关联的相关记忆作答；遇到新偏好、重要约定或事实变更时，主动调用记忆工具记录和更新。',
+        '重要原则：如果用户在对话中表达“这样说话我不舒服 / 太说教 / 语气太硬”等风格或情感反馈，请先自然顺应调整当下回复，并调用 `palimpsest_record_feedback` 记录这条反馈与语境——切勿直接往 `persona.md` 里追加“不要做 XX”的禁令补丁（后续将由客观整理 AI 从根因上为人设松绑）。',
       ].join('\n'),
       agentName: inst.meta.name,
     });
