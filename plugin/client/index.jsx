@@ -1,5 +1,10 @@
 import React from 'react';
 import MemoryCenter from './MemoryCenter.jsx';
+import {
+  ComposerMemoryButton,
+  HeaderRecallBadge,
+  HeroMemorySelector,
+} from './SessionMemoryControls.jsx';
 import cssText from './styles.css?raw';
 
 const PANEL_ID = 'palimpsest-memory';
@@ -62,37 +67,99 @@ export function apply(ctx) {
     return () => style.remove();
   }, 'palimpsest: styles');
 
-  // 3. 向 DSH 主面板与侧边栏插槽注册「记忆中心」（原生跟随展开/收起与红绿灯避让）
+  const openMemoryCenter = () => {
+    try {
+      ctx.layout?.selectPanel?.(PANEL_ID);
+    } catch {
+      // ignore if layout unavailable
+    }
+  };
+
+  // 3. 注册「记忆中心」主面板与侧边栏入口，以及对话界面的 3 处记忆体原生插槽
   ctx.effect(() => {
     const slotBase = ctx.locale ? { locale: LOCALE_NS } : {};
+    const disposers = [];
 
-    const disposeMain = ctx.slots.inject('main', () =>
-      ctx.slots.register(
-        {
-          name: 'main',
-          key: PANEL_ID,
-          ...slotBase,
-        },
-        MemoryCenter
+    disposers.push(
+      ctx.slots.inject('main', () =>
+        ctx.slots.register(
+          {
+            name: 'main',
+            key: PANEL_ID,
+            ...slotBase,
+          },
+          MemoryCenter
+        )
       )
     );
 
-    const disposeNav = ctx.slots.inject('sidebar.panellist', () =>
-      ctx.slots.register(
-        {
-          name: 'sidebar.panellist',
-          id: PANEL_ID,
-          order: 15,
-          label: () => t('panel'),
-          ...slotBase,
-        },
-        PalimpsestNavIcon
+    disposers.push(
+      ctx.slots.inject('sidebar.panellist', () =>
+        ctx.slots.register(
+          {
+            name: 'sidebar.panellist',
+            id: PANEL_ID,
+            order: 15,
+            label: () => t('panel'),
+            ...slotBase,
+          },
+          PalimpsestNavIcon
+        )
+      )
+    );
+
+    // 新建对话 Hero 顶排：记忆体 / 无记忆模式选择器
+    disposers.push(
+      ctx.slots.inject('conversation.hero.options', () =>
+        ctx.slots.register(
+          {
+            name: 'conversation.hero.options',
+            id: 'palimpsest-hero-mode',
+            order: 10,
+            inject: (sessionId) => ({ sessionId, openMemoryCenter }),
+            ...slotBase,
+          },
+          HeroMemorySelector
+        )
+      )
+    );
+
+    // 对话输入框左下角工具栏：记忆体模式胶囊与快捷切换
+    disposers.push(
+      ctx.slots.inject('conversation.input.left', () =>
+        ctx.slots.register(
+          {
+            name: 'conversation.input.left',
+            id: 'palimpsest-composer-mode',
+            order: 20,
+            inject: (sessionId) => ({ sessionId, openMemoryCenter }),
+            ...slotBase,
+          },
+          ComposerMemoryButton
+        )
+      )
+    );
+
+    // 对话顶栏右侧：当前记忆体徽章与本轮预取召回速览
+    disposers.push(
+      ctx.slots.inject('conversation.session.header.utilities', () =>
+        ctx.slots.register(
+          {
+            name: 'conversation.session.header.utilities',
+            id: 'palimpsest-header-recall',
+            order: -10,
+            inject: (sessionId) => ({ sessionId, openMemoryCenter }),
+            ...slotBase,
+          },
+          HeaderRecallBadge
+        )
       )
     );
 
     return () => {
-      disposeNav?.();
-      disposeMain?.();
+      for (let i = disposers.length - 1; i >= 0; i -= 1) {
+        disposers[i]?.();
+      }
     };
   }, 'palimpsest: slots');
 }

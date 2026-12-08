@@ -1,326 +1,234 @@
 /**
  * Palimpsest（重卷 / 叠书）— DeepSeek Harness 原生 Cordis 宿主插件
  *
- * 完整融合四层混合记忆引擎到 DeepSeek Harness：
- * - L1 MemFS v2 Git 仓库 → 注册冻结系统段到 ctx.systemPrompt.section()（零缓存破坏）
- * - L2 SQLite FTS5 trigram + HippoRAG 2 PPR + L3 双时态事实 → 监听用户消息自动预取，经 ctx.systemPrompt.context() 注入尾部 <system-reminder>
- * - L4 本地 Worktree 梦境引擎 → 直接复用 DSH 宿主或离线规范整理，输出 Pending Dream PR
- * - 7 个原生模型工具 → 注册到 ctx.tools.register()
- * - 受 DSH 鉴权保护的 HTTP RPC 路由 → 注册到 ctx.connection.fetch.register('/api/palimpsest/rpc')
+ * 完整融合四层混合记忆引擎与多记忆体（Memory Bodies）模型到 DeepSeek Harness：
+ * - 多记忆体隔离（MemoryBodyManager）：支持多个独立人设记忆体与一键挂载本地已有 MemFS 目录
+ * - 按会话（sessionId）双态切换：默认绑定默认记忆体（可随时切为「无记忆工作模式」，实现 0 提示词注入 + 工具彻底隐藏）
+ * - L1 MemFS v2 Git 仓 + 串行写锁 + 单文件版本回滚 → ctx.systemPrompt.section() 字节冻结前缀
+ * - L2 SQLite FTS5 trigram + 向量 + HippoRAG 2 PPR + L3 双时态事实 → 监听 session/event 自动预取，经 ctx.systemPrompt.context() 动态注入
+ * - L4 本地 Git Worktree 梦境整理（默认自动合并入库，随时可追溯 Diff 与单文件一键回滚）
+ * - 7 个原生模型工具（通过 when() 按会话动态显隐，只读工具支持并行）
+ * - 独立受鉴权保护的 Fetch 路由 /api/palimpsest/rpc（不占用 /api 共享拦截器，与 DSH apiGateway 零冲突）
  */
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { MemFsRepo } from '../../core/memory/fs-repo.mjs';
-import { HybridMemoryIndex } from '../../core/memory/hybrid-index.mjs';
-import { TemporalFactsStore } from '../../core/memory/temporal-facts.mjs';
-import { DreamEngine } from '../../core/memory/dream-engine.mjs';
+import { MemoryBodyManager } from '../../core/memory/body-manager.mjs';
 
 export const name = 'palimpsest';
 export const inject = [];
 
-function expandHome(p = '') {
-  const s = String(p || '').trim();
-  if (!s) return '';
-  if (s === '~') return os.homedir();
-  if (s.startsWith('~/')) return path.join(os.homedir(), s.slice(2));
-  return path.resolve(s);
-}
-
-function detectMemfsDir(inputDir) {
-  const abs = expandHome(inputDir);
-  if (!abs) return null;
-  if (fs.existsSync(path.join(abs, 'MEMORY.md'))) return abs;
-  if (fs.existsSync(path.join(abs, 'memory', 'MEMORY.md'))) return path.join(abs, 'memory');
-  const memfsRoot = path.join(abs, 'memfs');
-  if (fs.existsSync(memfsRoot)) {
-    for (const entry of fs.readdirSync(memfsRoot, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const candidate = path.join(memfsRoot, entry.name, 'memory');
-      if (fs.existsSync(candidate)) return candidate;
-    }
-  }
-  return abs;
-}
-
-function guessAgentName(memoryDir) {
-  try {
-    const persona = path.join(memoryDir, 'persona.md');
-    if (fs.existsSync(persona)) {
-      const text = fs.readFileSync(persona, 'utf8');
-      const h1 = text.match(/^#\s+([^\n]+)/m)?.[1]?.trim();
-      if (h1 && h1.length <= 24) return h1.replace(/[^\u4e00-\u9fffA-Za-z0-9 _-]/g, '').trim();
-    }
-  } catch {
-    // ignore
-  }
-  return 'Palimpsest';
-}
-
-function readPersistedPluginSettings(stateDir) {
-  const file = path.join(stateDir, 'plugin-settings.json');
-  if (!fs.existsSync(file)) return {};
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return {};
-  }
-}
-
-function writePersistedPluginSettings(stateDir, data) {
-  fs.mkdirSync(stateDir, { recursive: true });
-  fs.writeFileSync(path.join(stateDir, 'plugin-settings.json'), JSON.stringify(data, null, 2), 'utf8');
+function resolveSessionId(ctxObj) {
+  return (
+    ctxObj?.agent?.sessionId ||
+    ctxObj?.session?.id ||
+    (typeof ctxObj?.scope === 'string' ? ctxObj.scope : null) ||
+    '__default__'
+  );
 }
 
 /**
- * 独立的 Palimpsest 记忆运行时控制器（既可被 DSH Cordis 宿主挂载，也可被单测与开发预览复用）
+ * Palimpsest 多记忆体运行时控制器（供 DSH Cordis 宿主、单测与开发预览共同复用）
  */
 export class PalimpsestRuntime {
   constructor(options = {}) {
-    this.stateDir = expandHome(options.stateDir || process.env.PALIMPSEST_STATE_DIR || '~/.palimpsest');
-    fs.mkdirSync(this.stateDir, { recursive: true });
-
-    const saved = readPersistedPluginSettings(this.stateDir);
-    this.settings = {
-      memoryDir: options.memoryDir || process.env.PALIMPSEST_MEMORY_DIR || saved.memoryDir || '',
-      autoPrefetch: options.autoPrefetch ?? saved.autoPrefetch ?? true,
-      prefetchTopK: Number(options.prefetchTopK ?? saved.prefetchTopK ?? 5),
-      prefetchTokenBudget: Number(options.prefetchTokenBudget ?? saved.prefetchTokenBudget ?? 1500),
-      dreamMode: options.dreamMode || saved.dreamMode || 'review',
-      dreamAutoStepInterval: Number(options.dreamAutoStepInterval ?? saved.dreamAutoStepInterval ?? 12),
-    };
-
-    this.repo = null;
-    this.index = null;
-    this.facts = null;
-    this.dream = null;
-    this.agentName = 'Palimpsest';
-    this.latestPrefetchBySession = new Map(); // sessionId -> { text, query, at }
-    this.recentTranscripts = [];
-    this.turnCount = 0;
+    this.manager = new MemoryBodyManager(options);
   }
 
   async init() {
-    const resolvedMemoryDir =
-      detectMemfsDir(this.settings.memoryDir) || path.join(this.stateDir, 'memory');
-
-    this.agentName = guessAgentName(resolvedMemoryDir);
-    this.repo = new MemFsRepo({
-      memoryDir: resolvedMemoryDir,
-      worktreesDir: path.join(this.stateDir, 'worktrees'),
-      agentName: this.agentName,
-    });
-    this.repo.ensureInitialized();
-
-    const dbPath = path.join(this.stateDir, 'memory-index.sqlite');
-    this.index = new HybridMemoryIndex(dbPath);
-    this.facts = new TemporalFactsStore(this.index.db, {
-      backupPath: path.join(this.stateDir, 'temporal-facts-backup.json'),
-    });
-    this.facts.restoreFromBackupIfEmpty();
-
-    await this.index.syncFromRepo(this.repo);
-    if (this.facts.getStats().total === 0) {
-      this.facts.extractHeuristicFactsFromRepo(this.repo);
-    }
-
-    this.dream = new DreamEngine({
-      repo: this.repo,
-      index: this.index,
-      temporalFacts: this.facts,
-      statePath: path.join(this.stateDir, 'dream-runs.json'),
-    });
-
-    return this.getStatusSummary();
-  }
-
-  async switchMemoryDir(newDir) {
-    const abs = expandHome(newDir);
-    if (!abs || !fs.existsSync(abs)) {
-      throw new Error(`目录不存在：${newDir}`);
-    }
-    const detected = detectMemfsDir(abs);
-    if (!detected) throw new Error('未能识别有效的记忆目录');
-
-    this.settings.memoryDir = abs;
-    writePersistedPluginSettings(this.stateDir, this.settings);
-
-    this.agentName = guessAgentName(detected);
-    this.repo = new MemFsRepo({
-      memoryDir: detected,
-      worktreesDir: path.join(this.stateDir, 'worktrees'),
-      agentName: this.agentName,
-    });
-    this.repo.ensureInitialized();
-
-    await this.index.syncFromRepo(this.repo, { forceRebuild: true });
-    this.facts.extractHeuristicFactsFromRepo(this.repo);
-
-    this.dream = new DreamEngine({
-      repo: this.repo,
-      index: this.index,
-      temporalFacts: this.facts,
-      statePath: path.join(this.stateDir, 'dream-runs.json'),
-    });
-
-    return this.getStatusSummary();
-  }
-
-  updateSettings(patch = {}) {
-    this.settings = { ...this.settings, ...patch };
-    writePersistedPluginSettings(this.stateDir, this.settings);
-    return this.settings;
+    await this.manager.init();
+    return this.manager.getBodySummary(this.manager.config.defaultBodyId);
   }
 
   close() {
-    this.index?.close();
+    this.manager.close();
   }
 
-  getStatusSummary() {
-    const files = this.repo.listFiles({ includeAssets: false });
-    return {
-      agentName: this.agentName,
-      memoryDir: this.repo.memoryDir,
-      configuredDir: this.settings.memoryDir || this.repo.memoryDir,
-      settings: this.settings,
-      filesCount: files.length,
-      pendingDreamCount: this.dream.getPendingReviews().length,
-      indexStats: this.index.getStats(),
-      factsStats: this.facts.getStats(),
-      git: this.repo.getStatus(),
-    };
+  isMemoryEnabledForSession(sessionId) {
+    return this.manager.isMemoryEnabledForSession(sessionId);
   }
 
-  /**
-   * 供 DSH ctx.systemPrompt.section() 调用：返回绝对稳定的冻结记忆段（不放动态时间或单轮召回）
-   */
-  renderFrozenSystemSection() {
-    const { stablePrefix } = this.repo.compileFrozenSystemPrefix({
-      systemInstructions: [
-        '你已挂载 Palimpsest 四层混合长程记忆引擎（MemFS v2 Git 仓库 + SQLite FTS5/HippoRAG 2 图谱检索 + 双时态事实层 + 本地 Worktree 梦境引擎）。',
-        '请优先依据下方核心记忆、外部目录树与每轮自动预取的关联记忆片段作答；需要深入外部文件时调用 `palimpsest_memory_search` / `palimpsest_memory_read`，需要沉淀新长期记忆或演化事实时调用 `palimpsest_memory_write` / `palimpsest_record_fact`。',
-      ].join('\n'),
-      agentName: this.agentName,
-    });
-    return stablePrefix;
-  }
-
-  /**
-   * 当新用户消息到达时，毫秒级执行 L2 三路预取 + L3 时序事实，存入会话上下文槽供 ctx.systemPrompt.context() 消费
-   */
-  async prefetchForUserMessage(sessionId, userText) {
-    const q = String(userText || '').trim();
-    if (!q || !this.settings.autoPrefetch) return '';
-
-    this.recentTranscripts.push({ role: 'user', content: q.slice(0, 800), timestamp: new Date().toISOString() });
-    if (this.recentTranscripts.length > 60) this.recentTranscripts.shift();
-
-    const [searchRes, activeFacts] = await Promise.all([
-      this.index.search(q, {
-        topK: this.settings.prefetchTopK || 5,
-        tokenBudget: this.settings.prefetchTokenBudget || 1500,
-      }),
-      Promise.resolve(this.facts.queryRelevantFacts(q, 5)),
-    ]);
-
-    const parts = [];
-    if (activeFacts.length > 0) {
-      parts.push(
-        '当前有效结构化事实：\n' +
-          activeFacts
-            .map((f) => `- [${f.subject} · ${f.predicate}] ${f.object} (自 ${f.valid_from || f.recorded_at.slice(0, 10)}，出处 ${f.source_path})`)
-            .join('\n')
-      );
-    }
-    if (searchRes.results.length > 0) {
-      parts.push(
-        `Palimpsest 自动预取（${searchRes.debug.elapsedMs}ms，FTS5 + 向量 + HippoRAG PPR）：\n` +
-          searchRes.results
-            .map((r, i) => `[${i + 1}] ${r.path}${r.heading ? ` > ${r.heading}` : ''} (L${r.lineStart}-L${r.lineEnd})\n${r.snippet}`)
-            .join('\n\n')
-      );
-    }
-
-    const combined = parts.join('\n\n');
-    this.latestPrefetchBySession.set(sessionId || '__default__', { text: combined, query: q, at: Date.now() });
-    return combined;
+  renderFrozenSystemSection(sessionId) {
+    return this.manager.renderFrozenSystemSectionForSession(sessionId);
   }
 
   getDynamicContextForSession(sessionId) {
-    return this.latestPrefetchBySession.get(sessionId || '__default__')?.text || '';
+    return this.manager.getDynamicContextForSession(sessionId);
+  }
+
+  async prefetchForUserMessage(sessionId, userText) {
+    return this.manager.onUserMessage(sessionId, userText);
+  }
+
+  async resolveBody(bodyIdOrSession, { bySession = false } = {}) {
+    if (bySession) {
+      return this.manager.resolveBodyForSession(bodyIdOrSession);
+    }
+    return this.manager.getBodyInstance(bodyIdOrSession || this.manager.config.defaultBodyId);
   }
 
   /**
-   * 统一 RPC 分发（供 DSH 前端记忆中心 UI 通过 /api/palimpsest/rpc 调用）
+   * 统一 RPC 分发（供 DSH 记忆中心与对话界面插槽调用，所有 memory/facts/dream 方法均支持 params.bodyId）
    */
   async handleRpc(method, params = {}) {
+    const bodyId = params?.bodyId || this.manager.config.defaultBodyId;
+
     switch (method) {
+      // --- 全局与记忆体管理 ---
       case 'status':
-        return this.getStatusSummary();
+        return this.manager.getBodySummary(bodyId);
+      case 'overview':
+        return this.manager.getOverview();
       case 'settings:update':
-        return this.updateSettings(params || {});
+        return this.manager.updateGlobalSettings(params || {});
+      case 'bodies:list':
+        return {
+          defaultMode: this.manager.config.defaultMode,
+          defaultBodyId: this.manager.config.defaultBodyId,
+          defaultMergePolicy: this.manager.config.defaultMergePolicy,
+          bodies: this.manager.listBodies(),
+        };
+      case 'bodies:create':
+        return this.manager.createBody(params || {});
+      case 'bodies:mount':
+        return this.manager.mountBody(params || {});
+      case 'bodies:update':
+        return this.manager.updateBody(params.bodyId || bodyId, params || {});
+      case 'bodies:delete':
+        return this.manager.deleteBody(params.bodyId);
+
+      // --- 会话模式绑定（无记忆工作模式 <-> 指定记忆体） ---
+      case 'session:getState':
+        return this.manager.getSessionState(params.sessionId);
+      case 'session:setState':
+        return this.manager.setSessionState(params.sessionId, params || {});
+
+      // --- 兼容旧版目录挂载（直接挂载为新记忆体并设为默认） ---
       case 'memory:switchDir':
-        return this.switchMemoryDir(params.path);
-      case 'memory:list':
-        return this.repo.listFiles({ includeAssets: params.includeAssets !== false });
-      case 'memory:read':
-        return this.repo.readFile(params.path, { startLine: params.startLine, endLine: params.endLine });
+        return this.manager.mountBody({ path: params.path, setAsDefault: true });
+
+      // --- 记忆文件与 Git 演化操作（写操作全部受 withWriteLock 串行保护） ---
+      case 'memory:list': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.listFiles({ includeAssets: params.includeAssets !== false });
+      }
+      case 'memory:read': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.readFile(params.path, { startLine: params.startLine, endLine: params.endLine });
+      }
       case 'memory:write': {
-        const res = this.repo.writeFile(params.path, params.content, { commitMessage: params.commitMessage });
-        await this.index.syncFromRepo(this.repo);
-        return res;
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.withWriteLock(async () => {
+          const res = inst.repo.writeFile(params.path, params.content, { commitMessage: params.commitMessage });
+          await inst.index.syncFromRepo(inst.repo);
+          return res;
+        });
       }
       case 'memory:delete': {
-        const res = this.repo.deleteFile(params.path, { commitMessage: params.commitMessage });
-        await this.index.syncFromRepo(this.repo);
-        return res;
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.withWriteLock(async () => {
+          const res = inst.repo.deleteFile(params.path, { commitMessage: params.commitMessage });
+          await inst.index.syncFromRepo(inst.repo);
+          return res;
+        });
       }
-      case 'memory:graph':
-        return this.repo.getGraphData();
-      case 'memory:history':
-        return this.repo.getHistory({ limit: params.limit || 80 });
-      case 'memory:commitDiff':
-        return this.repo.getCommitDiff(params.hash);
-      case 'memory:commitAll':
-        return this.repo.commitAll(params.message);
-      case 'memory:lint':
-        return this.repo.lint();
+      case 'memory:graph': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.getGraphData();
+      }
+      case 'memory:history': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.getHistory({ limit: params.limit || 80 });
+      }
+      case 'memory:commitDiff': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.getCommitDiff(params.hash);
+      }
+      case 'memory:fileAtCommit': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.getFileAtCommit(params.path, params.hash);
+      }
+      case 'memory:rollbackFile': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.withWriteLock(async () => {
+          const res = inst.repo.rollbackFileToCommit(params.path, params.hash);
+          await inst.index.syncFromRepo(inst.repo);
+          return res;
+        });
+      }
+      case 'memory:commitAll': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.withWriteLock(() => inst.repo.commitAll(params.message));
+      }
+      case 'memory:lint': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.lint();
+      }
       case 'memory:autoFixLint': {
-        const res = this.repo.autoFixLint();
-        await this.index.syncFromRepo(this.repo);
-        return res;
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.withWriteLock(async () => {
+          const res = inst.repo.autoFixLint();
+          await inst.index.syncFromRepo(inst.repo);
+          return res;
+        });
       }
-      case 'memory:search':
-        return this.index.search(params.query, {
+      case 'memory:search': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.index.search(params.query, {
           topK: params.topK || 8,
           tokenBudget: params.tokenBudget ?? 2400,
         });
-      case 'memory:rebuildIndex':
-        return this.index.syncFromRepo(this.repo, { forceRebuild: true });
-      case 'facts:list':
-        return this.facts.listFacts(params || {});
-      case 'facts:upsert':
-        return this.facts.upsertFact(params || {});
-      case 'facts:lineage':
-        return this.facts.getLineage(params.id);
-      case 'facts:delete':
-        return this.facts.deleteFact(params.id);
-      case 'facts:extractHeuristic':
-        return this.facts.extractHeuristicFactsFromRepo(this.repo);
-      case 'dream:list':
-        return this.dream.listRuns();
-      case 'dream:run':
-        return this.dream.runDream({
-          trigger: params.forceLintOnly ? 'lint_only' : 'manual',
-          mergePolicy: params.mergePolicy || this.settings.dreamMode || 'review',
-          focusPrompt: params.focusPrompt || '',
-          recentTranscripts: this.recentTranscripts,
-          callDreamModel: null, // 若宿主提供 LLM 桥接则可由外部传入
-        });
-      case 'dream:approve':
-        return this.dream.approveDream(params.runId);
-      case 'dream:reject':
-        return this.dream.rejectDream(params.runId);
+      }
+      case 'memory:rebuildIndex': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.index.syncFromRepo(inst.repo, { forceRebuild: true });
+      }
+
+      // --- L3 双时态事实 ---
+      case 'facts:list': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.facts.listFacts(params || {});
+      }
+      case 'facts:upsert': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.facts.upsertFact(params || {});
+      }
+      case 'facts:lineage': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.facts.getLineage(params.id);
+      }
+      case 'facts:delete': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.facts.deleteFact(params.id);
+      }
+      case 'facts:extractHeuristic': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.facts.extractHeuristicFactsFromRepo(inst.repo);
+      }
+
+      // --- L4 梦境整理（默认 auto 自动合并入仓） ---
+      case 'dream:list': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.dream.listRuns();
+      }
+      case 'dream:run': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.withWriteLock(() =>
+          inst.dream.runDream({
+            trigger: params.forceLintOnly ? 'lint_only' : 'manual',
+            mergePolicy: params.mergePolicy || this.manager.config.defaultMergePolicy || 'auto',
+            focusPrompt: params.focusPrompt || '',
+            recentTranscripts: inst.transcripts,
+            callDreamModel: null,
+          })
+        );
+      }
+      case 'dream:approve': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.withWriteLock(() => inst.dream.approveDream(params.runId));
+      }
+      case 'dream:reject': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.withWriteLock(() => inst.dream.rejectDream(params.runId));
+      }
+
       default:
         throw new Error(`未知 Palimpsest RPC 方法: ${method}`);
     }
@@ -337,7 +245,7 @@ export function apply(ctx, config = {}) {
     memoryDir: readVal(config?.memoryDir) || '',
     autoPrefetch: readVal(config?.autoPrefetch),
     prefetchTopK: readVal(config?.prefetchTopK),
-    dreamMode: readVal(config?.dreamMode),
+    dreamMode: readVal(config?.dreamMode) || 'auto',
     dreamAutoStepInterval: readVal(config?.dreamAutoStepInterval),
   });
 
@@ -349,14 +257,17 @@ export function apply(ctx, config = {}) {
     runtime.close();
   }, 'palimpsest: runtime cleanup');
 
-  // 1. 注册冻结的核心记忆 + 外部索引树到 DSH systemPrompt（不破坏 Prefix Cache）
+  // 1. 按会话注册冻结核心记忆前缀 + 每轮动态预取（无记忆工作模式严格返回空字符串，0 Token 污染）
   ctx.inject(['systemPrompt'], (scope) => {
     scope.effect(() => {
       const disposeSection = scope.systemPrompt.section({
         name: 'palimpsest:core-memory',
         order: 260,
         interpolate: false,
-        text: () => (runtime.repo ? runtime.renderFrozenSystemSection() : ''),
+        text: (assembleCtx) => {
+          const sid = resolveSessionId(assembleCtx);
+          return runtime.renderFrozenSystemSection(sid);
+        },
       });
 
       const disposeContext =
@@ -366,11 +277,8 @@ export function apply(ctx, config = {}) {
               order: 260,
               interpolate: false,
               text: (assembleCtx) => {
-                const sid = assembleCtx?.session?.id || assembleCtx?.scope || '__default__';
-                return (
-                  runtime.getDynamicContextForSession(sid) ||
-                  runtime.getDynamicContextForSession('__default__')
-                );
+                const sid = resolveSessionId(assembleCtx);
+                return runtime.getDynamicContextForSession(sid);
               },
             })
           : () => {};
@@ -382,7 +290,7 @@ export function apply(ctx, config = {}) {
     }, 'palimpsest: systemPrompt');
   });
 
-  // 2. 监听用户消息到达，毫秒级执行三路混合预取（不阻塞主循环）
+  // 2. 监听用户消息到达，按会话执行所选记忆体的三路混合预取与后台周期整理
   ctx.on?.('session/event', (session, event) => {
     if (!event || event.type !== 'user/message') return;
     const blocks = event.data?.content || [];
@@ -390,35 +298,36 @@ export function apply(ctx, config = {}) {
       ? blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
       : String(blocks || '');
     if (!text.trim() || text.includes('<system-reminder>')) return;
-    readyPromise
-      .then(async () => {
-        const sid = session?.id || '__default__';
-        const recall = await runtime.prefetchForUserMessage(sid, text);
-        if (sid !== '__default__' && recall) {
-          runtime.latestPrefetchBySession.set('__default__', {
-            text: recall,
-            query: text.trim(),
-            at: Date.now(),
-          });
-        }
-      })
-      .catch(() => {});
+    const sid = session?.id || '__default__';
+    readyPromise.then(() => runtime.prefetchForUserMessage(sid, text)).catch(() => {});
   });
 
-  // 3. 向 DSH 工具注册表注册 7 个一等公民记忆工具（自动支持 Native 与 PTC 模式）
+  // 3. 注册 7 个一等公民记忆工具：
+  //    - 通过 when({ agent }) 在「无记忆工作模式」下彻底隐藏工具声明与调用
+  //    - 执行时通过 exec.agent.sessionId 自动路由到当前会话绑定的那个记忆体
   ctx.inject(['tools'], (scope) => {
     const registerRaw = (def) => {
       if (typeof scope.tools?.register === 'function') {
-        return scope.tools.register(def);
+        return scope.tools.register(def, {
+          when: ({ agent } = {}) => runtime.isMemoryEnabledForSession(agent?.sessionId),
+        });
       }
       return () => {};
+    };
+
+    const requireBody = async (exec) => {
+      await readyPromise;
+      const sid = resolveSessionId(exec);
+      const inst = await runtime.resolveBody(sid, { bySession: true });
+      if (!inst) throw new Error('当前会话处于无记忆工作模式，请先切换为记忆体模式。');
+      return inst;
     };
 
     scope.effect(() => {
       const disposers = [
         registerRaw({
           name: 'palimpsest_memory_search',
-          description: '在 Palimpsest 长期记忆库执行三路混合检索（SQLite FTS5 trigram + 语义向量 + HippoRAG 2 图谱多跳联想）。',
+          description: '在当前记忆体的长期记忆库执行三路混合检索（SQLite FTS5 trigram + 语义向量 + HippoRAG 2 图谱多跳联想）。',
           parameters: {
             type: 'object',
             properties: {
@@ -433,9 +342,9 @@ export function apply(ctx, config = {}) {
             render: (_args, val) => [{ type: 'text', text: val?.formatted || '未命中记忆。' }],
           },
           allowParallel: () => true,
-          async execute(args) {
-            await readyPromise;
-            const res = await runtime.index.search(args.query, { topK: args.top_k || 6 });
+          async execute(args, exec) {
+            const inst = await requireBody(exec);
+            const res = await inst.index.search(args.query, { topK: args.top_k || 6 });
             const formatted =
               res.results.length === 0
                 ? '未检索到匹配记忆。'
@@ -445,13 +354,13 @@ export function apply(ctx, config = {}) {
                         `[${i + 1}] ${r.path}${r.heading ? ` > ${r.heading}` : ''} (L${r.lineStart}-L${r.lineEnd}, RRF=${r.rrfScore}${r.viaGraphAssociation ? ', 图谱联想' : ''})\n${r.snippet}`
                     )
                     .join('\n\n');
-            return { count: res.results.length, elapsedMs: res.debug.elapsedMs, results: res.results, formatted };
+            return { bodyId: inst.meta.id, count: res.results.length, elapsedMs: res.debug.elapsedMs, results: res.results, formatted };
           },
         }),
 
         registerRaw({
           name: 'palimpsest_memory_read',
-          description: '读取 Palimpsest 记忆仓库中指定相对路径的 Markdown 文件，可按行号区间精确读取。',
+          description: '读取当前记忆体仓库中指定相对路径的 Markdown 文件，可按行号区间精确读取。',
           parameters: {
             type: 'object',
             properties: {
@@ -467,16 +376,16 @@ export function apply(ctx, config = {}) {
             render: (_args, val) => [{ type: 'text', text: val?.content || '' }],
           },
           allowParallel: () => true,
-          async execute(args) {
-            await readyPromise;
-            const f = runtime.repo.readFile(args.path, { startLine: args.start_line, endLine: args.end_line });
-            return { path: f.path, lines: f.lines, content: f.slice };
+          async execute(args, exec) {
+            const inst = await requireBody(exec);
+            const f = inst.repo.readFile(args.path, { startLine: args.start_line, endLine: args.end_line });
+            return { bodyId: inst.meta.id, path: f.path, lines: f.lines, content: f.slice };
           },
         }),
 
         registerRaw({
           name: 'palimpsest_memory_write',
-          description: '创建或更新 Palimpsest 记忆文件（自动 Git 提交并刷新混合检索索引）。',
+          description: '创建或更新当前记忆体的记忆文件（串行写锁保护，自动 Git 提交并刷新混合检索索引）。',
           parameters: {
             type: 'object',
             properties: {
@@ -489,19 +398,21 @@ export function apply(ctx, config = {}) {
           },
           output: {
             schema: { type: 'object', additionalProperties: true },
-            render: (_args, val) => [{ type: 'text', text: `已保存 ${val.path}（提交 ${val.commitHash || '无变更'}）` }],
+            render: (_args, val) => [{ type: 'text', text: `已保存 [${val.bodyName}] ${val.path}（提交 ${val.commitHash || '无变更'}）` }],
           },
-          async execute(args) {
-            await readyPromise;
-            const res = runtime.repo.writeFile(args.path, args.content, { commitMessage: args.commit_message });
-            await runtime.index.syncFromRepo(runtime.repo);
-            return { path: res.path, commitHash: res.commitHash };
+          async execute(args, exec) {
+            const inst = await requireBody(exec);
+            return inst.repo.withWriteLock(async () => {
+              const res = inst.repo.writeFile(args.path, args.content, { commitMessage: args.commit_message });
+              await inst.index.syncFromRepo(inst.repo);
+              return { bodyId: inst.meta.id, bodyName: inst.meta.name, path: res.path, commitHash: res.commitHash };
+            });
           },
         }),
 
         registerRaw({
           name: 'palimpsest_memory_edit',
-          description: '精确替换 Palimpsest 记忆文件中的指定片段并自动 Git 提交。',
+          description: '精确替换当前记忆体文件中的指定片段并自动 Git 提交。',
           parameters: {
             type: 'object',
             properties: {
@@ -515,38 +426,40 @@ export function apply(ctx, config = {}) {
           },
           output: {
             schema: { type: 'object', additionalProperties: true },
-            render: (_args, val) => [{ type: 'text', text: `已更新 ${val.path}（提交 ${val.commitHash || '无变更'}）` }],
+            render: (_args, val) => [{ type: 'text', text: `已更新 [${val.bodyName}] ${val.path}（提交 ${val.commitHash || '无变更'}）` }],
           },
-          async execute(args) {
-            await readyPromise;
-            const res = runtime.repo.editFile(args.path, {
-              oldString: args.old_string,
-              newString: args.new_string,
-              commitMessage: args.commit_message,
+          async execute(args, exec) {
+            const inst = await requireBody(exec);
+            return inst.repo.withWriteLock(async () => {
+              const res = inst.repo.editFile(args.path, {
+                oldString: args.old_string,
+                newString: args.new_string,
+                commitMessage: args.commit_message,
+              });
+              await inst.index.syncFromRepo(inst.repo);
+              return { bodyId: inst.meta.id, bodyName: inst.meta.name, path: res.path, commitHash: res.commitHash };
             });
-            await runtime.index.syncFromRepo(runtime.repo);
-            return { path: res.path, commitHash: res.commitHash };
           },
         }),
 
         registerRaw({
           name: 'palimpsest_memory_lint',
-          description: '体检 MemFS v2 记忆库健康度（检查 frontmatter、超长文件、死链、目录索引和未提交变更）。',
+          description: '体检当前记忆体 MemFS v2 健康度（检查 frontmatter、核心块 limit 占比、死链、目录索引和未提交变更）。',
           parameters: { type: 'object', properties: {}, additionalProperties: false },
           output: {
             schema: { type: 'object', additionalProperties: true },
             render: (_args, val) => [{ type: 'text', text: JSON.stringify(val, null, 2) }],
           },
           allowParallel: () => true,
-          async execute() {
-            await readyPromise;
-            return runtime.repo.lint();
+          async execute(_args, exec) {
+            const inst = await requireBody(exec);
+            return inst.repo.lint();
           },
         }),
 
         registerRaw({
           name: 'palimpsest_record_fact',
-          description: '记录或演化一条双时态结构化事实（同名 subject+predicate 旧值会自动标为 superseded 并保留演化链与出处）。',
+          description: '在当前记忆体记录或演化一条双时态结构化事实（同名 subject+predicate 旧值自动标为 superseded 并保留完整演化链与出处）。',
           parameters: {
             type: 'object',
             properties: {
@@ -566,9 +479,9 @@ export function apply(ctx, config = {}) {
               { type: 'text', text: `已${val.action === 'superseded' ? '演化并取代旧事实' : '记录事实'}：${val.fact.subject} · ${val.fact.predicate} = ${val.fact.object}` },
             ],
           },
-          async execute(args) {
-            await readyPromise;
-            return runtime.facts.upsertFact({
+          async execute(args, exec) {
+            const inst = await requireBody(exec);
+            return inst.facts.upsertFact({
               subject: args.subject,
               predicate: args.predicate,
               object: args.object,
@@ -581,12 +494,12 @@ export function apply(ctx, config = {}) {
 
         registerRaw({
           name: 'palimpsest_trigger_dream',
-          description: '触发一次本地 Git Worktree 沙箱梦境整理（输出待审核 Dream PR Diff，支持按规范自动修复并隔离主仓）。',
+          description: '在隔离 Git Worktree 中对当前记忆体执行一次整理（默认自动合并入库，随时可查看提交历史或单文件回滚）。',
           parameters: {
             type: 'object',
             properties: {
               focus_prompt: { type: 'string', description: '本次整理关注的主题（可选）' },
-              merge_policy: { type: 'string', enum: ['review', 'auto'], description: '默认 review（生成待审核 Diff）' },
+              merge_policy: { type: 'string', enum: ['auto', 'review'], description: '默认 auto（自动合并入主仓）' },
             },
             additionalProperties: false,
           },
@@ -596,15 +509,17 @@ export function apply(ctx, config = {}) {
               { type: 'text', text: `梦境整理完成：状态 ${val.status}，变更文件 ${val.changedFiles?.length || 0} 个（Run ID: ${val.id}）` },
             ],
           },
-          async execute(args) {
-            await readyPromise;
-            return runtime.dream.runDream({
-              trigger: 'lint_only',
-              mergePolicy: args?.merge_policy || runtime.settings.dreamMode || 'review',
-              focusPrompt: args?.focus_prompt || '',
-              recentTranscripts: runtime.recentTranscripts,
-              callDreamModel: null,
-            });
+          async execute(args, exec) {
+            const inst = await requireBody(exec);
+            return inst.repo.withWriteLock(() =>
+              inst.dream.runDream({
+                trigger: 'lint_only',
+                mergePolicy: args?.merge_policy || runtime.manager.config.defaultMergePolicy || 'auto',
+                focusPrompt: args?.focus_prompt || '',
+                recentTranscripts: inst.transcripts,
+                callDreamModel: null,
+              })
+            );
           },
         }),
       ];
@@ -617,8 +532,7 @@ export function apply(ctx, config = {}) {
     }, 'palimpsest: tools');
   });
 
-  // 4. 向 DSH Connection 注册受鉴权保护的精确 Fetch 路由 /api/palimpsest/rpc
-  //    注意：不调用 rpc.intercept('/api')，避免与 DSH 核心 apiGateway 的共享拦截器冲突
+  // 4. 注册独立受鉴权保护的 Fetch 路由 /api/palimpsest/rpc（绝不占用 /api 共享拦截器）
   ctx.inject(['connection'], (scope) => {
     if (typeof scope.connection?.fetch?.register !== 'function') return;
     scope.effect(

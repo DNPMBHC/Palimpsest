@@ -1,5 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { palimpsestRpc } from './rpc.js';
+import {
+  getActiveCenterBodyId,
+  refreshBodies,
+  setActiveCenterBodyId,
+  subscribePalimpsestStore,
+} from './store.js';
 
 const GROUP_ORDER = ['ASSETS', 'HUMAN', 'MEMORY', 'PERSONA', 'SYSTEM', 'CORE', 'REFERENCE', 'PROJECTS', 'ARCHIVE', 'SKILLS'];
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -258,10 +264,11 @@ function GraphCanvas({ graph, onOpenFile }) {
   );
 }
 
-function HistoryPanel({ history, onRefresh, onOpenFile }) {
+function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile }) {
   const commits = history?.commits || [];
   const [selectedHash, setSelectedHash] = useState(commits[0]?.hash || '');
   const [diff, setDiff] = useState(null);
+  const [rollingBack, setRollingBack] = useState('');
 
   useEffect(() => {
     if (commits.length > 0 && (!selectedHash || !commits.some((c) => c.hash === selectedHash))) {
@@ -271,8 +278,8 @@ function HistoryPanel({ history, onRefresh, onOpenFile }) {
 
   useEffect(() => {
     if (!selectedHash) return;
-    palimpsestRpc('memory:commitDiff', { hash: selectedHash }).then(setDiff).catch(() => setDiff(null));
-  }, [selectedHash]);
+    palimpsestRpc('memory:commitDiff', { bodyId, hash: selectedHash }).then(setDiff).catch(() => setDiff(null));
+  }, [bodyId, selectedHash]);
 
   const weeks = useMemo(() => {
     const cells = history?.heatmap?.cells || [];
@@ -341,9 +348,26 @@ function HistoryPanel({ history, onRefresh, onOpenFile }) {
                 <div key={f.path} className="plm-diff-card">
                   <div className="plm-diff-head">
                     <span style={{ cursor: 'pointer' }} onClick={() => onOpenFile?.(f.path)}>{f.path}</span>
-                    <span>
-                      <span style={{ color: 'var(--plm-success)', marginRight: 8 }}>+{f.additions}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                      <span style={{ color: 'var(--plm-success)' }}>+{f.additions}</span>
                       <span style={{ color: 'var(--plm-danger)' }}>-{f.deletions}</span>
+                      {f.status !== 'deleted' && onRollbackFile && (
+                        <button
+                          className="plm-btn"
+                          style={{ padding: '1px 7px', fontSize: 11 }}
+                          disabled={rollingBack === f.path}
+                          onClick={async () => {
+                            setRollingBack(f.path);
+                            try {
+                              await onRollbackFile(f.path, diff.hash);
+                            } finally {
+                              setRollingBack('');
+                            }
+                          }}
+                        >
+                          {rollingBack === f.path ? '恢复中…' : '恢复此版本'}
+                        </button>
+                      )}
                     </span>
                   </div>
                   <div>
@@ -481,7 +505,9 @@ function SimpleMarkdownPreview({ text }) {
 }
 
 export default function MemoryCenter() {
+  const [activeBodyId, setActiveBodyId] = useState(() => getActiveCenterBodyId());
   const [status, setStatus] = useState(null);
+  const [bodies, setBodies] = useState([]);
   const [mode, setMode] = useState('graph'); // graph | files | facts | recall
   const [files, setFiles] = useState([]);
   const [graph, setGraph] = useState({ nodes: [], edges: [] });
@@ -489,6 +515,7 @@ export default function MemoryCenter() {
   const [facts, setFacts] = useState([]);
   const [dreams, setDreams] = useState([]);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
 
   // 文件编辑状态
   const [selectedPath, setSelectedPath] = useState('');
@@ -503,33 +530,55 @@ export default function MemoryCenter() {
   const [recallQuery, setRecallQuery] = useState('');
   const [recallRes, setRecallRes] = useState(null);
 
-  // 弹窗：dream | lint | dir
+  // 弹窗：dream | lint | bodies
   const [modal, setModal] = useState('');
   const [lintReport, setLintReport] = useState(null);
-  const [dirInput, setDirInput] = useState('');
+  const [newBodyName, setNewBodyName] = useState('');
+  const [newBodyTagline, setNewBodyTagline] = useState('');
+  const [newBodyPersona, setNewBodyPersona] = useState('');
+  const [mountPath, setMountPath] = useState('');
+  const [mountName, setMountName] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const loadAll = async () => {
+  // 同步外部（例如对话顶栏点击「打开记忆中心」）切换的目标记忆体
+  useEffect(() => {
+    return subscribePalimpsestStore(() => {
+      const target = getActiveCenterBodyId();
+      if (target && target !== activeBodyId) {
+        setActiveBodyId(target);
+      }
+    });
+  }, [activeBodyId]);
+
+  const loadAll = async (targetBodyId = activeBodyId) => {
     setError('');
     try {
+      const bid = targetBodyId || undefined;
       const [st, fl, gr, hi, fa, dr] = await Promise.all([
-        palimpsestRpc('status'),
-        palimpsestRpc('memory:list'),
-        palimpsestRpc('memory:graph'),
-        palimpsestRpc('memory:history', { limit: 80 }),
-        palimpsestRpc('facts:list', { status: 'all', limit: 150 }),
-        palimpsestRpc('dream:list'),
+        palimpsestRpc('status', { bodyId: bid }),
+        palimpsestRpc('memory:list', { bodyId: bid }),
+        palimpsestRpc('memory:graph', { bodyId: bid }),
+        palimpsestRpc('memory:history', { bodyId: bid, limit: 80 }),
+        palimpsestRpc('facts:list', { bodyId: bid, status: 'all', limit: 150 }),
+        palimpsestRpc('dream:list', { bodyId: bid }),
       ]);
       setStatus(st);
-      setDirInput(st.configuredDir || st.memoryDir || '');
+      setBodies(st.bodies || []);
+      if (st.bodyId && st.bodyId !== activeBodyId) {
+        setActiveBodyId(st.bodyId);
+        setActiveCenterBodyId(st.bodyId);
+      }
       setFiles(fl);
       setGraph(gr);
       setHistory(hi);
       setFacts(fa);
       setDreams(dr);
-      if (!selectedPath && fl.length > 0) {
+      const keepSelected = selectedPath && fl.some((f) => f.path === selectedPath && f.isMarkdown);
+      if (!keepSelected && fl.length > 0) {
         const first = fl.find((f) => f.isMarkdown);
-        if (first) openFile(first.path, false);
+        if (first) openFile(first.path, false, st.bodyId);
+      } else if (keepSelected) {
+        openFile(selectedPath, false, st.bodyId);
       }
     } catch (err) {
       setError(err.message);
@@ -537,14 +586,16 @@ export default function MemoryCenter() {
   };
 
   useEffect(() => {
-    loadAll();
-  }, []);
+    setSelectedPath('');
+    setRecallRes(null);
+    loadAll(activeBodyId);
+  }, [activeBodyId]);
 
-  const openFile = async (relPath, switchTab = true) => {
+  const openFile = async (relPath, switchTab = true, bid = activeBodyId) => {
     setSelectedPath(relPath);
     if (switchTab) setMode('files');
     try {
-      const data = await palimpsestRpc('memory:read', { path: relPath });
+      const data = await palimpsestRpc('memory:read', { bodyId: bid, path: relPath });
       setContent(data.raw);
       setSavedContent(data.raw);
     } catch {
@@ -553,14 +604,36 @@ export default function MemoryCenter() {
   };
 
   const pendingDreams = dreams.filter((d) => d.status === 'pending_review');
+  const currentBodyColor = status?.color || '#2563eb';
 
   return (
     <div className="plm-root">
       <header className="plm-header">
         <div className="plm-title-row">
-          <span className="plm-title">{status?.agentName || 'Palimpsest'} · 记忆中心</span>
+          <span className="plm-dsh-dot" style={{ width: 9, height: 9, background: currentBodyColor }} />
+          {bodies.length > 1 ? (
+            <select
+              className="plm-select"
+              style={{ width: 'auto', padding: '4px 10px', fontWeight: 600, fontSize: 14.5 }}
+              value={activeBodyId}
+              onChange={(e) => {
+                setActiveBodyId(e.target.value);
+                setActiveCenterBodyId(e.target.value);
+              }}
+              aria-label="切换当前记忆体"
+            >
+              {bodies.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}{b.isDefault ? '（默认）' : ''}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="plm-title">{status?.agentName || 'Palimpsest'}</span>
+          )}
           <span className="plm-meta-pill">
-            {status?.filesCount || 0} 文件 · {status?.factsStats?.active || 0} 有效事实
+            {status?.filesCount || 0} 文件 · {status?.factsStats?.active || 0} 事实
+            {status?.overLimitCount > 0 ? ` · ${status.overLimitCount} 项超容` : ''}
           </span>
         </div>
 
@@ -585,13 +658,13 @@ export default function MemoryCenter() {
             className="plm-btn"
             onClick={async () => {
               setModal('lint');
-              setLintReport(await palimpsestRpc('memory:lint'));
+              setLintReport(await palimpsestRpc('memory:lint', { bodyId: activeBodyId }));
             }}
           >
             健康体检
           </button>
-          <button className="plm-btn" onClick={() => setModal('dir')}>
-            记忆目录
+          <button className="plm-btn" onClick={() => setModal('bodies')}>
+            管理记忆体
           </button>
         </div>
       </header>
@@ -602,6 +675,12 @@ export default function MemoryCenter() {
             {error}
           </div>
         )}
+        {notice && (
+          <div className="plm-card" style={{ padding: '8px 14px', borderColor: 'var(--plm-success)', color: 'var(--plm-success)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span>{notice}</span>
+            <button className="plm-btn plm-btn-ghost" style={{ padding: '2px 6px' }} onClick={() => setNotice('')}>知道了</button>
+          </div>
+        )}
 
         {mode === 'graph' && (
           <div className="plm-split">
@@ -609,7 +688,17 @@ export default function MemoryCenter() {
               <GraphCanvas graph={graph} onOpenFile={(p) => openFile(p, true)} />
             </div>
             <div className="plm-col">
-              <HistoryPanel history={history} onRefresh={loadAll} onOpenFile={(p) => openFile(p, true)} />
+              <HistoryPanel
+                bodyId={activeBodyId}
+                history={history}
+                onRefresh={() => loadAll(activeBodyId)}
+                onOpenFile={(p) => openFile(p, true)}
+                onRollbackFile={async (filePath, hash) => {
+                  const res = await palimpsestRpc('memory:rollbackFile', { bodyId: activeBodyId, path: filePath, hash });
+                  setNotice(`已将 ${filePath} 安全回滚至版本 ${res.restoredFrom}（提交 ${res.commitHash || '完成'}）`);
+                  await loadAll(activeBodyId);
+                }}
+              />
             </div>
           </div>
         )}
@@ -646,12 +735,12 @@ export default function MemoryCenter() {
                     const tpl = `---\ndescription: ${title}\n---\n\n# ${title}\n\n`;
                     setBusy(true);
                     try {
-                      await palimpsestRpc('memory:write', { path: rel, content: tpl, commitMessage: `memory: 新建 ${rel}` });
+                      await palimpsestRpc('memory:write', { bodyId: activeBodyId, path: rel, content: tpl, commitMessage: `memory: 新建 ${rel}` });
                       setNewFileName('');
                       setCreatingFile(false);
                       setFileView('edit');
-                      await loadAll();
-                      await openFile(rel, false);
+                      await loadAll(activeBodyId);
+                      await openFile(rel, false, activeBodyId);
                     } finally {
                       setBusy(false);
                     }
@@ -699,6 +788,20 @@ export default function MemoryCenter() {
                           {f.description}
                         </div>
                       )}
+                      {f.limit && (
+                        <div style={{ marginTop: 4 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: f.overLimit ? 'var(--plm-danger)' : 'var(--plm-fg-3)', fontVariantNumeric: 'tabular-nums' }}>
+                            <span>容量</span>
+                            <span>{f.bodyChars ?? f.chars} / {f.limit}</span>
+                          </div>
+                          <div className="plm-cap-bar">
+                            <div
+                              className={`plm-cap-fill ${f.overLimit ? 'over' : (f.limitUsageRatio || 0) >= 0.85 ? 'warn' : ''}`}
+                              style={{ width: `${Math.min(100, Math.round((f.limitUsageRatio || 0) * 100))}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
                     </button>
                   ))}
               </div>
@@ -723,9 +826,9 @@ export default function MemoryCenter() {
                       onClick={async () => {
                         setBusy(true);
                         try {
-                          await palimpsestRpc('memory:write', { path: selectedPath, content, commitMessage: `memory: 更新 ${selectedPath}` });
+                          await palimpsestRpc('memory:write', { bodyId: activeBodyId, path: selectedPath, content, commitMessage: `memory: 更新 ${selectedPath}` });
                           setSavedContent(content);
-                          await loadAll();
+                          await loadAll(activeBodyId);
                         } finally {
                           setBusy(false);
                         }
@@ -757,8 +860,8 @@ export default function MemoryCenter() {
               <button
                 className="plm-btn"
                 onClick={async () => {
-                  await palimpsestRpc('facts:extractHeuristic');
-                  loadAll();
+                  await palimpsestRpc('facts:extractHeuristic', { bodyId: activeBodyId });
+                  loadAll(activeBodyId);
                 }}
               >
                 从 Markdown 补充扫描
@@ -807,7 +910,7 @@ export default function MemoryCenter() {
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!recallQuery.trim()) return;
-                setRecallRes(await palimpsestRpc('memory:search', { query: recallQuery, topK: 8 }));
+                setRecallRes(await palimpsestRpc('memory:search', { bodyId: activeBodyId, query: recallQuery, topK: 8 }));
               }}
             >
               <input
@@ -854,36 +957,55 @@ export default function MemoryCenter() {
         )}
       </div>
 
-      {/* 弹窗：梦境 PR 审核 / 健康体检 / 切换记忆目录 */}
+      {/* 弹窗：梦境整理 / 健康体检 / 管理记忆体 */}
       {modal && (
         <div className="plm-modal-backdrop" onClick={() => setModal('')}>
           <div className="plm-modal" onClick={(e) => e.stopPropagation()}>
             <div className="plm-modal-head">
               <strong style={{ fontSize: 15 }}>
-                {modal === 'dream' ? '本地梦境整理与 PR 审核' : modal === 'lint' ? '记忆库健康体检' : '选择本地记忆目录'}
+                {modal === 'dream' ? '本地梦境整理（默认自动合并）' : modal === 'lint' ? '记忆库健康体检' : '管理记忆体'}
               </strong>
               <button className="plm-btn plm-btn-ghost" onClick={() => setModal('')}>关闭</button>
             </div>
             <div className="plm-modal-body">
               {modal === 'dream' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ color: 'var(--plm-fg-2)', fontSize: 12.5 }}>在隔离 Git Worktree 分支完成整理，审阅 Diff 后一键合并</span>
-                    <button
-                      className="plm-btn plm-btn-primary"
-                      disabled={busy}
-                      onClick={async () => {
-                        setBusy(true);
-                        try {
-                          await palimpsestRpc('dream:run', { forceLintOnly: true, mergePolicy: 'review' });
-                          await loadAll();
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                    >
-                      {busy ? '整理中…' : '运行一次离线规范梦境'}
-                    </button>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <span style={{ color: 'var(--plm-fg-2)', fontSize: 12.5 }}>
+                      在隔离 Git Worktree 中整理并默认自动合并入库，随时可在「图谱 → 历史」中查看 Diff 或一键回滚
+                    </span>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        className="plm-btn"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            await palimpsestRpc('dream:run', { bodyId: activeBodyId, forceLintOnly: true, mergePolicy: 'review' });
+                            await loadAll(activeBodyId);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        仅生成待审 Diff
+                      </button>
+                      <button
+                        className="plm-btn plm-btn-primary"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            await palimpsestRpc('dream:run', { bodyId: activeBodyId, forceLintOnly: true, mergePolicy: 'auto' });
+                            await loadAll(activeBodyId);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        {busy ? '整理中…' : '立即整理并合并'}
+                      </button>
+                    </div>
                   </div>
                   {dreams.length === 0 && <div style={{ color: 'var(--plm-fg-3)', padding: 16 }}>暂无梦境记录。</div>}
                   {dreams.map((d) => (
@@ -892,8 +1014,8 @@ export default function MemoryCenter() {
                         <span><strong>{d.summary || d.id}</strong> <span className="plm-tag">{d.status}</span></span>
                         {d.status === 'pending_review' && (
                           <div style={{ display: 'flex', gap: 6 }}>
-                            <button className="plm-btn plm-btn-danger" onClick={async () => { await palimpsestRpc('dream:reject', { runId: d.id }); loadAll(); }}>驳回</button>
-                            <button className="plm-btn plm-btn-primary" onClick={async () => { await palimpsestRpc('dream:approve', { runId: d.id }); loadAll(); }}>批准合并</button>
+                            <button className="plm-btn plm-btn-danger" onClick={async () => { await palimpsestRpc('dream:reject', { bodyId: activeBodyId, runId: d.id }); loadAll(activeBodyId); }}>驳回</button>
+                            <button className="plm-btn plm-btn-primary" onClick={async () => { await palimpsestRpc('dream:approve', { bodyId: activeBodyId, runId: d.id }); loadAll(activeBodyId); }}>批准合并</button>
                           </div>
                         )}
                       </div>
@@ -913,9 +1035,9 @@ export default function MemoryCenter() {
                       <button
                         className="plm-btn plm-btn-primary"
                         onClick={async () => {
-                          const res = await palimpsestRpc('memory:autoFixLint');
+                          const res = await palimpsestRpc('memory:autoFixLint', { bodyId: activeBodyId });
                           setLintReport(res.after);
-                          loadAll();
+                          loadAll(activeBodyId);
                         }}
                       >
                         一键修复可自动修复项
@@ -934,31 +1056,171 @@ export default function MemoryCenter() {
                 </div>
               )}
 
-              {modal === 'dir' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <div style={{ fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
-                    输入本地记忆目录路径（自动兼容包含 <code>MEMORY.md</code> 或 <code>memfs/&lt;id&gt;/memory/</code> 的目录，原地无损挂载）。
+              {modal === 'bodies' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>已有记忆体（新对话默认绑定标记「默认」的记忆体）</div>
+                    {bodies.map((b) => (
+                      <div
+                        key={b.id}
+                        style={{
+                          padding: '10px 12px',
+                          borderRadius: 10,
+                          border: '1px solid var(--plm-border)',
+                          background: b.id === activeBodyId ? 'var(--plm-subtle)' : 'transparent',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 10,
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
+                            <span className="plm-dsh-dot" style={{ background: b.color || '#2563eb' }} />
+                            <span>{b.name}</span>
+                            {b.isDefault && <span className="plm-tag plm-tag-ok">默认</span>}
+                            {b.mounted && <span className="plm-tag">外部挂载</span>}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--plm-fg-3)', fontFamily: 'var(--plm-mono)', marginTop: 3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {b.memoryDir}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                          {!b.isDefault && (
+                            <button
+                              className="plm-btn"
+                              disabled={busy}
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  await palimpsestRpc('bodies:update', { bodyId: b.id, setAsDefault: true });
+                                  await refreshBodies();
+                                  await loadAll(activeBodyId);
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              设为默认
+                            </button>
+                          )}
+                          <button
+                            className="plm-btn"
+                            onClick={() => {
+                              setActiveBodyId(b.id);
+                              setActiveCenterBodyId(b.id);
+                              setModal('');
+                            }}
+                          >
+                            查看
+                          </button>
+                          {bodies.length > 1 && (
+                            <button
+                              className="plm-btn plm-btn-danger"
+                              disabled={busy}
+                              title="仅从列表移除，不删除本地磁盘记忆文件"
+                              onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  const res = await palimpsestRpc('bodies:delete', { bodyId: b.id });
+                                  await refreshBodies();
+                                  const nextId = b.id === activeBodyId ? res.defaultBodyId : activeBodyId;
+                                  setActiveBodyId(nextId);
+                                  setActiveCenterBodyId(nextId);
+                                  await loadAll(nextId);
+                                } finally {
+                                  setBusy(false);
+                                }
+                              }}
+                            >
+                              移除
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                  <input className="plm-input" value={dirInput} onChange={(e) => setDirInput(e.target.value)} placeholder="例如 ~/.palimpsest/memory" />
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                    <button
-                      className="plm-btn plm-btn-primary"
-                      disabled={busy || !dirInput.trim()}
-                      onClick={async () => {
-                        setBusy(true);
-                        try {
-                          await palimpsestRpc('memory:switchDir', { path: dirInput.trim() });
-                          setModal('');
-                          await loadAll();
-                        } catch (err) {
-                          setError(err.message);
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                    >
-                      {busy ? '切换中…' : '无损挂载此目录'}
-                    </button>
+
+                  <div style={{ borderTop: '1px solid var(--plm-border)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>新建空白记忆体</div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <input className="plm-input" placeholder="名称（如：架构顾问、私人日记）" value={newBodyName} onChange={(e) => setNewBodyName(e.target.value)} />
+                      <input className="plm-input" placeholder="一句话定位（可选）" value={newBodyTagline} onChange={(e) => setNewBodyTagline(e.target.value)} />
+                    </div>
+                    <textarea
+                      className="plm-textarea"
+                      rows={3}
+                      placeholder="初始人格说明（可选，将写入新记忆体的 persona.md）"
+                      value={newBodyPersona}
+                      onChange={(e) => setNewBodyPersona(e.target.value)}
+                    />
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        className="plm-btn plm-btn-primary"
+                        disabled={busy || !newBodyName.trim()}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            const created = await palimpsestRpc('bodies:create', {
+                              name: newBodyName.trim(),
+                              tagline: newBodyTagline.trim(),
+                              personaPrompt: newBodyPersona.trim(),
+                            });
+                            setNewBodyName('');
+                            setNewBodyTagline('');
+                            setNewBodyPersona('');
+                            await refreshBodies();
+                            setActiveBodyId(created.bodyId);
+                            setActiveCenterBodyId(created.bodyId);
+                            setModal('');
+                          } catch (err) {
+                            setError(err.message);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        {busy ? '创建中…' : '创建记忆体'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ borderTop: '1px solid var(--plm-border)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>无损挂载已有本地 MemFS 目录为记忆体</div>
+                    <div style={{ fontSize: 12, color: 'var(--plm-fg-3)' }}>
+                      自动识别包含 <code>MEMORY.md</code> 或 <code>memfs/&lt;id&gt;/memory/</code> 的目录，保留原有完整 Git 历史。
+                    </div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <input className="plm-input" placeholder="本地目录路径，如 ~/Desktop/my-memory" value={mountPath} onChange={(e) => setMountPath(e.target.value)} />
+                      <input className="plm-input" style={{ width: 170, flexShrink: 0 }} placeholder="显示名（可选）" value={mountName} onChange={(e) => setMountName(e.target.value)} />
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                      <button
+                        className="plm-btn"
+                        disabled={busy || !mountPath.trim()}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            const mounted = await palimpsestRpc('bodies:mount', {
+                              path: mountPath.trim(),
+                              name: mountName.trim(),
+                            });
+                            setMountPath('');
+                            setMountName('');
+                            await refreshBodies();
+                            setActiveBodyId(mounted.bodyId);
+                            setActiveCenterBodyId(mounted.bodyId);
+                            setModal('');
+                          } catch (err) {
+                            setError(err.message);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        {busy ? '挂载中…' : '添加为记忆体'}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}

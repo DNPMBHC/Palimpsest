@@ -211,6 +211,35 @@ export class MemFsRepo {
       : path.join(path.dirname(this.memoryDir), 'memory-worktrees');
     this.agentName = agentName;
     this.authorEmail = authorEmail;
+    this._writeQueue = Promise.resolve();
+  }
+
+  /**
+   * 按记忆体串行化所有写操作，防止并行工具调用、UI 保存与后台梦境冲突
+   */
+  withWriteLock(fn) {
+    const run = this._writeQueue.then(async () => {
+      this._clearStaleGitLock();
+      return await fn();
+    });
+    this._writeQueue = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * 清理因异常进程中断遗留的过期 .git/index.lock（>30s 未变动视为死锁）
+   */
+  _clearStaleGitLock(dir = this.memoryDir) {
+    try {
+      const lockPath = path.join(dir, '.git', 'index.lock');
+      if (!fs.existsSync(lockPath)) return;
+      const stat = fs.statSync(lockPath);
+      if (Date.now() - stat.mtimeMs > 30_000) {
+        fs.rmSync(lockPath, { force: true });
+      }
+    } catch {
+      // ignore
+    }
   }
 
   runGit(args, { cwd = this.memoryDir, allowFailure = false } = {}) {
@@ -370,6 +399,7 @@ export class MemFsRepo {
         const links = extractMarkdownLinks(raw, rel);
         const hash = crypto.createHash('sha1').update(raw).digest('hex');
 
+        const limitNum = typeof meta.limit === 'number' && meta.limit > 0 ? meta.limit : null;
         results.push({
           path: rel,
           label: info.label,
@@ -379,7 +409,9 @@ export class MemFsRepo {
           hasFrontmatter,
           name: meta.name || info.label,
           description: typeof meta.description === 'string' ? meta.description : '',
-          limit: typeof meta.limit === 'number' ? meta.limit : null,
+          limit: limitNum,
+          limitUsageRatio: limitNum ? Number((body.length / limitNum).toFixed(3)) : null,
+          overLimit: Boolean(limitNum && body.length > limitNum),
           meta,
           chars: raw.length,
           bodyChars: body.length,
@@ -614,6 +646,31 @@ export class MemFsRepo {
       message,
       files: parseUnifiedDiff(diffRaw),
     };
+  }
+
+  /**
+   * 读取指定 Commit 时刻的单个记忆文件完整内容（类似 Letta file-at-ref）
+   */
+  getFileAtCommit(relPath, hash) {
+    if (!this.isGitRepo()) throw new Error('记忆仓库尚未初始化 Git');
+    if (!/^[0-9a-fA-F]{4,40}$/.test(String(hash || ''))) {
+      throw new Error('无效的 Commit Hash');
+    }
+    const { relPath: norm } = this.resolveSafePath(relPath);
+    const content = this.runGit(['show', `${hash}:${norm}`]);
+    const shortHash = String(hash).slice(0, 7);
+    return { path: norm, hash, shortHash, content };
+  }
+
+  /**
+   * 将单个记忆文件安全回滚到指定 Commit 的内容，并形成一条新的可追溯 Git 提交
+   */
+  rollbackFileToCommit(relPath, hash) {
+    const snap = this.getFileAtCommit(relPath, hash);
+    const res = this.writeFile(snap.path, snap.content, {
+      commitMessage: `memory: 回滚 ${snap.path} 至版本 ${snap.shortHash}`,
+    });
+    return { ...res, restoredFrom: snap.shortHash };
   }
 
   getStatus() {

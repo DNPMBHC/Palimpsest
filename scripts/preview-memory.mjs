@@ -209,6 +209,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '127.0.0.1', () => {
+  const def = runtime.manager.getBodyMeta(runtime.manager.config.defaultBodyId);
   console.log(`🚀 Palimpsest 插件预览已就绪: http://127.0.0.1:${PORT}`);
-  console.log(`   记忆目录: ${runtime.repo.memoryDir}`);
+  console.log(`   默认记忆体: ${def?.name} (${def?.memoryDir})`);
 });

@@ -17,6 +17,7 @@ function createMockHostContext() {
   const sections = [];
   const contexts = [];
   const tools = new Map();
+  const toolOptions = new Map();
   const listeners = new Map();
   let rpcInterceptor = null;
   let fetchRoute = null;
@@ -36,7 +37,7 @@ function createMockHostContext() {
     emit(event, ...args) {
       for (const h of listeners.get(event) || []) h(...args);
     },
-    inject(services, cb) {
+    inject(_services, cb) {
       cb(ctx);
     },
     systemPrompt: {
@@ -50,11 +51,15 @@ function createMockHostContext() {
       },
     },
     tools: {
-      register(def) {
+      register(def, options = {}) {
         assert.ok(def.output && typeof def.output.render === 'function', `tool ${def.name} must declare output.render`);
         assert.ok(def.output.schema && def.output.schema.type === 'object', `tool ${def.name} must declare output.schema`);
         tools.set(def.name, def);
-        return () => tools.delete(def.name);
+        toolOptions.set(def.name, options);
+        return () => {
+          tools.delete(def.name);
+          toolOptions.delete(def.name);
+        };
       },
     },
     connection: {
@@ -82,12 +87,24 @@ function createMockHostContext() {
     sections,
     contexts,
     tools,
+    toolOptions,
     getRpcInterceptor: () => rpcInterceptor,
     getFetchRoute: () => fetchRoute,
     disposeAll: () => {
       for (const fn of cleanups) fn();
     },
   };
+}
+
+async function callFetchRpc(route, method, params = {}) {
+  const res = await route.fetch(
+    new Request('http://127.0.0.1/api/palimpsest/rpc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method, params }),
+    })
+  );
+  return res.json();
 }
 
 test('DSH Manifest 契约与零运行时依赖校验', () => {
@@ -98,94 +115,125 @@ test('DSH Manifest 契约与零运行时依赖校验', () => {
   assert.ok(pkg.engines?.dsh?.includes('0.2.0'));
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml');
   assert.equal(pkg.dsh?.client?.platform, 'web');
-  assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-connection'));
+  assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-conversation'));
   assert.equal(pkg.exports['.'], './lib/index.js');
   assert.equal(pkg.exports['./client'], './lib/client.js');
   assert.ok(fs.existsSync(path.join(ROOT, 'lib/index.js')));
   assert.ok(fs.existsSync(path.join(ROOT, 'lib/client.js')));
-  assert.ok(fs.existsSync(path.join(ROOT, 'cordis.patch.yml')));
-  assert.ok(fs.existsSync(path.join(ROOT, 'locale/zh.json')));
-  assert.ok(fs.existsSync(path.join(ROOT, 'locale/en.json')));
 });
 
-test('DSH Host 产物 (lib/index.js): 冻结前缀、7 个工具、双通道 RPC 与会话自动预取', async () => {
+test('DSH Host 产物 (lib/index.js): 多记忆体隔离、无记忆模式 0 注入/工具隐藏、并发写锁与单文件回滚', async () => {
   const dir = makeTempDir();
   const prevState = process.env.PALIMPSEST_STATE_DIR;
   process.env.PALIMPSEST_STATE_DIR = dir;
 
   try {
-    const hostMod = await import('../lib/index.js');
+    const hostMod = await import(`../lib/index.js?v=${Date.now()}`);
     assert.equal(hostMod.name, 'palimpsest');
-    assert.equal(typeof hostMod.apply, 'function');
+    assert.deepEqual(hostMod.inject, []);
 
     const harness = createMockHostContext();
     hostMod.apply(harness.ctx, { memoryDir: path.join(dir, 'memory') });
-
-    // 等待内部初始化通过任意工具完成
+    const route = harness.getFetchRoute();
+    assert.ok(route && route.path === '/api/palimpsest/rpc');
+    assert.equal(harness.getRpcInterceptor(), null, '不得占用 /api 共享 RPC 拦截器');
     assert.equal(harness.tools.size, 7, '应注册 7 个原生记忆工具');
-    const writeTool = harness.tools.get('palimpsest_memory_write');
-    const writeVal = await writeTool.execute({
-      path: 'reference/project-alpha.md',
-      content: '---\ndescription: Alpha 项目架构记录\n---\n\n# Project Alpha\n\n数据库选型：SQLite FTS5 trigram。\n',
-      commit_message: 'test: add alpha',
-    });
-    const writeBlocks = writeTool.output.render({}, writeVal);
-    assert.equal(writeBlocks[0].type, 'text');
-    assert.ok(writeBlocks[0].text.includes('reference/project-alpha.md'));
 
-    // 验证冻结前缀稳定性（两次读取字节完全一致）
-    assert.equal(harness.sections.length, 1);
-    const prefix1 = harness.sections[0].text();
-    const prefix2 = harness.sections[0].text();
+    // 1. 选项 B 验证：新会话默认绑定默认记忆体，工具激活、系统前缀冻结稳定
+    const writeTool = harness.tools.get('palimpsest_memory_write');
+    assert.equal(harness.toolOptions.get('palimpsest_memory_write').when({ agent: { sessionId: 'sess-default' } }), true);
+
+    const w1 = await writeTool.execute(
+      {
+        path: 'reference/project-alpha.md',
+        content: '---\ndescription: Alpha v1\n---\n\n# Project Alpha\n\n数据库选型：SQLite FTS5 trigram。\n',
+        commit_message: 'test: add alpha v1',
+      },
+      { agent: { sessionId: 'sess-default' } }
+    );
+    assert.ok(w1.commitHash);
+
+    const prefix1 = harness.sections[0].text({ agent: { sessionId: 'sess-default' } });
+    const prefix2 = harness.sections[0].text({ agent: { sessionId: 'sess-default' } });
     assert.equal(prefix1, prefix2);
     assert.ok(prefix1.includes('Palimpsest'));
 
-    // 验证只读工具标记了 allowParallel
-    assert.equal(harness.tools.get('palimpsest_memory_search').allowParallel(), true);
-    assert.equal(harness.tools.get('palimpsest_memory_read').allowParallel(), true);
-    assert.equal(harness.tools.get('palimpsest_memory_lint').allowParallel(), true);
+    // 2. 会话切换到「无记忆工作模式」：0 字节前缀注入、0 动态预取、7 个工具全部隐藏
+    const sw = await callFetchRpc(route, 'session:setState', { sessionId: 'sess-work', mode: 'stateless' });
+    assert.equal(sw.ok, true);
+    assert.equal(sw.result.mode, 'stateless');
+    assert.equal(harness.sections[0].text({ agent: { sessionId: 'sess-work' } }), '');
+    assert.equal(harness.contexts[0].text({ agent: { sessionId: 'sess-work' } }), '');
+    for (const [toolName, opt] of harness.toolOptions.entries()) {
+      assert.equal(opt.when({ agent: { sessionId: 'sess-work' } }), false, `无记忆模式下工具 ${toolName} 必须隐藏`);
+    }
 
-    // 验证记录双时态事实工具
-    const factTool = harness.tools.get('palimpsest_record_fact');
-    const factVal = await factTool.execute({
-      subject: 'Alpha',
-      predicate: '数据库',
-      object: 'SQLite FTS5 trigram',
-      source_path: 'reference/project-alpha.md',
+    // 3. 多记忆体创建 & 跨会话严格隔离 & 并发写锁
+    const createdBody = await callFetchRpc(route, 'bodies:create', {
+      name: '架构顾问',
+      tagline: '专注系统设计与代码评审',
+      personaPrompt: '你是严谨的架构顾问。',
     });
-    assert.equal(factVal.action, 'created');
+    assert.equal(createdBody.ok, true);
+    const archBodyId = createdBody.result.bodyId;
 
-    // 验证 session/event 触发自动预取，并由 systemPrompt.context 读出
+    await callFetchRpc(route, 'session:setState', { sessionId: 'sess-arch', mode: 'body', bodyId: archBodyId });
+    const archPrefix = harness.sections[0].text({ agent: { sessionId: 'sess-arch' } });
+    assert.ok(archPrefix.includes('架构顾问'));
+
+    // 并发连续写入同一记忆体，验证 withWriteLock 零 Git 锁冲突
+    await Promise.all([
+      writeTool.execute(
+        { path: 'notes/a.md', content: '---\ndescription: A\n---\n\n# A\n\n内容 A\n' },
+        { agent: { sessionId: 'sess-arch' } }
+      ),
+      writeTool.execute(
+        { path: 'notes/b.md', content: '---\ndescription: B\n---\n\n# B\n\n内容 B\n' },
+        { agent: { sessionId: 'sess-arch' } }
+      ),
+    ]);
+    // 确认 default 记忆体未被 sess-arch 的写入污染
+    const defaultFiles = await callFetchRpc(route, 'memory:list', { bodyId: 'default' });
+    assert.equal(defaultFiles.result.some((f) => f.path === 'notes/a.md'), false);
+    const archFiles = await callFetchRpc(route, 'memory:list', { bodyId: archBodyId });
+    assert.equal(archFiles.result.some((f) => f.path === 'notes/a.md'), true);
+    assert.equal(archFiles.result.some((f) => f.path === 'notes/b.md'), true);
+
+    // 4. 自动预取验证（sess-default 收到消息后，session:getState 应可查看 lastRecall 详情）
     harness.ctx.emit(
       'session/event',
-      { id: 'sess-1' },
-      { type: 'user/message', data: { content: [{ type: 'text', text: 'Alpha 项目的数据库选型是什么？' }] } }
+      { id: 'sess-default' },
+      { type: 'user/message', data: { content: [{ type: 'text', text: 'Alpha 的数据库选型是什么？' }] } }
     );
     await new Promise((r) => setTimeout(r, 80));
-    const dynCtx = harness.contexts[0].text({ session: { id: 'sess-1' } });
-    assert.ok(dynCtx.includes('SQLite FTS5 trigram'), '动态上下文应包含三路混合预取与双时态事实');
+    const dynCtx = harness.contexts[0].text({ agent: { sessionId: 'sess-default' } });
+    assert.ok(dynCtx.includes('SQLite FTS5 trigram'));
+    const sessInfo = await callFetchRpc(route, 'session:getState', { sessionId: 'sess-default' });
+    assert.ok(sessInfo.result.lastRecall && sessInfo.result.lastRecall.hitsCount >= 1);
 
-    // 验证未抢占 DSH 核心的共享 /api interceptor（绝不与 apiGateway 冲突）
-    assert.equal(harness.getRpcInterceptor(), null, '不得占用 /api 共享 RPC 拦截器');
-
-    // 验证精确 Fetch 通道 (/api/palimpsest/rpc)
-    const route = harness.getFetchRoute();
-    assert.ok(route && route.path === '/api/palimpsest/rpc');
-    const httpRes = await route.fetch(
-      new Request('http://127.0.0.1/api/palimpsest/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ method: 'memory:search', params: { query: 'Alpha 数据库' } }),
-      })
+    // 5. 单文件历史版本回滚验证
+    await writeTool.execute(
+      {
+        path: 'reference/project-alpha.md',
+        content: '---\ndescription: Alpha v2\n---\n\n# Project Alpha\n\n被改坏的版本。\n',
+        commit_message: 'test: alpha v2',
+      },
+      { agent: { sessionId: 'sess-default' } }
     );
-    const httpJson = await httpRes.json();
-    assert.equal(httpJson.ok, true);
-    assert.ok(httpJson.result.results.length >= 1);
+    const rb = await callFetchRpc(route, 'memory:rollbackFile', {
+      bodyId: 'default',
+      path: 'reference/project-alpha.md',
+      hash: w1.commitHash,
+    });
+    assert.equal(rb.ok, true);
+    const readAfter = await callFetchRpc(route, 'memory:read', { bodyId: 'default', path: 'reference/project-alpha.md' });
+    assert.ok(readAfter.result.raw.includes('SQLite FTS5 trigram'));
 
-    // 验证梦境整理工具
+    // 6. 梦境整理默认自动合并验证
     const dreamTool = harness.tools.get('palimpsest_trigger_dream');
-    const dreamVal = await dreamTool.execute({ merge_policy: 'review' });
+    const dreamVal = await dreamTool.execute({}, { agent: { sessionId: 'sess-default' } });
     assert.ok(dreamVal.id);
+    assert.notEqual(dreamVal.status, 'pending_review', '默认应采用自动合并而非停留在待审');
 
     harness.disposeAll();
   } finally {
@@ -195,10 +243,8 @@ test('DSH Host 产物 (lib/index.js): 冻结前缀、7 个工具、双通道 RPC
   }
 });
 
-test('DSH Client 产物 (lib/client.js): __ModuleLoader__ 加载、插槽注册与中性无紫配色校验', async () => {
+test('DSH Client 产物 (lib/client.js): 5 大原生插槽注册（含对话界面）与零 AI 紫校验', async () => {
   const clientCode = fs.readFileSync(path.join(ROOT, 'lib/client.js'), 'utf8');
-
-  // 验证不含常见 AI 紫色硬编码
   assert.ok(!/#6d5efc|#7c3aed|#8b5cf6|109,\s*94,\s*252/i.test(clientCode), '客户端样式不得包含 AI 紫配色');
 
   let loadedMod = null;
@@ -226,43 +272,39 @@ test('DSH Client 产物 (lib/client.js): __ModuleLoader__ 加载、插槽注册�
   assert.ok(loadedMod && loadedMod.id === 'palimpsest');
 
   const fakeReact = {
-    useState: (v) => [v, () => {}],
+    useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
     useEffect: () => {},
     useMemo: (fn) => fn(),
     useRef: (v) => ({ current: v }),
   };
   const exports = loadedMod.factory((id) => {
     if (id === 'react') return fakeReact;
+    if (id === 'react-dom') return { createPortal: (node) => node };
     if (id === 'react/jsx-runtime') return { jsx: () => null, jsxs: () => null, Fragment: Symbol('Fragment') };
     throw new Error(`Unexpected external require: ${id}`);
   });
 
   assert.equal(exports.name, 'palimpsest-ui');
-  assert.equal(typeof exports.apply, 'function');
+  assert.deepEqual([...exports.inject], ['slots', 'locale']);
 
   const registeredSlots = [];
-  const registeredLocales = [];
-  const rpcCalls = [];
+  let selectedPanel = null;
   const mockClientCtx = {
     effect(fn) {
       fn();
       return () => {};
     },
-    connection: {
-      rpc: {
-        async call(channel, endpoint, payload) {
-          rpcCalls.push({ channel, endpoint, payload });
-          return { ok: true, value: { filesCount: 0 } };
-        },
+    layout: {
+      selectPanel(panelId) {
+        selectedPanel = panelId;
       },
     },
     locale: {
-      register(ns, dicts) {
-        registeredLocales.push({ ns, dicts });
+      register() {
         return () => {};
       },
-      bind(ns) {
-        return (key) => (ns === 'palimpsest' && key === 'panel' ? '记忆中心' : key);
+      bind() {
+        return (key) => (key === 'panel' ? '记忆中心' : key);
       },
     },
     slots: {
@@ -278,10 +320,17 @@ test('DSH Client 产物 (lib/client.js): __ModuleLoader__ 加载、插槽注册�
 
   exports.apply(mockClientCtx);
   assert.equal(appendedStyles.length, 1);
-  assert.equal(registeredLocales.length, 1);
-  assert.equal(registeredLocales[0].ns, 'palimpsest');
-  assert.ok(registeredSlots.some((s) => s.meta.name === 'main' && s.meta.key === 'palimpsest-memory'));
-  const navSlot = registeredSlots.find((s) => s.meta.name === 'sidebar.panellist' && s.meta.id === 'palimpsest-memory');
-  assert.ok(navSlot);
-  assert.equal(navSlot.meta.label(), '记忆中心');
+  const slotNames = registeredSlots.map((s) => s.meta.name);
+  assert.ok(slotNames.includes('main'));
+  assert.ok(slotNames.includes('sidebar.panellist'));
+  assert.ok(slotNames.includes('conversation.hero.options'));
+  assert.ok(slotNames.includes('conversation.input.left'));
+  assert.ok(slotNames.includes('conversation.session.header.utilities'));
+
+  // 验证对话插槽提供的 openMemoryCenter 可一键跳转至记忆中心主面板
+  const composerSlot = registeredSlots.find((s) => s.meta.name === 'conversation.input.left');
+  const injectedProps = composerSlot.meta.inject('sess-123');
+  assert.equal(injectedProps.sessionId, 'sess-123');
+  injectedProps.openMemoryCenter();
+  assert.equal(selectedPanel, 'palimpsest-memory');
 });

@@ -5,5 +5,5 @@
         memoryDir: ''
         autoPrefetch: true
         prefetchTopK: 5
-        dreamMode: review
+        dreamMode: auto
         dreamAutoStepInterval: 12

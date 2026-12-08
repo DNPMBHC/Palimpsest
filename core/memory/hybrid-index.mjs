@@ -173,9 +173,39 @@ export class HybridMemoryIndex {
   constructor(dbPath) {
     this.dbPath = path.resolve(dbPath);
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-    this.db = new DatabaseSync(this.dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
-    this._initSchema();
+    this._openWithRecovery();
+  }
+
+  _openWithRecovery() {
+    try {
+      this.db = new DatabaseSync(this.dbPath);
+      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
+      const check = this.db.prepare('PRAGMA quick_check').get();
+      if (check && Object.values(check)[0] !== 'ok') {
+        throw new Error('SQLite quick_check failed');
+      }
+      this._initSchema();
+    } catch {
+      try {
+        this.db?.close();
+      } catch {
+        // ignore
+      }
+      const backupSuffix = `.corrupt.${Date.now()}.bak`;
+      for (const ext of ['', '-wal', '-shm']) {
+        const p = this.dbPath + ext;
+        if (fs.existsSync(p)) {
+          try {
+            fs.renameSync(p, p + backupSuffix);
+          } catch {
+            fs.rmSync(p, { force: true });
+          }
+        }
+      }
+      this.db = new DatabaseSync(this.dbPath);
+      this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
+      this._initSchema();
+    }
   }
 
   _initSchema() {
