@@ -37,11 +37,11 @@
   --plm-danger: #c81e1e;
   --plm-danger-soft: rgba(220, 38, 38, 0.07);
 
-  --plm-heat-0: rgba(15, 23, 42, 0.06);
-  --plm-heat-1: rgba(37, 99, 235, 0.24);
-  --plm-heat-2: rgba(37, 99, 235, 0.46);
-  --plm-heat-3: rgba(37, 99, 235, 0.72);
-  --plm-heat-4: rgba(29, 78, 216, 0.96);
+  --plm-heat-0: rgba(15, 23, 42, 0.055);
+  --plm-heat-1: rgba(15, 23, 42, 0.2);
+  --plm-heat-2: rgba(15, 23, 42, 0.42);
+  --plm-heat-3: rgba(15, 23, 42, 0.68);
+  --plm-heat-4: #111318;
 
   --plm-diff-add-bg: rgba(22, 163, 74, 0.09);
   --plm-diff-add-fg: #166534;
@@ -93,7 +93,11 @@ body[data-ds-dark-theme] .plm-dsh-popover,
   --plm-danger: #f87171;
   --plm-danger-soft: rgba(248, 113, 113, 0.11);
 
-  --plm-heat-0: rgba(255, 255, 255, 0.07);
+  --plm-heat-0: rgba(255, 255, 255, 0.06);
+  --plm-heat-1: rgba(255, 255, 255, 0.2);
+  --plm-heat-2: rgba(255, 255, 255, 0.42);
+  --plm-heat-3: rgba(255, 255, 255, 0.7);
+  --plm-heat-4: #f2f4f8;
   --plm-diff-add-bg: rgba(34, 197, 94, 0.12);
   --plm-diff-add-fg: #86efac;
   --plm-diff-del-bg: rgba(239, 68, 68, 0.12);
@@ -165,10 +169,10 @@ body[data-ds-dark-theme] .plm-dsh-popover,
 }
 
 .plm-page-title {
-  font-size: 24px;
-  font-weight: 650;
-  letter-spacing: -0.028em;
-  line-height: 1.2;
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.034em;
+  line-height: 1.14;
   margin: 0;
 }
 
@@ -386,8 +390,8 @@ body[data-ds-dark-theme] .plm-dsh-popover,
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
-  gap: 32px;
+  grid-template-columns: minmax(0, 1.38fr) minmax(0, 0.92fr);
+  gap: 36px;
   overflow: hidden;
 }
 
@@ -520,6 +524,71 @@ body[data-ds-dark-theme] .plm-dsh-popover,
   white-space: nowrap;
   opacity: 0;
   will-change: transform, opacity;
+}
+
+/* 2D 平面光学识别框（实时追踪 3D 星团，独创平面 × 空间层次辨识度） */
+.plm-vf-box {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, width, height, opacity;
+  transition: opacity 220ms ease;
+}
+
+.plm-vf-corner {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-color: var(--plm-group-stroke);
+  border-style: solid;
+  border-width: 0;
+  transition: border-color 180ms ease;
+}
+.plm-vf-corner.tl { top: 0; left: 0; border-top-width: 1px; border-left-width: 1px; }
+.plm-vf-corner.tr { top: 0; right: 0; border-top-width: 1px; border-right-width: 1px; }
+.plm-vf-corner.bl { bottom: 0; left: 0; border-bottom-width: 1px; border-left-width: 1px; }
+.plm-vf-corner.br { bottom: 0; right: 0; border-bottom-width: 1px; border-right-width: 1px; }
+
+.plm-vf-box.is-active .plm-vf-corner {
+  border-color: var(--plm-primary);
+}
+
+.plm-vf-head {
+  position: absolute;
+  top: -15px;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--plm-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  color: var(--plm-fg-3);
+  white-space: nowrap;
+}
+
+.plm-vf-code {
+  color: var(--plm-fg-2);
+  font-weight: 600;
+}
+
+.plm-vf-box.is-active .plm-vf-head,
+.plm-vf-box.is-active .plm-vf-code {
+  color: var(--plm-fg);
+}
+
+.plm-vf-count {
+  position: absolute;
+  right: 4px;
+  bottom: 2px;
+  font-family: var(--plm-mono);
+  font-size: 9px;
+  color: var(--plm-fg-3);
+  opacity: 0.65;
+  font-variant-numeric: tabular-nums;
 }
 
 /* 瑞士海报四角极细十字套准标 */
@@ -732,14 +801,15 @@ body[data-ds-dark-theme] .plm-dsh-popover,
   font-size: 10.5px;
   font-weight: 600;
   letter-spacing: -0.02em;
-  color: var(--plm-primary);
-  background: var(--plm-primary-soft);
+  color: var(--plm-bg);
+  background: var(--plm-fg);
   margin-bottom: 2px;
 }
 
 .plm-zoom-btn.is-mode:hover {
-  background: var(--plm-primary-soft);
-  opacity: 0.88;
+  background: var(--plm-fg);
+  color: var(--plm-bg);
+  opacity: 0.85;
 }
 
 .plm-tooltip {
@@ -787,6 +857,36 @@ body[data-ds-dark-theme] .plm-dsh-popover,
   font-size: 12px;
   color: var(--plm-fg-3);
   font-variant-numeric: tabular-nums;
+}
+
+/* 瑞士现代主义大数字反差指标（热力图顶部） */
+.plm-stat-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.plm-stat-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.plm-stat-big {
+  font-family: var(--plm-mono);
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  line-height: 1;
+  color: var(--plm-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.plm-stat-caption {
+  font-size: 11.8px;
+  color: var(--plm-fg-3);
 }
 
 .plm-heatmap-section {
@@ -1235,7 +1335,7 @@ body[data-ds-dark-theme] .plm-dsh-popover,
   border-bottom: none;
 }
 
-/* 轻标签（无边框、纯色面） */
+/* 轻标签（严守黑白灰规范，靠字重与明度分层，不滥用彩色底） */
 .plm-pill {
   display: inline-flex;
   align-items: center;
@@ -1243,12 +1343,19 @@ body[data-ds-dark-theme] .plm-dsh-popover,
   font-size: 11px;
   font-weight: 500;
   padding: 1px 7px;
-  border-radius: 99px;
+  border-radius: 5px;
   background: var(--plm-surface);
   color: var(--plm-fg-2);
 }
-.plm-pill-ok { background: var(--plm-success-soft); color: var(--plm-success); }
-.plm-pill-info { background: var(--plm-primary-soft); color: var(--plm-primary); }
+.plm-pill-ok {
+  background: var(--plm-fg);
+  color: var(--plm-bg);
+}
+.plm-pill-info {
+  background: var(--plm-surface);
+  color: var(--plm-fg);
+  box-shadow: inset 0 0 0 1px var(--plm-border);
+}
 
 /* === 9. 瑞士空态引导 === */
 .plm-empty-hero {

@@ -768,8 +768,11 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
   return (
     <div className="plm-history-root">
       <div className="plm-heatmap-section">
-        <div className="plm-section-head">
-          <span className="plm-section-title">最近记忆演化</span>
+        <div className="plm-stat-row">
+          <div className="plm-stat-group">
+            <span className="plm-stat-big">{history?.totalLast6Months ?? commits.length}</span>
+            <span className="plm-stat-caption">近 6 个月记忆演化</span>
+          </div>
           <button className="plm-btn plm-btn-sm" onClick={onRefresh}>刷新</button>
         </div>
         <div className="plm-heatmap-grid">
@@ -791,7 +794,7 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
           </div>
         </div>
         <div className="plm-heatmap-foot">
-          <span>过去 6 个月共 {history?.totalLast6Months ?? commits.length} 次演化</span>
+          <span>活跃分布</span>
           <span className="plm-heatmap-scale">
             <span>少</span>
             <span className="plm-heatmap-cell" />
