@@ -435,7 +435,7 @@ body[data-ds-dark-theme] .plm-dsh-popover,
   perspective: 1200px;
 }
 
-/* Three.js 真 3D 黑白灰星辰空间容器（暗夜宇宙 / 白昼瑞士天文台双主题） */
+/* Three.js 三渲二平面化立体星图 & 字符星球容器（纯哑光黑白灰纸面 + 极细 20px 点阵，与隐线内核严丝合缝） */
 .plm-space3d-wrap {
   position: relative;
   flex: 1;
@@ -447,11 +447,15 @@ body[data-ds-dark-theme] .plm-dsh-popover,
 }
 
 .plm-space3d-wrap.is-dark {
-  background: radial-gradient(ellipse at 50% 42%, #141923 0%, #0b0d12 58%, #06070a 100%);
+  background-color: #111215;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.085) 1px, transparent 1px);
+  background-size: 20px 20px;
 }
 
 .plm-space3d-wrap.is-light {
-  background: radial-gradient(ellipse at 50% 42%, #ffffff 0%, #f5f7fa 62%, #eceff4 100%);
+  background-color: #f8f9fb;
+  background-image: radial-gradient(rgba(15, 23, 42, 0.1) 1px, transparent 1px);
+  background-size: 20px 20px;
 }
 
 .plm-space3d-canvas {
@@ -487,7 +491,7 @@ body[data-ds-dark-theme] .plm-dsh-popover,
   white-space: nowrap;
   padding: 2px 6px;
   border-radius: 4px;
-  background: color-mix(in srgb, var(--plm-bg) 52%, transparent);
+  background: color-mix(in srgb, var(--plm-bg) 56%, transparent);
   opacity: 0;
   will-change: transform, opacity;
   transition: color 140ms ease, background 140ms ease;
@@ -501,7 +505,70 @@ body[data-ds-dark-theme] .plm-dsh-popover,
 .plm-3d-label.is-active {
   color: var(--plm-primary);
   font-weight: 600;
-  background: color-mix(in srgb, var(--plm-elevated) 84%, transparent);
+  background: color-mix(in srgb, var(--plm-elevated) 86%, transparent);
+}
+
+.plm-3d-group-tag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  font-family: var(--plm-mono);
+  font-size: 9.8px;
+  font-weight: 600;
+  letter-spacing: 0.11em;
+  color: var(--plm-fg-3);
+  white-space: nowrap;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+/* 瑞士海报四角极细十字套准标 */
+.plm-reg-mark {
+  position: absolute;
+  font-family: var(--plm-mono);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--plm-fg-3);
+  opacity: 0.35;
+  pointer-events: none;
+  z-index: 2;
+}
+.plm-reg-mark.is-tl { top: 8px; left: 8px; }
+.plm-reg-mark.is-tr { top: 8px; right: 8px; }
+.plm-reg-mark.is-bl { bottom: 8px; left: 8px; }
+.plm-reg-mark.is-br { bottom: 8px; right: 8px; }
+
+/* 右上角实时空间角度微读数 */
+.plm-angle-hud {
+  position: absolute;
+  top: 14px;
+  right: 22px;
+  font-family: var(--plm-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.05em;
+  color: var(--plm-fg-3);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* 特写字符星球底部极简瑞士规格栏 */
+.plm-planet-bar {
+  position: absolute;
+  left: 16px;
+  right: 60px;
+  bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 14px;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--plm-elevated) 88%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.09), inset 0 0 0 1px var(--plm-hairline);
+  z-index: 3;
 }
 
 .plm-graph-stage {

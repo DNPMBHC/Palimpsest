@@ -1456,6 +1456,7 @@ export default function MemoryCenter() {
                 <div className="plm-pane">
                   {spaceView === '3d' ? (
                     <MemorySpace3D
+                      bodyId={activeBodyId}
                       graph={graph}
                       files={files}
                       factsCount={status?.factsStats?.active || 0}
