@@ -199,7 +199,20 @@ export class ToolPipeline {
     ];
 
     const mcpTools = this.mcpManager.getOpenAiTools().map(({ type, function: fn }) => ({ type, function: fn }));
-    return [...builtin, ...mcpTools];
+    // 确定性按工具名字典序冻结排序，避免 MCP 重连导致工具序列变化而失效 Prompt Cache
+    return [...builtin, ...mcpTools].sort((a, b) => a.function.name.localeCompare(b.function.name));
+  }
+
+  /**
+   * 借鉴 deepseek-harness dsh-tools/batch.ts：
+   * 返回 'parallel'（并发安全只读工具）或 'exclusive'（写操作/Shell/状态变更同步屏障）
+   */
+  getExecutionMode(toolName) {
+    if (READONLY_TOOLS.has(toolName)) return 'parallel';
+    if (toolName.startsWith('mcp__') && /(list|get|read|search|query|fetch|status|recent|info)/i.test(toolName)) {
+      return 'parallel';
+    }
+    return 'exclusive';
   }
 
   /**

@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Palimpsest is 100% original source code licensed under the MIT License.
+Palimpsest is 100% original source code licensed under the GNU General Public License v3.0 (GPL-3.0-only).
 It builds upon the following open-source libraries and research ideas:
 
 ## Runtime & Build Dependencies

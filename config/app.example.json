@@ -1,38 +1,36 @@
 {
-  "version": 1,
+  "version": 2,
   "dataDir": "./data",
   "language": "zh-CN",
   "theme": "system",
+  "onboarded": false,
+  "workspaceDir": "",
   "agent": {
     "id": "agent-palimpsest-default",
     "name": "Palimpsest",
-    "personaTitle": "长程记忆伴侣",
     "systemInstructions": ""
   },
-  "providers": [
-    {
-      "id": "deepseek-official",
-      "name": "DeepSeek 官方",
-      "kind": "openai-compatible",
-      "baseUrl": "https://api.deepseek.com/v1",
+  "api": {
+    "protocol": "openai",
+    "baseUrl": "",
+    "apiKey": "",
+    "model": ""
+  },
+  "advanced": {
+    "dreamOverride": {
+      "enabled": false,
+      "protocol": "openai",
+      "baseUrl": "",
       "apiKey": "",
-      "models": ["deepseek-chat", "deepseek-reasoner"],
-      "defaultModel": "deepseek-chat"
+      "model": ""
     },
-    {
-      "id": "ollama-local",
-      "name": "Ollama 本机",
-      "kind": "ollama",
-      "baseUrl": "http://127.0.0.1:11434/v1",
-      "apiKey": "ollama",
-      "models": ["qwen2.5:14b", "llama3.1:8b"],
-      "defaultModel": "qwen2.5:14b"
+    "embedding": {
+      "enabled": false,
+      "protocol": "openai",
+      "baseUrl": "",
+      "apiKey": "",
+      "model": ""
     }
-  ],
-  "routing": {
-    "chat": { "providerId": "deepseek-official", "model": "deepseek-chat" },
-    "dream": { "providerId": "deepseek-official", "model": "deepseek-chat" },
-    "embedding": { "providerId": "", "model": "", "enabled": false }
   },
   "memory": {
     "autoPrefetch": true,

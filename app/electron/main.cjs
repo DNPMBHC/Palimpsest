@@ -127,7 +127,7 @@ function createWindow() {
     ...(isMac
       ? {
           titleBarStyle: 'hiddenInset',
-          trafficLightPosition: { x: 16, y: 14 },
+          trafficLightPosition: { x: 16, y: 16 },
           vibrancy: 'sidebar',
           visualEffectState: 'followWindow',
         }

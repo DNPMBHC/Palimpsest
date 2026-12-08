@@ -6,7 +6,7 @@
 
 **Local-First, Memory-First AI Companion & Long-Horizon Learning Agent**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 [![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-339933.svg)](https://nodejs.org)
 [![macOS Desktop + Web](https://img.shields.io/badge/Platform-macOS%20Electron%20%7C%20Web-7c66f5.svg)](#quick-start)
 
@@ -93,4 +93,4 @@ Palimpsest is 100% compatible with MemFS v2 Markdown + Git memory trees. On firs
 
 ## License
 
-[MIT](./LICENSE) — see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for dependency attributions.
+[GNU GPL v3.0](./LICENSE) — see [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for dependency attributions.

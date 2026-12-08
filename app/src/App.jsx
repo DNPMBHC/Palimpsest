@@ -4,10 +4,8 @@ import { rpc, subscribeEvents, onMenuAction, platformInfo, setNativeTheme } from
 import Sidebar from './components/Sidebar.jsx';
 import MemoryView from './components/MemoryView.jsx';
 import ChatView from './components/ChatView.jsx';
-import ConnectionsView from './components/ConnectionsView.jsx';
-import SkillsView from './components/SkillsView.jsx';
+import ExtensionsView from './components/ExtensionsView.jsx';
 import SchedulesView from './components/SchedulesView.jsx';
-import VaultView from './components/VaultView.jsx';
 import ArchiveView from './components/ArchiveView.jsx';
 import ComputerView from './components/ComputerView.jsx';
 import SettingsView from './components/SettingsView.jsx';
@@ -16,14 +14,12 @@ import OnboardingModal from './components/OnboardingModal.jsx';
 
 const VIEW_TITLES = {
   chat: '对话',
-  memory: '记忆中心 · Palimpsest',
+  memory: '记忆中心',
   schedules: '定时任务',
-  connections: 'MCP 连接',
-  skills: '技能库 Skills',
-  vault: '本地凭据库 Vault',
+  extensions: '扩展工具',
   archives: '历史归档',
   computer: '本地工作区',
-  settings: '系统设置',
+  settings: '设置',
 };
 
 export default function App() {
@@ -33,6 +29,7 @@ export default function App() {
   const [activeConvId, setActiveConvId] = useState('');
   const [convEvents, setConvEvents] = useState({});
   const [liveByConv, setLiveByConv] = useState({});
+  const [statsByConv, setStatsByConv] = useState({});
   const [skills, setSkills] = useState([]);
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -42,7 +39,6 @@ export default function App() {
   const [memoryFileToOpen, setMemoryFileToOpen] = useState('');
   const [themePref, setThemePref] = useState(() => localStorage.getItem('palimpsest:theme') || 'system');
 
-  // 为 macOS Electron 添加原生毛玻璃与拖拽条 class
   useEffect(() => {
     if (platformInfo.isElectron && platformInfo.isMac) {
       document.body.classList.add('is-electron-mac');
@@ -65,8 +61,12 @@ export default function App() {
 
   const loadConvEvents = useCallback(async (cid) => {
     if (!cid) return;
-    const evs = await rpc('chat:getEvents', { convId: cid });
+    const [evs, stats] = await Promise.all([
+      rpc('chat:getEvents', { convId: cid }),
+      rpc('chat:getStats', { convId: cid }).catch(() => null),
+    ]);
     setConvEvents((prev) => ({ ...prev, [cid]: evs }));
+    if (stats) setStatsByConv((prev) => ({ ...prev, [cid]: stats }));
   }, []);
 
   useEffect(() => {
@@ -78,7 +78,6 @@ export default function App() {
     if (activeConvId) loadConvEvents(activeConvId);
   }, [activeConvId, loadConvEvents]);
 
-  // 订阅实时后端事件（SSE 或 Electron IPC）
   useEffect(() => {
     const unsub = subscribeEvents((ev) => {
       if (!ev || !ev.type) return;
@@ -87,12 +86,22 @@ export default function App() {
       if (ev.type === 'turn_start' && cid) {
         setLiveByConv((prev) => ({
           ...prev,
-          [cid]: { running: true, assistantDelta: '', reasoningDelta: '', activeRecall: [], retryInfo: null, pendingApproval: null },
+          [cid]: {
+            ...(prev[cid] || {}),
+            running: true,
+            assistantDelta: '',
+            reasoningDelta: '',
+            activeRecall: [],
+            retryInfo: null,
+            pendingApproval: null,
+          },
         }));
         if (ev.userEvent) {
           setConvEvents((prev) => ({ ...prev, [cid]: [...(prev[cid] || []), ev.userEvent] }));
         }
         rpc('chat:listConversations').then(setConversations).catch(() => {});
+      } else if ((ev.type === 'turn_queued' || ev.type === 'turn_queue_updated') && cid) {
+        setLiveByConv((prev) => ({ ...prev, [cid]: { ...(prev[cid] || {}), queue: ev.queue || [] } }));
       } else if (ev.type === 'active_recall' && cid) {
         setLiveByConv((prev) => ({
           ...prev,
@@ -122,8 +131,10 @@ export default function App() {
       } else if (ev.type === 'assistant_done' && cid && ev.event) {
         setConvEvents((prev) => ({ ...prev, [cid]: [...(prev[cid] || []), ev.event] }));
         setLiveByConv((prev) => ({ ...prev, [cid]: { ...(prev[cid] || {}), assistantDelta: '', reasoningDelta: '' } }));
+        if (ev.sessionStats) setStatsByConv((prev) => ({ ...prev, [cid]: ev.sessionStats }));
       } else if (ev.type === 'turn_end' && cid) {
-        setLiveByConv((prev) => ({ ...prev, [cid]: { running: false, assistantDelta: '', reasoningDelta: '', pendingApproval: null } }));
+        setLiveByConv((prev) => ({ ...prev, [cid]: { ...(prev[cid] || {}), running: false, assistantDelta: '', reasoningDelta: '', pendingApproval: null } }));
+        if (ev.sessionStats) setStatsByConv((prev) => ({ ...prev, [cid]: ev.sessionStats }));
         loadConvEvents(cid);
         rpc('chat:listConversations').then(setConversations).catch(() => {});
       } else if (['dream_finished', 'dream_approved', 'dream_rejected', 'memory_updated', 'workspace_reloaded'].includes(ev.type)) {
@@ -133,7 +144,6 @@ export default function App() {
     return unsub;
   }, [loadConvEvents, refreshBootstrap]);
 
-  // 全局快捷键 + macOS 原生菜单事件
   const handleNewChat = useCallback(async () => {
     const conv = await rpc('chat:createConversation', { title: '新对话' });
     setConversations((prev) => [conv, ...prev]);
@@ -178,7 +188,7 @@ export default function App() {
     };
   }, [handleNewChat]);
 
-  const handleSendMessage = async (content) => {
+  const handleSendMessage = async (content, references = []) => {
     let cid = activeConvId;
     if (!cid) {
       const conv = await rpc('chat:createConversation', { title: content.slice(0, 24) });
@@ -186,7 +196,13 @@ export default function App() {
       cid = conv.id;
       setActiveConvId(cid);
     }
-    await rpc('chat:send', { convId: cid, content });
+    await rpc('chat:send', { convId: cid, content, references });
+  };
+
+  const handleTogglePrefetch = async () => {
+    const current = bootstrap?.config?.memory?.autoPrefetch !== false;
+    await rpc('app:updateConfig', { memory: { autoPrefetch: !current } });
+    refreshBootstrap();
   };
 
   const handleCycleTheme = () => {
@@ -230,7 +246,6 @@ export default function App() {
           setConversations(next);
           if (activeConvId === id) setActiveConvId(next[0]?.id || '');
         }}
-        onOpenSearch={() => setSearchOpen(true)}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         themePref={themePref}
@@ -240,22 +255,18 @@ export default function App() {
       <main className="main-stage">
         <header className="topbar">
           <div className="topbar-left">
+            {/* macOS 收起侧栏后，展开按钮自然落在红绿灯右侧安全区 */}
             {!sidebarOpen && (
-              <button className="icon-btn" onClick={() => setSidebarOpen(true)} title="展开侧栏 (⌘B)">
-                <PanelLeftOpen size={15} />
+              <button className="icon-btn mac-expand-btn" onClick={() => setSidebarOpen(true)} title="展开侧边栏 (⌘B)">
+                <PanelLeftOpen size={16} />
               </button>
             )}
             <span className="topbar-title">{VIEW_TITLES[activeView] || 'Palimpsest'}</span>
-            {bootstrap?.stats?.facts?.active > 0 && activeView === 'memory' && (
-              <span className="tag">
-                {bootstrap.stats.facts.active} 条有效时序事实 · {bootstrap.stats.index.chunks} 索引块
-              </span>
-            )}
           </div>
 
           <div className="topbar-right">
             <button className="btn btn-sm btn-ghost" onClick={() => setSearchOpen(true)}>
-              <Search size={13} /> 搜索 <kbd style={{ opacity: 0.65, fontSize: 11 }}>⌘K</kbd>
+              <Search size={13} /> 搜索 <kbd style={{ opacity: 0.6, fontSize: 11 }}>⌘K</kbd>
             </button>
             {activeView !== 'memory' && (bootstrap?.pendingDreamCount || 0) > 0 && (
               <button className="btn btn-sm btn-primary" onClick={() => setActiveView('memory')}>
@@ -280,21 +291,21 @@ export default function App() {
             convId={activeConvId}
             events={convEvents[activeConvId] || []}
             liveState={liveByConv[activeConvId]}
+            sessionStats={statsByConv[activeConvId]}
             skills={skills}
             onSendMessage={handleSendMessage}
             onAbort={() => activeConvId && rpc('chat:abort', { convId: activeConvId })}
             onResolveApproval={(approvalId, decision) => rpc('chat:resolveApproval', { approvalId, decision })}
             onOpenMemoryFile={openMemoryFile}
             onNavigateView={setActiveView}
+            onTogglePrefetch={handleTogglePrefetch}
             rightDockOpen={rightDockOpen}
             onToggleRightDock={() => setRightDockOpen((v) => !v)}
           />
         )}
 
-        {activeView === 'connections' && <ConnectionsView />}
-        {activeView === 'skills' && <SkillsView onSkillsChanged={setSkills} />}
+        {activeView === 'extensions' && <ExtensionsView onSkillsChanged={setSkills} />}
         {activeView === 'schedules' && <SchedulesView />}
-        {activeView === 'vault' && <VaultView />}
         {activeView === 'archives' && <ArchiveView />}
         {activeView === 'computer' && <ComputerView bootstrap={bootstrap} onRefreshBootstrap={refreshBootstrap} />}
         {activeView === 'settings' && (

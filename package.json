@@ -2,7 +2,7 @@
   "name": "palimpsest",
   "version": "1.0.0",
   "description": "Palimpsest (重卷 / 叠书) — Local-first, memory-first AI companion & long-horizon learning agent with a 4-layer Git + SQLite FTS5/PPR + Bi-Temporal + Sleep-time Dreaming memory kernel.",
-  "license": "MIT",
+  "license": "GPL-3.0-only",
   "type": "module",
   "main": "app/electron/main.cjs",
   "author": "DNPMBHC",

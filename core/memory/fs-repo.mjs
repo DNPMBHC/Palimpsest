@@ -772,13 +772,11 @@ export class MemFsRepo {
   }
 
   /**
-   * Prompt Cache 友好的分层 System Prompt 编译
-   * 稳定区（系统指令 + 核心记忆 + 外部索引树 + 技能目录）在前；动态区（主动召回 + 时序事实 + 当前时间）在后
+   * Prompt Cache 冻结前缀编译（借鉴 deepseek-harness system-prompt admission）
+   * 仅包含跨轮次稳定的内容，绝不混入当前时间或单轮动态召回，确保前缀 KV Cache 命中率最大化
    */
-  compileSystemContext({
+  compileFrozenSystemPrefix({
     systemInstructions = '',
-    activeRecall = [],
-    temporalFacts = [],
     skillsSummary = '',
     mcpSummary = '',
     agentName = this.agentName,
@@ -812,41 +810,68 @@ export class MemFsRepo {
       stableSections.push(`<mcp_tools>\n${mcpSummary}\n</mcp_tools>`);
     }
 
-    const dynamicSections = [];
-    if (temporalFacts.length > 0) {
-      const factLines = temporalFacts.map(
-        (fact) =>
-          `- [${fact.subject} · ${fact.predicate}] ${fact.object} (有效自 ${fact.valid_from || fact.recorded_at.slice(0, 10)}，出处: ${fact.source_path})`
-      );
-      dynamicSections.push(`<active_temporal_facts>\n当前有效结构化事实：\n${factLines.join('\n')}\n</active_temporal_facts>`);
-    }
-    if (activeRecall.length > 0) {
-      const recallBlocks = activeRecall.map(
-        (r, i) =>
-          `[${i + 1}] ${r.path}${r.heading ? ` > ${r.heading}` : ''} (L${r.lineStart}-L${r.lineEnd}, score=${r.rrfScore.toFixed(4)})\n${r.snippet}`
-      );
-      dynamicSections.push(
-        `<active_recall>\n以下片段由本轮三路混合检索引擎（FTS5 + 向量 + HippoRAG PPR）自动预取：\n${recallBlocks.join('\n\n')}\n</active_recall>`
-      );
-    }
-    dynamicSections.push(`<runtime_context>\n当前本地时间: ${new Date().toLocaleString('zh-CN', { hour12: false })}\n</runtime_context>`);
-
     const stablePrefix = stableSections.join('\n\n');
-    const dynamicSuffix = dynamicSections.join('\n\n');
-    const prompt = `${stablePrefix}\n\n${dynamicSuffix}`;
+    const prefixHash = crypto.createHash('sha1').update(stablePrefix).digest('hex');
 
     const breakdown = {
       systemInstructionsTokens: estimateTokens(baseInstruction),
       coreMemoryTokens: estimateTokens(coreBlocks.join('\n\n')),
       indexTreeTokens: estimateTokens(treeLines.join('\n')),
       skillsTokens: estimateTokens(skillsSummary),
-      activeRecallTokens: estimateTokens(dynamicSuffix),
-      totalSystemTokens: estimateTokens(prompt),
+      totalSystemTokens: estimateTokens(stablePrefix),
       coreFilesCount: coreFiles.length,
       externalFilesCount: externalFiles.length,
     };
 
-    return { prompt, stablePrefix, dynamicSuffix, breakdown };
+    return { stablePrefix, prefixHash, breakdown };
+  }
+
+  /**
+   * 构造当轮动态上下文 <system-reminder>（借鉴 deepseek-harness runtime-context.ts）
+   * 附着于当前最新 user 消息尾部，绝不破坏 system 与历史对话的 KV Prefix Cache
+   */
+  buildTurnReminder({ activeRecall = [], temporalFacts = [], references = [], memoryDeltaNotice = '' } = {}) {
+    const blocks = [];
+
+    if (memoryDeltaNotice) {
+      blocks.push(`<memory_delta>\n${memoryDeltaNotice}\n</memory_delta>`);
+    }
+
+    if (references.length > 0) {
+      const refBlocks = references.map((ref) => `<referenced_file kind="${ref.kind}" path="${ref.path}">\n${ref.content}\n</referenced_file>`);
+      blocks.push(`用户本轮显式引用的上下文：\n${refBlocks.join('\n\n')}`);
+    }
+
+    if (temporalFacts.length > 0) {
+      const factLines = temporalFacts.map(
+        (fact) =>
+          `- [${fact.subject} · ${fact.predicate}] ${fact.object} (有效自 ${fact.valid_from || fact.recorded_at.slice(0, 10)}，出处: ${fact.source_path})`
+      );
+      blocks.push(`<active_temporal_facts>\n当前有效结构化事实：\n${factLines.join('\n')}\n</active_temporal_facts>`);
+    }
+
+    if (activeRecall.length > 0) {
+      const recallBlocks = activeRecall.map(
+        (r, i) =>
+          `[${i + 1}] ${r.path}${r.heading ? ` > ${r.heading}` : ''} (L${r.lineStart}-L${r.lineEnd}, score=${r.rrfScore.toFixed(4)})\n${r.snippet}`
+      );
+      blocks.push(
+        `<active_recall>\n本轮三路混合检索引擎（FTS5 + 向量 + HippoRAG PPR）自动预取的相关片段：\n${recallBlocks.join('\n\n')}\n</active_recall>`
+      );
+    }
+
+    // 日期精确到分钟即可，作为尾部 reminder 绝不破坏历史前缀缓存
+    blocks.push(`<runtime_context>当前本地时间: ${new Date().toLocaleString('zh-CN', { hour12: false, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</runtime_context>`);
+
+    return `<system-reminder>\n${blocks.join('\n\n')}\n</system-reminder>`;
+  }
+
+  /**
+   * 兼容旧调用接口（用于上下文窗口估算）
+   */
+  compileSystemContext(opts = {}) {
+    const { stablePrefix, prefixHash, breakdown } = this.compileFrozenSystemPrefix(opts);
+    return { prompt: stablePrefix, stablePrefix, prefixHash, dynamicSuffix: '', breakdown };
   }
 
   // ===== Git Worktree 沙箱原语（供 L4 梦境引擎隔离修改） =====

@@ -1,13 +1,34 @@
 import React, { useEffect, useState } from 'react';
-import { Save, Zap, Radar, Plus, Trash2, FolderOpen, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Save, Zap, FolderOpen, CheckCircle2, AlertCircle, ChevronDown } from 'lucide-react';
 import { rpc, pickDirectory, setNativeTheme } from '../api/transport.js';
+
+const PROTOCOL_HINTS = {
+  openai: {
+    label: 'OpenAI 兼容（Chat Completions）',
+    urlPlaceholder: '例如 https://api.openai.com/v1 或本地 http://127.0.0.1:11434/v1',
+    modelPlaceholder: '例如 deepseek-chat / gpt-4o / qwen2.5:14b',
+    keyNote: '本地无鉴权服务可留空；支持 ${secret:KEY}',
+  },
+  anthropic: {
+    label: 'Anthropic Messages（Claude）',
+    urlPlaceholder: '例如 https://api.anthropic.com',
+    modelPlaceholder: '例如 claude-sonnet-4-5',
+    keyNote: '自动启用 Ephemeral Prompt Cache 断点',
+  },
+  gemini: {
+    label: 'Google Gemini 原生协议',
+    urlPlaceholder: '例如 https://generativelanguage.googleapis.com/v1beta',
+    modelPlaceholder: '例如 gemini-2.5-flash',
+    keyNote: '支持原生函数调用与思维链',
+  },
+};
 
 export default function SettingsView({ bootstrap, onRefreshBootstrap, themePref, onChangeTheme }) {
   const [cfg, setCfg] = useState(bootstrap?.config || null);
   const [saving, setSaving] = useState(false);
   const [saveNotice, setSaveNotice] = useState('');
-  const [testResults, setTestResults] = useState({});
-  const [discoverMsg, setDiscoverMsg] = useState('');
+  const [testState, setTestState] = useState(null);
+  const [detectedModels, setDetectedModels] = useState([]);
   const [mountPath, setMountPath] = useState('');
   const [mountMsg, setMountMsg] = useState('');
 
@@ -17,79 +38,36 @@ export default function SettingsView({ bootstrap, onRefreshBootstrap, themePref,
 
   if (!cfg) return null;
 
-  const updateProvider = (idx, patch) => {
-    const next = structuredClone(cfg);
-    next.providers[idx] = { ...next.providers[idx], ...patch };
-    setCfg(next);
-  };
+  const api = cfg.api || { protocol: 'openai', baseUrl: '', apiKey: '', model: '' };
+  const hint = PROTOCOL_HINTS[api.protocol] || PROTOCOL_HINTS.openai;
 
-  const addProvider = () => {
-    const next = structuredClone(cfg);
-    const id = `custom-${Date.now().toString(36)}`;
-    next.providers.push({
-      id,
-      name: '自定义 OpenAI 兼容网关',
-      kind: 'openai-compatible',
-      baseUrl: 'https://api.openai.com/v1',
-      apiKey: '',
-      models: ['gpt-4o-mini'],
-      defaultModel: 'gpt-4o-mini',
+  const setApi = (patch) => setCfg({ ...cfg, api: { ...api, ...patch } });
+  const setAdv = (section, patch) =>
+    setCfg({
+      ...cfg,
+      advanced: {
+        ...cfg.advanced,
+        [section]: { ...(cfg.advanced?.[section] || {}), ...patch },
+      },
     });
-    setCfg(next);
-  };
 
-  const removeProvider = (idx) => {
-    const next = structuredClone(cfg);
-    next.providers.splice(idx, 1);
-    setCfg(next);
-  };
-
-  const handleTest = async (p) => {
-    setTestResults((prev) => ({ ...prev, [p.id]: { testing: true } }));
+  const handleTest = async () => {
+    setTestState({ testing: true });
     try {
       const res = await rpc('providers:test', {
-        id: p.id,
-        baseUrl: p.baseUrl,
-        apiKey: p.apiKey || undefined,
-        model: p.defaultModel || p.models?.[0],
+        protocol: api.protocol,
+        baseUrl: api.baseUrl,
+        apiKey: api.apiKey || undefined,
+        model: api.model,
       });
-      setTestResults((prev) => ({ ...prev, [p.id]: res }));
-      if (res.ok && res.models?.length > 0) {
-        const idx = cfg.providers.findIndex((x) => x.id === p.id);
-        if (idx >= 0) updateProvider(idx, { models: res.models });
+      setTestState(res);
+      if (res.models?.length) {
+        setDetectedModels(res.models);
+        if (!api.model && res.models[0]) setApi({ model: res.models[0] });
       }
     } catch (err) {
-      setTestResults((prev) => ({ ...prev, [p.id]: { ok: false, error: err.message } }));
+      setTestState({ ok: false, error: err.message });
     }
-  };
-
-  const handleDiscoverLocal = async () => {
-    setDiscoverMsg('正在扫描本机 Ollama (11434) 与 LM Studio (1234)...');
-    const found = await rpc('providers:discoverLocal');
-    if (found.length === 0) {
-      setDiscoverMsg('未检测到运行中的本地模型服务。请确认 Ollama 或 LM Studio 已启动。');
-      return;
-    }
-    const next = structuredClone(cfg);
-    for (const item of found) {
-      const existing = next.providers.find((p) => p.baseUrl === item.baseUrl);
-      if (existing) {
-        existing.models = item.models.length ? item.models : existing.models;
-        if (item.models[0]) existing.defaultModel = item.models[0];
-      } else {
-        next.providers.push({
-          id: `${item.kind}-${Date.now().toString(36)}`,
-          name: item.name,
-          kind: item.kind,
-          baseUrl: item.baseUrl,
-          apiKey: item.kind,
-          models: item.models,
-          defaultModel: item.models[0] || '',
-        });
-      }
-    }
-    setCfg(next);
-    setDiscoverMsg(`已发现 ${found.map((f) => `${f.name} (${f.models.length} 个模型)`).join('、')}，请点击底部「保存全部配置」。`);
   };
 
   const handleSave = async () => {
@@ -98,8 +76,8 @@ export default function SettingsView({ bootstrap, onRefreshBootstrap, themePref,
     try {
       await rpc('app:updateConfig', cfg);
       await onRefreshBootstrap?.();
-      setSaveNotice('配置已保存并立即生效');
-      setTimeout(() => setSaveNotice(''), 2500);
+      setSaveNotice('已保存');
+      setTimeout(() => setSaveNotice(''), 2200);
     } finally {
       setSaving(false);
     }
@@ -107,245 +85,115 @@ export default function SettingsView({ bootstrap, onRefreshBootstrap, themePref,
 
   const handleMount = async () => {
     if (!mountPath.trim()) return;
-    setMountMsg('正在挂载并同步 SQLite 派生索引...');
+    setMountMsg('正在挂载并同步索引…');
     try {
       const res = await rpc('app:mountExternalDataDir', { path: mountPath.trim() });
-      setMountMsg(`✅ 已无损挂载 ${res.agentName}：${res.filesCount} 个记忆文件，${res.archivesCount} 份归档${res.mcpImported?.imported ? `，自动导入 ${res.mcpImported.imported} 个 MCP 服务` : ''}`);
+      setMountMsg(`已无损挂载 ${res.agentName}（${res.filesCount} 个记忆文件，${res.archivesCount} 份归档）`);
       await onRefreshBootstrap?.();
     } catch (err) {
-      setMountMsg(`❌ 挂载失败：${err.message}`);
+      setMountMsg(`挂载失败：${err.message}`);
     }
   };
 
   return (
     <div className="page-scroll">
-      <div className="page-container">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+      <div className="page-container narrow">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
           <div>
-            <div style={{ fontSize: 17, fontWeight: 650 }}>系统设置 · 模型路由、记忆参数与数据目录</div>
-            <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 2 }}>
-              支持多模型端点档案、独立梦境模型路由、零依赖或外部 Embedding 向量配置、以及无损挂载本地 MemFS 仓库
-            </div>
+            <div className="page-heading">设置</div>
+            <div className="page-sub">选择协议并填写关键参数即可开始对话，其余进阶配置已收纳在高级选项中</div>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             {saveNotice && <span style={{ color: 'var(--success)', fontSize: 12.5 }}>{saveNotice}</span>}
             <button className="btn btn-primary" disabled={saving} onClick={handleSave}>
-              <Save size={14} /> {saving ? '保存中…' : '保存全部配置'}
+              <Save size={14} /> {saving ? '保存中…' : '保存'}
             </button>
           </div>
         </div>
 
-        {/* 1. 多模型端点档案 */}
-        <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-            <span style={{ fontWeight: 620, fontSize: 14.5 }}>1. 模型端点档案（Providers）</span>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button className="btn btn-sm" onClick={handleDiscoverLocal}>
-                <Radar size={13} /> 自动扫描 Ollama / LM Studio
-              </button>
-              <button className="btn btn-sm" onClick={addProvider}>
-                <Plus size={13} /> 新增端点
-              </button>
-            </div>
+        {/* 1. 极简模型接入（零预设，4 字段开箱即用） */}
+        <section className="card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="section-title">模型接口</div>
+            <button className="btn btn-sm" disabled={testState?.testing} onClick={handleTest}>
+              <Zap size={13} /> {testState?.testing ? '测试中…' : '测试连接'}
+            </button>
           </div>
-          {discoverMsg && <div style={{ fontSize: 12.2, color: 'var(--accent)' }}>{discoverMsg}</div>}
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {cfg.providers.map((p, idx) => {
-              const tr = testResults[p.id];
-              return (
-                <div key={p.id} style={{ padding: 13, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--bg-surface-2)', display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.6fr 1.2fr auto', gap: 8, alignItems: 'end' }}>
-                    <div>
-                      <label className="field-label">端点名称</label>
-                      <input className="input" value={p.name} onChange={(e) => updateProvider(idx, { name: e.target.value })} />
-                    </div>
-                    <div>
-                      <label className="field-label">Base URL (OpenAI 兼容，含 /v1)</label>
-                      <input className="input" value={p.baseUrl} onChange={(e) => updateProvider(idx, { baseUrl: e.target.value })} />
-                    </div>
-                    <div>
-                      <label className="field-label">API Key {p.hasApiKey ? `（已保存 ${p.apiKeyMasked}）` : '（支持 ${secret:KEY}）'}</label>
-                      <input
-                        className="input"
-                        type="password"
-                        placeholder={p.hasApiKey ? '留空保持已保存密钥不变' : 'sk-...'}
-                        value={p.apiKey || ''}
-                        onChange={(e) => updateProvider(idx, { apiKey: e.target.value })}
-                      />
-                    </div>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button className="btn btn-sm" disabled={tr?.testing} onClick={() => handleTest(p)}>
-                        <Zap size={12} /> {tr?.testing ? '测速中' : '测速'}
-                      </button>
-                      {cfg.providers.length > 1 && (
-                        <button className="btn btn-sm btn-danger" onClick={() => removeProvider(idx)}>
-                          <Trash2 size={12} />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="grid-2">
-                    <div>
-                      <label className="field-label">默认模型名</label>
-                      <input className="input" value={p.defaultModel || ''} onChange={(e) => updateProvider(idx, { defaultModel: e.target.value })} />
-                    </div>
-                    <div>
-                      <label className="field-label">可用模型列表（逗号分隔，测速时自动探测填充）</label>
-                      <input
-                        className="input"
-                        value={(p.models || []).join(', ')}
-                        onChange={(e) =>
-                          updateProvider(idx, {
-                            models: e.target.value
-                              .split(',')
-                              .map((x) => x.trim())
-                              .filter(Boolean),
-                          })
-                        }
-                      />
-                    </div>
-                  </div>
-                  {tr && !tr.testing && (
-                    <div style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 6, color: tr.ok ? 'var(--success)' : 'var(--danger)' }}>
-                      {tr.ok ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
-                      {tr.ok
-                        ? `连通成功（延迟 ${tr.latencyMs}ms，测试模型 ${tr.testedModel}${tr.models?.length ? `，探测到 ${tr.models.length} 个模型` : ''}）`
-                        : tr.error}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* 2. 三路模型路由（主对话 / 梦境反思 / Embedding） */}
-        <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div style={{ fontWeight: 620, fontSize: 14.5 }}>2. 三路独立模型路由</div>
           <div className="grid-2">
             <div>
-              <label className="field-label">主对话 Provider</label>
-              <select
-                className="select"
-                value={cfg.routing?.chat?.providerId || ''}
-                onChange={(e) => setCfg({ ...cfg, routing: { ...cfg.routing, chat: { ...cfg.routing.chat, providerId: e.target.value } } })}
-              >
-                {cfg.providers.map((p) => (
-                  <option key={p.id} value={p.id}>{p.name}</option>
-                ))}
+              <label className="field-label">协议</label>
+              <select className="select" value={api.protocol || 'openai'} onChange={(e) => setApi({ protocol: e.target.value })}>
+                <option value="openai">{PROTOCOL_HINTS.openai.label}</option>
+                <option value="anthropic">{PROTOCOL_HINTS.anthropic.label}</option>
+                <option value="gemini">{PROTOCOL_HINTS.gemini.label}</option>
               </select>
             </div>
             <div>
-              <label className="field-label">主对话模型名</label>
+              <label className="field-label">模型名称</label>
               <input
                 className="input"
-                value={cfg.routing?.chat?.model || ''}
-                onChange={(e) => setCfg({ ...cfg, routing: { ...cfg.routing, chat: { ...cfg.routing.chat, model: e.target.value } } })}
+                list="palimpsest-detected-models"
+                placeholder={hint.modelPlaceholder}
+                value={api.model || ''}
+                onChange={(e) => setApi({ model: e.target.value })}
               />
-            </div>
-
-            <div>
-              <label className="field-label">后台梦境（Dreaming）Provider（可配低成本/本地 Ollama）</label>
-              <select
-                className="select"
-                value={cfg.routing?.dream?.providerId || ''}
-                onChange={(e) => setCfg({ ...cfg, routing: { ...cfg.routing, dream: { ...cfg.routing.dream, providerId: e.target.value } } })}
-              >
-                {cfg.providers.map((p) => (
-                  <option key={p.id} value={p.id}>{p.name}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="field-label">梦境反思模型名</label>
-              <input
-                className="input"
-                value={cfg.routing?.dream?.model || ''}
-                onChange={(e) => setCfg({ ...cfg, routing: { ...cfg.routing, dream: { ...cfg.routing.dream, model: e.target.value } } })}
-              />
+              {detectedModels.length > 0 && (
+                <datalist id="palimpsest-detected-models">
+                  {detectedModels.map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              )}
             </div>
           </div>
 
-          <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13 }}>
-              <input
-                type="checkbox"
-                checked={Boolean(cfg.routing?.embedding?.enabled)}
-                onChange={(e) =>
-                  setCfg({
-                    ...cfg,
-                    routing: { ...cfg.routing, embedding: { ...cfg.routing.embedding, enabled: e.target.checked } },
-                  })
-                }
-              />
-              启用外部稠密 Embedding 向量模型（关闭时自动零配置使用内置中文 Bigram TF-IDF + FTS5 + HippoRAG PPR）
+          <div>
+            <label className="field-label">API 地址（Base URL）</label>
+            <input
+              className="input"
+              placeholder={hint.urlPlaceholder}
+              value={api.baseUrl || ''}
+              onChange={(e) => setApi({ baseUrl: e.target.value })}
+            />
+          </div>
+
+          <div>
+            <label className="field-label">
+              API Key
+              <span style={{ fontWeight: 400, color: 'var(--text-muted)', marginLeft: 6 }}>
+                {api.hasApiKey ? `已保存 ${api.apiKeyMasked}（留空保持不变）` : hint.keyNote}
+              </span>
             </label>
-            {cfg.routing?.embedding?.enabled && (
-              <div className="grid-2" style={{ marginTop: 10 }}>
-                <div>
-                  <label className="field-label">Embedding Provider</label>
-                  <select
-                    className="select"
-                    value={cfg.routing?.embedding?.providerId || ''}
-                    onChange={(e) =>
-                      setCfg({ ...cfg, routing: { ...cfg.routing, embedding: { ...cfg.routing.embedding, providerId: e.target.value } } })
-                    }
-                  >
-                    <option value="">请选择</option>
-                    {cfg.providers.map((p) => (
-                      <option key={p.id} value={p.id}>{p.name}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="field-label">Embedding 模型名（如 nomic-embed-text / bge-m3 / text-embedding-3-small）</label>
-                  <input
-                    className="input"
-                    value={cfg.routing?.embedding?.model || ''}
-                    onChange={(e) =>
-                      setCfg({ ...cfg, routing: { ...cfg.routing, embedding: { ...cfg.routing.embedding, model: e.target.value } } })
-                    }
-                  />
-                </div>
-              </div>
-            )}
+            <input
+              className="input"
+              type="password"
+              placeholder={api.hasApiKey ? '留空保持已保存密钥不变' : 'sk-...（本地免鉴权服务可留空）'}
+              value={api.apiKey || ''}
+              onChange={(e) => setApi({ apiKey: e.target.value })}
+            />
           </div>
-        </div>
 
-        {/* 3. 智能体、记忆引擎与审批策略 */}
-        <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div style={{ fontWeight: 620, fontSize: 14.5 }}>3. 记忆引擎、工具安全策略与外观</div>
+          {testState && !testState.testing && (
+            <div style={{ fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 6, color: testState.ok ? 'var(--success)' : 'var(--danger)' }}>
+              {testState.ok ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
+              {testState.ok
+                ? `连接正常（延迟 ${testState.latencyMs}ms${testState.models?.length ? `，探测到 ${testState.models.length} 个模型，已在模型框下拉可用` : ''}）`
+                : testState.error}
+            </div>
+          )}
+        </section>
+
+        {/* 2. 基础偏好 */}
+        <section className="card" style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="section-title">常规</div>
           <div className="grid-2">
             <div>
               <label className="field-label">智能体名称</label>
               <input className="input" value={cfg.agent?.name || ''} onChange={(e) => setCfg({ ...cfg, agent: { ...cfg.agent, name: e.target.value } })} />
             </div>
             <div>
-              <label className="field-label">梦境合并策略（Dream Mode）</label>
-              <select
-                className="select"
-                value={cfg.memory?.dreamMode || 'review'}
-                onChange={(e) => setCfg({ ...cfg, memory: { ...cfg.memory, dreamMode: e.target.value } })}
-              >
-                <option value="review">生成待审核 PR Diff，人工确认后合并（推荐）</option>
-                <option value="auto">反思完成后自动合并到主分支</option>
-              </select>
-            </div>
-            <div>
-              <label className="field-label">工具执行权限策略（Approval Policy）</label>
-              <select
-                className="select"
-                value={cfg.approval?.policy || 'ask'}
-                onChange={(e) => setCfg({ ...cfg, approval: { ...cfg.approval, policy: e.target.value } })}
-              >
-                <option value="ask">高危操作（写工作区 / 执行 Shell / 写 MCP）弹窗审批</option>
-                <option value="auto">完全信任本机，全部工具自动放行</option>
-                <option value="readonly">只读安全模式（禁止一切写入与命令执行）</option>
-              </select>
-            </div>
-            <div>
-              <label className="field-label">界面外观主题</label>
+              <label className="field-label">外观主题</label>
               <select
                 className="select"
                 value={themePref}
@@ -356,66 +204,189 @@ export default function SettingsView({ bootstrap, onRefreshBootstrap, themePref,
                   setCfg({ ...cfg, theme: val });
                 }}
               >
-                <option value="system">跟随 macOS / 系统外观</option>
-                <option value="dark">深色（Dark）</option>
-                <option value="light">浅色（Light）</option>
+                <option value="system">跟随系统</option>
+                <option value="dark">深色</option>
+                <option value="light">浅色</option>
               </select>
             </div>
           </div>
+        </section>
 
-          <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap', alignItems: 'center' }}>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={cfg.memory?.autoPrefetch !== false}
-                onChange={(e) => setCfg({ ...cfg, memory: { ...cfg.memory, autoPrefetch: e.target.checked } })}
-              />
-              每轮对话自动三路混合预取记忆（FTS5 + 向量 + HippoRAG PPR）
-            </label>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>每 N 轮对话自动后台 Dreaming：</span>
-              <input
-                className="input"
-                type="number"
-                min={0}
-                max={100}
-                style={{ width: 80 }}
-                value={cfg.memory?.dreamAutoStepInterval ?? 12}
-                onChange={(e) => setCfg({ ...cfg, memory: { ...cfg.memory, dreamAutoStepInterval: Number(e.target.value) } })}
-              />
-              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>（0 表示仅手动/定时）</span>
+        {/* 3. 默认折叠的高级选项（收纳所有进阶与低频配置） */}
+        <details className="advanced-disclosure">
+          <summary>
+            <span>高级选项（记忆调优 · 独立梦境/向量模型 · 安全策略 · 挂载已有记忆库）</span>
+            <ChevronDown size={15} />
+          </summary>
+          <div className="advanced-body">
+            {/* 记忆与安全策略 */}
+            <div className="grid-2">
+              <div>
+                <label className="field-label">梦境合并方式</label>
+                <select
+                  className="select"
+                  value={cfg.memory?.dreamMode || 'review'}
+                  onChange={(e) => setCfg({ ...cfg, memory: { ...cfg.memory, dreamMode: e.target.value } })}
+                >
+                  <option value="review">生成待审核 PR Diff，确认后合并（推荐）</option>
+                  <option value="auto">反思完成后自动合并</option>
+                </select>
+              </div>
+              <div>
+                <label className="field-label">工具执行安全策略</label>
+                <select
+                  className="select"
+                  value={cfg.approval?.policy || 'ask'}
+                  onChange={(e) => setCfg({ ...cfg, approval: { ...cfg.approval, policy: e.target.value } })}
+                >
+                  <option value="ask">写入工作区或执行命令时弹窗确认</option>
+                  <option value="auto">完全信任本机，全部自动执行</option>
+                  <option value="readonly">只读模式（禁止写文件与执行命令）</option>
+                </select>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: 20, flexWrap: 'wrap', alignItems: 'center' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, cursor: 'pointer', fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.memory?.autoPrefetch !== false}
+                  onChange={(e) => setCfg({ ...cfg, memory: { ...cfg.memory, autoPrefetch: e.target.checked } })}
+                />
+                对话前自动执行三路混合记忆预取
+              </label>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                <span style={{ color: 'var(--text-secondary)' }}>每 N 轮自动触发后台梦境：</span>
+                <input
+                  className="input"
+                  type="number"
+                  min={0}
+                  max={100}
+                  style={{ width: 76 }}
+                  value={cfg.memory?.dreamAutoStepInterval ?? 12}
+                  onChange={(e) => setCfg({ ...cfg, memory: { ...cfg.memory, dreamAutoStepInterval: Number(e.target.value) } })}
+                />
+              </div>
+            </div>
+
+            {/* 独立梦境模型覆盖 */}
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13, fontWeight: 500 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg.advanced?.dreamOverride?.enabled)}
+                  onChange={(e) => setAdv('dreamOverride', { enabled: e.target.checked })}
+                />
+                为后台梦境反思指定独立模型（未勾选时默认复用主对话模型）
+              </label>
+              {cfg.advanced?.dreamOverride?.enabled && (
+                <div className="grid-2">
+                  <div>
+                    <label className="field-label">协议</label>
+                    <select
+                      className="select"
+                      value={cfg.advanced.dreamOverride.protocol || 'openai'}
+                      onChange={(e) => setAdv('dreamOverride', { protocol: e.target.value })}
+                    >
+                      <option value="openai">OpenAI 兼容</option>
+                      <option value="anthropic">Anthropic Messages</option>
+                      <option value="gemini">Google Gemini</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="field-label">模型名</label>
+                    <input
+                      className="input"
+                      value={cfg.advanced.dreamOverride.model || ''}
+                      onChange={(e) => setAdv('dreamOverride', { model: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label">API 地址</label>
+                    <input
+                      className="input"
+                      value={cfg.advanced.dreamOverride.baseUrl || ''}
+                      onChange={(e) => setAdv('dreamOverride', { baseUrl: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label">API Key</label>
+                    <input
+                      className="input"
+                      type="password"
+                      placeholder={cfg.advanced.dreamOverride.hasApiKey ? '留空保持不变' : '可选'}
+                      value={cfg.advanced.dreamOverride.apiKey || ''}
+                      onChange={(e) => setAdv('dreamOverride', { apiKey: e.target.value })}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 外部 Embedding 覆盖 */}
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontSize: 13, fontWeight: 500 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(cfg.advanced?.embedding?.enabled)}
+                  onChange={(e) => setAdv('embedding', { enabled: e.target.checked })}
+                />
+                启用外部 Embedding 向量模型（未勾选时使用零依赖内置中文 Bigram TF-IDF + FTS5 + HippoRAG PPR）
+              </label>
+              {cfg.advanced?.embedding?.enabled && (
+                <div className="grid-2">
+                  <div>
+                    <label className="field-label">Embedding API 地址（OpenAI 兼容 /v1）</label>
+                    <input
+                      className="input"
+                      placeholder="如 http://127.0.0.1:11434/v1"
+                      value={cfg.advanced.embedding.baseUrl || ''}
+                      onChange={(e) => setAdv('embedding', { baseUrl: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label">Embedding 模型名</label>
+                    <input
+                      className="input"
+                      placeholder="如 bge-m3 / nomic-embed-text"
+                      value={cfg.advanced.embedding.model || ''}
+                      onChange={(e) => setAdv('embedding', { model: e.target.value })}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 无损挂载本地已有 MemFS 目录 */}
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ fontWeight: 500, fontSize: 13 }}>无损挂载已有本地 MemFS v2 记忆库</div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
+                当前记忆路径：{bootstrap?.memoryDir}
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  className="input"
+                  placeholder="输入包含 MEMORY.md 或 memfs/<id>/memory/ 的目录路径"
+                  value={mountPath}
+                  onChange={(e) => setMountPath(e.target.value)}
+                />
+                <button
+                  className="btn"
+                  onClick={async () => {
+                    const picked = await pickDirectory('选择已有 MemFS 数据目录');
+                    if (picked) setMountPath(picked);
+                  }}
+                >
+                  <FolderOpen size={14} /> 浏览
+                </button>
+                <button className="btn btn-primary" disabled={!mountPath.trim()} onClick={handleMount}>
+                  挂载
+                </button>
+              </div>
+              {mountMsg && <div style={{ fontSize: 12.5, color: 'var(--accent)' }}>{mountMsg}</div>}
             </div>
           </div>
-        </div>
-
-        {/* 4. 挂载外部已有 MemFS 记忆目录 */}
-        <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div style={{ fontWeight: 620, fontSize: 14.5 }}>4. 数据目录与无损挂载已有 MemFS v2 记忆库</div>
-          <div style={{ fontSize: 12, color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}>
-            当前记忆仓库：{bootstrap?.memoryDir}
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <input
-              className="input"
-              placeholder="输入已有数据目录绝对路径（例如包含 memfs/<agentId>/memory/ 或 MEMORY.md 的目录）"
-              value={mountPath}
-              onChange={(e) => setMountPath(e.target.value)}
-            />
-            <button
-              className="btn"
-              onClick={async () => {
-                const picked = await pickDirectory('选择已有 MemFS 数据目录');
-                if (picked) setMountPath(picked);
-              }}
-            >
-              <FolderOpen size={14} /> 浏览
-            </button>
-            <button className="btn btn-primary" disabled={!mountPath.trim()} onClick={handleMount}>
-              无损挂载
-            </button>
-          </div>
-          {mountMsg && <div style={{ fontSize: 12.5, color: 'var(--accent)' }}>{mountMsg}</div>}
-        </div>
+        </details>
       </div>
     </div>
   );

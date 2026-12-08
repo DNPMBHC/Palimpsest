@@ -143,10 +143,14 @@ export default function ConnectionsView() {
               </div>
             )}
 
-            <div>
-              <label className="field-label">环境变量（每行 KEY=VALUE，支持使用 {'${secret:YOUR_KEY}'}）</label>
-              <textarea className="textarea" rows={3} placeholder="GITHUB_TOKEN=${secret:GITHUB_TOKEN}" value={form.envText} onChange={(e) => setForm({ ...form, envText: e.target.value })} />
-            </div>
+            <details className="advanced-disclosure">
+              <summary style={{ padding: '9px 12px', fontSize: 12.5 }}>
+                <span>高级：环境变量（支持 {'${secret:KEY}'}）</span>
+              </summary>
+              <div className="advanced-body" style={{ padding: 12 }}>
+                <textarea className="textarea" rows={3} placeholder="GITHUB_TOKEN=${secret:GITHUB_TOKEN}" value={form.envText} onChange={(e) => setForm({ ...form, envText: e.target.value })} />
+              </div>
+            </details>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="btn" onClick={() => setShowAdd(false)}>

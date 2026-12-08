@@ -34,7 +34,7 @@ export function defaultConfig() {
   const base = readJsonSafe(examplePath, null);
   if (base) return structuredClone(base);
   return {
-    version: 1,
+    version: 2,
     dataDir: './data',
     language: 'zh-CN',
     theme: 'system',
@@ -43,33 +43,29 @@ export function defaultConfig() {
     agent: {
       id: 'agent-palimpsest-default',
       name: 'Palimpsest',
-      personaTitle: '长程记忆伴侣',
       systemInstructions: '',
     },
-    providers: [
-      {
-        id: 'deepseek-official',
-        name: 'DeepSeek 官方',
-        kind: 'openai-compatible',
-        baseUrl: 'https://api.deepseek.com/v1',
+    api: {
+      protocol: 'openai',
+      baseUrl: '',
+      apiKey: '',
+      model: '',
+    },
+    advanced: {
+      dreamOverride: {
+        enabled: false,
+        protocol: 'openai',
+        baseUrl: '',
         apiKey: '',
-        models: ['deepseek-chat', 'deepseek-reasoner'],
-        defaultModel: 'deepseek-chat',
+        model: '',
       },
-      {
-        id: 'ollama-local',
-        name: 'Ollama 本机',
-        kind: 'ollama',
-        baseUrl: 'http://127.0.0.1:11434/v1',
-        apiKey: 'ollama',
-        models: ['qwen2.5:14b', 'llama3.1:8b'],
-        defaultModel: 'qwen2.5:14b',
+      embedding: {
+        enabled: false,
+        protocol: 'openai',
+        baseUrl: '',
+        apiKey: '',
+        model: '',
       },
-    ],
-    routing: {
-      chat: { providerId: 'deepseek-official', model: 'deepseek-chat' },
-      dream: { providerId: 'deepseek-official', model: 'deepseek-chat' },
-      embedding: { providerId: '', model: '', enabled: false },
     },
     memory: {
       autoPrefetch: true,
@@ -84,6 +80,46 @@ export function defaultConfig() {
       policy: 'ask',
     },
   };
+}
+
+function maskEndpoint(ep = {}) {
+  return {
+    ...ep,
+    hasApiKey: Boolean(ep.apiKey && String(ep.apiKey).trim()),
+    apiKeyMasked: ep.apiKey ? maskSecret(ep.apiKey) : '',
+    apiKey: '',
+  };
+}
+
+function mergeEndpoint(prev = {}, patch = {}) {
+  if (!patch || typeof patch !== 'object') return prev;
+  const { clearApiKey, hasApiKey, apiKeyMasked, ...clean } = patch;
+  const apiKey = clearApiKey
+    ? ''
+    : typeof clean.apiKey === 'string' && clean.apiKey.trim()
+      ? clean.apiKey.trim()
+      : prev.apiKey || '';
+  return { ...prev, ...clean, apiKey };
+}
+
+/**
+ * 兼容从 v1 (providers[] + routing) 自动无痛迁移到 v2 (极简 api + advanced)
+ */
+function migrateV1ToV2(saved, def) {
+  if (saved.api && typeof saved.api === 'object') return saved;
+  const out = { ...def, ...saved, version: 2 };
+  if (Array.isArray(saved.providers) && saved.routing?.chat?.providerId) {
+    const p = saved.providers.find((x) => x.id === saved.routing.chat.providerId);
+    if (p && p.apiKey) {
+      out.api = {
+        protocol: p.protocol || 'openai',
+        baseUrl: p.baseUrl || '',
+        apiKey: p.apiKey || '',
+        model: saved.routing.chat.model || p.defaultModel || '',
+      };
+    }
+  }
+  return out;
 }
 
 /**
@@ -108,10 +144,9 @@ export class LocalStore {
 
   _loadOrInitConfig() {
     const def = defaultConfig();
-    const saved = readJsonSafe(this.configPath, null);
-    if (!saved) {
+    const rawSaved = readJsonSafe(this.configPath, null);
+    if (!rawSaved) {
       const cfg = { ...def, onboarded: false };
-      // 如果 dataDir 下已经存在 memfs 目录（例如挂载了已有数据），自动识别 agentId 并标记 onboarded
       const detected = this._detectExistingMemfs(this.rootDataDir);
       if (detected) {
         cfg.agent.id = detected.agentId;
@@ -121,25 +156,23 @@ export class LocalStore {
       writeJsonAtomic(this.configPath, cfg);
       return cfg;
     }
+    const saved = migrateV1ToV2(rawSaved, def);
     return {
       ...def,
       ...saved,
+      version: 2,
       agent: { ...def.agent, ...(saved.agent || {}) },
-      routing: {
-        chat: { ...def.routing.chat, ...(saved.routing?.chat || {}) },
-        dream: { ...def.routing.dream, ...(saved.routing?.dream || {}) },
-        embedding: { ...def.routing.embedding, ...(saved.routing?.embedding || {}) },
+      api: { ...def.api, ...(saved.api || {}) },
+      advanced: {
+        dreamOverride: { ...def.advanced.dreamOverride, ...(saved.advanced?.dreamOverride || {}) },
+        embedding: { ...def.advanced.embedding, ...(saved.advanced?.embedding || {}) },
       },
       memory: { ...def.memory, ...(saved.memory || {}) },
       approval: { ...def.approval, ...(saved.approval || {}) },
-      providers: Array.isArray(saved.providers) && saved.providers.length ? saved.providers : def.providers,
     };
   }
 
   _detectExistingMemfs(baseDir) {
-    // 支持两种外部挂载结构：
-    // 1) <baseDir>/memfs/<agentId>/memory
-    // 2) <baseDir>/memory (直接指向单个 agent 目录或 memory 目录本身)
     const memfsRoot = path.join(baseDir, 'memfs');
     if (fs.existsSync(memfsRoot)) {
       const entries = fs.readdirSync(memfsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
@@ -205,13 +238,14 @@ export class LocalStore {
 
   getConfig({ maskSecrets = false } = {}) {
     const copy = structuredClone(this.config);
-    if (maskSecrets && Array.isArray(copy.providers)) {
-      copy.providers = copy.providers.map((p) => ({
-        ...p,
-        hasApiKey: Boolean(p.apiKey && p.apiKey.trim()),
-        apiKeyMasked: p.apiKey ? maskSecret(p.apiKey) : '',
-        apiKey: '',
-      }));
+    if (maskSecrets) {
+      copy.api = maskEndpoint(copy.api);
+      if (copy.advanced?.dreamOverride) {
+        copy.advanced.dreamOverride = maskEndpoint(copy.advanced.dreamOverride);
+      }
+      if (copy.advanced?.embedding) {
+        copy.advanced.embedding = maskEndpoint(copy.advanced.embedding);
+      }
     }
     return copy;
   }
@@ -221,28 +255,22 @@ export class LocalStore {
     const next = {
       ...prev,
       ...patch,
+      version: 2,
       agent: patch.agent ? { ...prev.agent, ...patch.agent } : prev.agent,
-      routing: patch.routing
+      api: patch.api ? mergeEndpoint(prev.api, patch.api) : prev.api,
+      advanced: patch.advanced
         ? {
-            chat: { ...prev.routing.chat, ...(patch.routing.chat || {}) },
-            dream: { ...prev.routing.dream, ...(patch.routing.dream || {}) },
-            embedding: { ...prev.routing.embedding, ...(patch.routing.embedding || {}) },
+            dreamOverride: patch.advanced.dreamOverride
+              ? mergeEndpoint(prev.advanced?.dreamOverride, patch.advanced.dreamOverride)
+              : prev.advanced?.dreamOverride,
+            embedding: patch.advanced.embedding
+              ? mergeEndpoint(prev.advanced?.embedding, patch.advanced.embedding)
+              : prev.advanced?.embedding,
           }
-        : prev.routing,
+        : prev.advanced,
       memory: patch.memory ? { ...prev.memory, ...patch.memory } : prev.memory,
       approval: patch.approval ? { ...prev.approval, ...patch.approval } : prev.approval,
     };
-
-    if (Array.isArray(patch.providers)) {
-      const oldMap = new Map((prev.providers || []).map((p) => [p.id, p]));
-      next.providers = patch.providers.map((p) => {
-        const old = oldMap.get(p.id);
-        // 若前端提交空 apiKey 且未显式清除，保留原有 apiKey
-        const apiKey = p.clearApiKey ? '' : p.apiKey && p.apiKey.trim() ? p.apiKey.trim() : old?.apiKey || '';
-        const { clearApiKey, hasApiKey, apiKeyMasked, ...clean } = p;
-        return { ...clean, apiKey };
-      });
-    }
 
     this.config = next;
     writeJsonAtomic(this.configPath, this.config, { mode: 0o600 });
@@ -421,7 +449,7 @@ export class LocalStore {
     return messages.slice(-limit);
   }
 
-  // ===== 历史归档只读浏览（无缝兼容 letta-local/data/archives/*.json） =====
+  // ===== 历史归档只读浏览（无缝兼容 archives/*.json 与 imported/*.jsonl） =====
 
   _resolveArchivesDirs() {
     const dirs = [
@@ -495,8 +523,6 @@ export class LocalStore {
     const parsed = this._parseArchiveFile(hit.fullPath) || { messages: [] };
     return { ...hit, messages: parsed.messages };
   }
-
-  // ===== MCP / Schedules / Skill Prefs =====
 
   loadMcpServers() {
     return readJsonSafe(this.mcpConfigPath, {});

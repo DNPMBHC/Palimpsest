@@ -6,7 +6,7 @@
 
 **100% 本地优先、记忆优先的开源 AI 伴侣与长程学习智能体框架**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 [![Node.js >= 22.13](https://img.shields.io/badge/Node.js-%3E%3D22.13-339933.svg)](https://nodejs.org)
 [![macOS Desktop + Web](https://img.shields.io/badge/Platform-macOS%20Electron%20%7C%20Web-7c66f5.svg)](#快速上手)
 
@@ -91,4 +91,4 @@ npm run audit:security
 
 ## 开源协议
 
-基于 [MIT](./LICENSE) 协议开源。第三方开源库与研究参考声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+基于 [GNU GPL v3.0](./LICENSE) 强传染性开源协议发布。第三方开源库与研究参考声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。

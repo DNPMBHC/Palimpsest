@@ -26,12 +26,13 @@ export async function dispatchRpc(service, method, params = {}) {
       return service.store.deleteConversation(params.id);
     case 'chat:getEvents':
       return service.store.readConversationEvents(params.convId);
+    case 'chat:getStats':
+      return service.agentLoop.getSessionStats(params.convId);
     case 'chat:send':
-      // 异步不阻塞 RPC 返回（事件通过 SSE / IPC 实时推送），但若传入 awaitResult 则等待
       if (params.awaitResult) {
-        return service.agentLoop.sendMessage({ convId: params.convId, content: params.content });
+        return service.agentLoop.sendMessage({ convId: params.convId, content: params.content, references: params.references || [] });
       }
-      service.agentLoop.sendMessage({ convId: params.convId, content: params.content }).catch((err) => {
+      service.agentLoop.sendMessage({ convId: params.convId, content: params.content, references: params.references || [] }).catch((err) => {
         service.emit({ type: 'turn_error', convId: params.convId, error: err.message });
       });
       return { accepted: true, convId: params.convId };
@@ -107,11 +108,9 @@ export async function dispatchRpc(service, method, params = {}) {
     case 'dream:reject':
       return service.dreamEngine.rejectDream(params.runId);
 
-    // ===== 多模型 Providers =====
-    case 'providers:discoverLocal':
-      return service.providers.discoverLocalProviders();
+    // ===== 通用三协议连通性与测速 =====
     case 'providers:test':
-      return service.providers.testProvider(params || {});
+      return service.providers.testConnection(params || {});
 
     // ===== MCP 连接管理与在线调试 =====
     case 'mcp:list':
