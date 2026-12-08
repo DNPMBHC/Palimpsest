@@ -165,16 +165,10 @@ test('DSH Host 产物 (lib/index.js): 冻结前缀、7 个工具、双通道 RPC
     const dynCtx = harness.contexts[0].text({ session: { id: 'sess-1' } });
     assert.ok(dynCtx.includes('SQLite FTS5 trigram'), '动态上下文应包含三路混合预取与双时态事实');
 
-    // 验证 1) carrier-neutral RPC 拦截器通道（Electron Desktop & Web，符合 DSH ENDPOINT_SEGMENT_PATTERN）
-    const rpc = harness.getRpcInterceptor();
-    assert.ok(rpc && rpc.channel === '/api');
-    assert.equal(rpc.matcher('palimpsest/invoke'), true);
-    assert.equal(rpc.matcher('other/method'), false);
-    const rpcRes = await rpc.handler('palimpsest/invoke', { method: 'status', params: {} });
-    assert.equal(rpcRes.ok, true);
-    assert.ok(rpcRes.value.filesCount >= 3);
+    // 验证未抢占 DSH 核心的共享 /api interceptor（绝不与 apiGateway 冲突）
+    assert.equal(harness.getRpcInterceptor(), null, '不得占用 /api 共享 RPC 拦截器');
 
-    // 验证 2) HTTP Fetch 通道 (/api/palimpsest/rpc)
+    // 验证精确 Fetch 通道 (/api/palimpsest/rpc)
     const route = harness.getFetchRoute();
     assert.ok(route && route.path === '/api/palimpsest/rpc');
     const httpRes = await route.fetch(

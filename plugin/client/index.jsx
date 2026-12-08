@@ -1,6 +1,5 @@
 import React from 'react';
 import MemoryCenter from './MemoryCenter.jsx';
-import { bindConnection } from './rpc.js';
 import cssText from './styles.css?raw';
 
 const PANEL_ID = 'palimpsest-memory';
@@ -41,15 +40,10 @@ function PalimpsestNavIcon() {
 }
 
 export const name = 'palimpsest-ui';
-export const inject = ['slots', 'locale', 'connection'];
+export const inject = ['slots', 'locale'];
 
 export function apply(ctx) {
-  // 1. 绑定 DSH 传输无关 RPC 连接（自动适配 Electron 桌面端 IPC 与 Web HTTP）
-  if (ctx.connection) {
-    ctx.effect(() => bindConnection(ctx.connection), 'palimpsest: connection');
-  }
-
-  // 2. 注册中英文词典
+  // 1. 注册中英文词典
   let t = (key) => LOCALE_DICTIONARIES.zh[key] || key;
   if (ctx.locale && typeof ctx.locale.register === 'function') {
     ctx.effect(() => ctx.locale.register(LOCALE_NS, LOCALE_DICTIONARIES), 'palimpsest: locale');
@@ -58,7 +52,7 @@ export function apply(ctx) {
     }
   }
 
-  // 3. 挂载中性作用域样式，插件停用或热重载时自动移除
+  // 2. 挂载中性作用域样式，插件停用或热重载时自动移除
   ctx.effect(() => {
     if (typeof document === 'undefined') return () => {};
     const style = document.createElement('style');
@@ -68,7 +62,7 @@ export function apply(ctx) {
     return () => style.remove();
   }, 'palimpsest: styles');
 
-  // 4. 向 DSH 主面板与侧边栏插槽注册「记忆中心」（原生跟随展开/收起与红绿灯避让）
+  // 3. 向 DSH 主面板与侧边栏插槽注册「记忆中心」（原生跟随展开/收起与红绿灯避让）
   ctx.effect(() => {
     const slotBase = ctx.locale ? { locale: LOCALE_NS } : {};
 

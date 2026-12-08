@@ -617,67 +617,34 @@ export function apply(ctx, config = {}) {
     }, 'palimpsest: tools');
   });
 
-  // 4. 向 DSH Connection 同时注册：
-  //    (a) 传输无关 RPC 拦截器 (/api -> palimpsest/*)，同时打通 Desktop Electron IPC 与 Web HTTP
-  //    (b) 受鉴权保护的 HTTP Fetch 端点 (/api/palimpsest/rpc)，便于浏览器直接请求与独立调试
+  // 4. 向 DSH Connection 注册受鉴权保护的精确 Fetch 路由 /api/palimpsest/rpc
+  //    注意：不调用 rpc.intercept('/api')，避免与 DSH 核心 apiGateway 的共享拦截器冲突
   ctx.inject(['connection'], (scope) => {
-    const disposers = [];
-
-    if (typeof scope.connection?.rpc?.intercept === 'function') {
-      scope.effect(() => {
-        const disposeRpc = scope.connection.rpc.intercept(
-          '/api',
-          (endpoint) => endpoint === 'palimpsest/invoke',
-          async (_endpoint, payload) => {
+    if (typeof scope.connection?.fetch?.register !== 'function') return;
+    scope.effect(
+      () =>
+        scope.connection.fetch.register({
+          path: '/api/palimpsest/rpc',
+          methods: ['POST'],
+          requestBody: 'buffered',
+          fetch: async (request) => {
             try {
               await readyPromise;
-              const method = payload?.method;
-              const params = payload?.params || {};
-              const value = await runtime.handleRpc(method, params);
-              return { ok: true, value };
+              const body = await request.json().catch(() => ({}));
+              const result = await runtime.handleRpc(body.method, body.params || {});
+              return new Response(JSON.stringify({ ok: true, result }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+              });
             } catch (err) {
-              return {
-                ok: false,
-                error: {
-                  code: 'palimpsest/error',
-                  message: err?.message || String(err),
-                  details: {},
-                },
-              };
+              return new Response(JSON.stringify({ ok: false, error: err?.message || String(err) }), {
+                status: 400,
+                headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+              });
             }
-          }
-        );
-        disposers.push(disposeRpc);
-        return () => disposeRpc?.();
-      }, 'palimpsest: rpc intercept');
-    }
-
-    if (typeof scope.connection?.fetch?.register === 'function') {
-      scope.effect(
-        () =>
-          scope.connection.fetch.register({
-            path: '/api/palimpsest/rpc',
-            methods: ['POST'],
-            requestBody: 'buffered',
-            fetch: async (request) => {
-              try {
-                await readyPromise;
-                const body = await request.json().catch(() => ({}));
-                const result = await runtime.handleRpc(body.method, body.params || {});
-                return new Response(JSON.stringify({ ok: true, result }), {
-                  status: 200,
-                  headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
-                });
-              } catch (err) {
-                return new Response(JSON.stringify({ ok: false, error: err?.message || String(err) }), {
-                  status: 400,
-                  headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
-                });
-              }
-            },
-          }),
-        'palimpsest: /api/palimpsest/rpc'
-      );
-    }
+          },
+        }),
+      'palimpsest: /api/palimpsest/rpc'
+    );
   });
 }

@@ -10,8 +10,7 @@ DeepSeek Harness Host (Node 24 / Cordis)
 │   ├── ctx.systemPrompt.section('palimpsest:core-memory')   # 冻结核心记忆 + 外部索引树（锁定 Prefix Cache）
 │   ├── ctx.on('session/event') -> ctx.systemPrompt.context  # 每轮用户消息自动三路混合预取 + 双时态事实
 │   ├── ctx.tools.register(...)                              # 7 个原生记忆工具（支持 Native / PTC / 并行只读）
-│   ├── ctx.connection.rpc.intercept('/api', 'palimpsest/invoke')  # Desktop IPC & Web 通用传输无关 RPC
-│   └── ctx.connection.fetch.register('/api/palimpsest/rpc')       # 受鉴权保护的 HTTP Fetch 通道
+│   └── ctx.connection.fetch.register('/api/palimpsest/rpc') # 受鉴权保护的精确 Fetch 通道（绝不占用 /api 共享拦截器）
 │
 DeepSeek Harness Client (Browser / Electron Renderer)
 └── lib/client.js <-- plugin/client/* (window.__ModuleLoader__.load, 仅共享 react)
