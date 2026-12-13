@@ -3,9 +3,23 @@ import { palimpsestRpc } from './rpc.js';
 const listeners = new Set();
 const sessionMap = new Map();
 const heroSessions = new Set();
+const sessionPollers = new Map(); // sid -> { refs: number, timer: any }
 let bodiesSnapshot = { defaultMode: 'body', defaultBodyId: 'default', defaultMergePolicy: 'auto', bodies: [] };
 let activeCenterBodyId = '';
 let bodiesLoaded = false;
+
+function sessionStateChanged(prev, next) {
+  if (!prev || !next) return prev !== next;
+  return (
+    prev.mode !== next.mode ||
+    prev.locked !== next.locked ||
+    prev.bodyId !== next.bodyId ||
+    prev.bodyName !== next.bodyName ||
+    prev.lastRecall?.at !== next.lastRecall?.at ||
+    prev.lastRecall?.hitsCount !== next.lastRecall?.hitsCount ||
+    prev.lastRecall?.factsCount !== next.lastRecall?.factsCount
+  );
+}
 
 function notify() {
   for (const fn of listeners) {
@@ -52,8 +66,8 @@ export function getCachedSessionState(sessionId) {
   return sessionMap.get(String(sessionId || '__default__')) || null;
 }
 
-export async function refreshBodies() {
-  const data = await palimpsestRpc('bodies:list');
+export async function refreshBodies({ signal } = {}) {
+  const data = await palimpsestRpc('bodies:list', {}, { signal });
   bodiesSnapshot = data;
   bodiesLoaded = true;
   if (!activeCenterBodyId || !data.bodies.some((b) => b.id === activeCenterBodyId)) {
@@ -70,10 +84,42 @@ export async function ensureBodiesLoaded() {
 
 export async function refreshSessionState(sessionId) {
   const sid = String(sessionId || '__default__');
+  const prev = sessionMap.get(sid);
   const st = await palimpsestRpc('session:getState', { sessionId: sid });
   sessionMap.set(sid, st);
-  notify();
+  if (sessionStateChanged(prev, st)) {
+    notify();
+  }
   return st;
+}
+
+/**
+ * 引用计数式轻量会话状态同步（每 4s，仅页面可见且状态实际变化时触发重渲染）
+ */
+export function retainSessionSync(sessionId) {
+  if (!sessionId) return () => {};
+  const sid = String(sessionId);
+  let entry = sessionPollers.get(sid);
+  if (!entry) {
+    entry = {
+      refs: 0,
+      timer: setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        refreshSessionState(sid).catch(() => {});
+      }, 4000),
+    };
+    sessionPollers.set(sid, entry);
+  }
+  entry.refs += 1;
+  return () => {
+    const cur = sessionPollers.get(sid);
+    if (!cur) return;
+    cur.refs -= 1;
+    if (cur.refs <= 0) {
+      clearInterval(cur.timer);
+      sessionPollers.delete(sid);
+    }
+  };
 }
 
 export async function updateSessionState(sessionId, patch) {

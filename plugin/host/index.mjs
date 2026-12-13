@@ -1,3 +1,5 @@
+import { normalizeWorkModelError, isWorkModelServiceError } from '../../core/memory/work-model-errors.mjs';
+import { ImportHistoryStore, bodyStateDirectory, readLedgerAnalyses, readLedgerWindows, readArchiveAnalysis, readArchivePreviewSources, purgeImportRunCaches } from '../../core/memory/import-history.mjs';
 /**
  * Palimpsest（重卷 / 叠书）— DeepSeek Harness 原生 Cordis 宿主插件
  *
@@ -11,12 +13,24 @@
  * - 独立受鉴权保护的 Fetch 路由 /api/palimpsest/rpc（不占用 /api 共享拦截器，与 DSH apiGateway 零冲突）
  */
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { promisify } from 'node:util';
+import { ImportEvidenceStore, hashValue } from '../../core/memory/import-store.mjs';
+import { initializeImportJob, updateImportJobProgress, findResumableImportJob, getImportJobPreview } from '../../core/memory/import-progress.mjs';
+import { rollbackImportPublication } from '../../core/memory/import-publisher.mjs';
 import { MemoryBodyManager } from '../../core/memory/body-manager.mjs';
 import {
+  getDshArchivedSessionIds,
   listDshHostSessions,
   listDshWorkspaces,
   loadImportedIds,
   markImportedIds,
+  openExportArchive,
   parseUploadedExport,
   readDshHostSession,
   summarizeConversation,
@@ -24,21 +38,116 @@ import {
 } from '../../core/memory/chat-importer.mjs';
 import {
   extractMemoriesFromConversations,
+  importFromArchiveFolder,
+  inspectArchiveFolder,
   listAuditReports,
   listAvailableWorkModels,
+  resolveArchiveDirPath,
   runRootCausePersonaAudit,
 } from '../../core/memory/curator-engine.mjs';
+import { createHostDreamModelCaller } from '../../core/memory/micro-scribe.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const MAC_CHOOSE_DIR_JXA = `
+ObjC.import('AppKit');
+function run(argv) {
+  var app = $.NSApplication.sharedApplication;
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
+  var mainMenu = $.NSMenu.alloc.init;
+  mainMenu.addItem($.NSMenuItem.alloc.init);
+  var editMenu = $.NSMenu.alloc.initWithTitle('Edit');
+  var editItem = $.NSMenuItem.alloc.init;
+  editItem.submenu = editMenu;
+  mainMenu.addItem(editItem);
+  editMenu.addItemWithTitleActionKeyEquivalent('Cut', 'cut:', 'x');
+  editMenu.addItemWithTitleActionKeyEquivalent('Copy', 'copy:', 'c');
+  editMenu.addItemWithTitleActionKeyEquivalent('Paste', 'paste:', 'v');
+  editMenu.addItemWithTitleActionKeyEquivalent('Select All', 'selectAll:', 'a');
+  app.mainMenu = mainMenu;
+  var panel = $.NSOpenPanel.openPanel;
+  panel.canChooseFiles = false;
+  panel.canChooseDirectories = true;
+  panel.canCreateDirectories = true;
+  panel.allowsMultipleSelection = false;
+  panel.message = argv[0] || '选择导入对话的目标文件夹';
+  $.NSOperationQueue.mainQueue.addOperationWithBlock(function() {
+    app.activateIgnoringOtherApps(true);
+  });
+  if (panel.runModal !== $.NSModalResponseOK) return '';
+  var urls = panel.URLs;
+  if (urls.count < 1) return '';
+  return ObjC.unwrap(urls.objectAtIndex(0).path);
+}`;
+
+async function pickSystemDirectory(hostServices = {}, promptText = '选择导入对话的目标文件夹') {
+  // 1. 优先复用 DeepSeek Harness 原生 ctx.directoryPicker 能力（跨 macOS / Windows / Linux）
+  const picker = hostServices?.directoryPicker;
+  if (picker && typeof picker.capability === 'function') {
+    const cap = picker.capability();
+    if (cap?.kind === 'native' && typeof cap.pick === 'function') {
+      const controller = new AbortController();
+      const picked = await cap.pick(controller.signal);
+      return { path: picked || null, cancelled: !picked, backend: 'dsh-native' };
+    }
+  }
+
+  // 2. macOS 兜底（当宿主未挂载 directoryPicker 服务时，如独立预览模式）
+  if (process.platform === 'darwin') {
+    const { stdout } = await execFileAsync('osascript', ['-l', 'JavaScript', '-e', MAC_CHOOSE_DIR_JXA, promptText], {
+      timeout: 5 * 60 * 1000,
+    });
+    const out = String(stdout || '').replace(/[\r\n]+$/, '').trim();
+    return { path: out || null, cancelled: !out, backend: 'macos-jxa' };
+  }
+
+  throw new Error('当前环境不支持打开系统文件夹选择窗口，请直接输入文件夹路径');
+}
 
 export const name = 'palimpsest';
 export const inject = [];
 
 function resolveSessionId(ctxObj) {
   return (
+    ctxObj?.agent?.session?.id ||
     ctxObj?.agent?.sessionId ||
     ctxObj?.session?.id ||
+    ctxObj?.scope?.session?.id ||
     (typeof ctxObj?.scope === 'string' ? ctxObj.scope : null) ||
     '__default__'
   );
+}
+
+function extractRealUserText(msgOrData) {
+  if (!msgOrData) return '';
+  const source = msgOrData.source;
+  // 在 DSH 真实运行时中，系统注入消息（user-approval / runtime-context / skill-catalog / time-context 等）
+  // 也会以 role='user' / type='user/message' 出现，必须严格仅接受 source.kind === 'user' 的真实用户发言
+  if (source && typeof source === 'object' && source.kind && source.kind !== 'user') {
+    return '';
+  }
+  const blocks = msgOrData.content || [];
+  const text = Array.isArray(blocks)
+    ? blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
+    : String(blocks || '');
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes('<system-reminder>')) return '';
+  return trimmed;
+}
+
+function extractAssistantPlainText(msgOrData) {
+  if (!msgOrData) return '';
+  const message = msgOrData.message || msgOrData;
+  const blocks = message.content || [];
+  const text = Array.isArray(blocks)
+    ? blocks
+        .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+        .map((b) => b.text)
+        .join('\n')
+    : typeof blocks === 'string'
+      ? blocks
+      : '';
+  return text.trim();
 }
 
 /**
@@ -46,29 +155,491 @@ function resolveSessionId(ctxObj) {
  */
 export class PalimpsestRuntime {
   constructor(options = {}) {
-    this.manager = new MemoryBodyManager(options);
     this.hostServices = {
       llm: options.llm || null,
       agentDefaultModel: options.agentDefaultModel || null,
       sessionQuery: options.sessionQuery || null,
       sessionPersistence: options.sessionPersistence || null,
       workspaceRegistry: options.workspaceRegistry || null,
+      directoryPicker: options.directoryPicker || null,
+      logger: options.logger || null,
     };
+    this.manager = new MemoryBodyManager({
+      ...options,
+      hostServicesProvider: () => this.hostServices,
+      logger: options.logger || null,
+    });
     // 临时存放用户上传解析出来的压缩包/文件批次（供向导第 2 步筛选勾选，不落盘污染）
-    this.uploadBatches = new Map(); // batchId -> { filename, createdAt, conversations: Map<id, conv> }
-    // 异步提取/整理任务进度表
+    this.uploadBatches = new Map(); // batchId -> { filename, createdAt, archive, tempFile }
+    // 异步提取/整理任务进度表与中止控制器
     this.importJobs = new Map(); // jobId -> { id, status, stage, current, total, message, result, error, createdAt }
+    this.importHistory = new ImportHistoryStore(this.manager.stateDir);
+    this.importJobControllers = new Map(); // jobId -> AbortController
+  }
+
+  _pruneImportJobs() {
+    const now = Date.now();
+    const isActive = (j) => j?.status === 'running' || j?.status === 'paused';
+    for (const [id, j] of this.importJobs.entries()) {
+      if (!isActive(j) && now - j.createdAt > 60 * 60 * 1000) {
+        this.importJobs.delete(id);
+        this.importJobControllers.get(id)?.dispose?.();
+        this.importJobControllers.delete(id);
+      }
+    }
+    while (this.importJobs.size > 30) {
+      const oldest = this.importJobs.keys().next().value;
+      const j = this.importJobs.get(oldest);
+      if (isActive(j)) break;
+      this.importJobs.delete(oldest);
+      this.importJobControllers.get(oldest)?.dispose?.();
+      this.importJobControllers.delete(oldest);
+    }
+  }
+
+  _recordImportJob(job, force = false) {
+    if (force) job.updatedAt = Date.now();
+    this.importHistory.save({ ...job, signature: job._importState?.signature || '', sourceSignature: job.sourceSignature || job._importState?.signature || '' }, force);
+  }
+
+  _updateImportJob(job, progress) {
+    updateImportJobProgress(job, progress);
+    this._recordImportJob(job);
+  }
+
+  _updateImportJobIfCurrent(job, controller, progress) {
+    if (this.importJobControllers.get(job.id) !== controller) return;
+    this._updateImportJob(job, progress);
+  }
+
+  _captureImportFailure(job, error) {
+    const extraction = job.extraction;
+    const audit = job.audit;
+    const identity = job.identity;
+    job.failureDetails = {
+      stage: String(job.stage || ''),
+      code: String(error?.code || ''),
+      retryable: Boolean(error?.retryable),
+      failedWindowCount: Math.max(0, Number(error?.failedWindowCount) || 0),
+      ...(extraction ? { extraction: {
+        segmentIndex: extraction.segmentIndex || 0, totalSegments: extraction.totalSegments || 0,
+        splitPath: extraction.splitPath || '', requests: extraction.requests || 0, maxRequests: extraction.maxRequests || 0,
+        completedChars: extraction.completedChars || 0, totalChars: extraction.totalChars || 0,
+      } } : {}),
+      ...(audit ? { audit: {
+        splitPath: audit.splitPath || '', completedPages: audit.completedPages || 0,
+        requests: audit.requests || 0, maxRequests: audit.maxRequests || 0,
+      } } : {}),
+      ...(identity ? { identity: {
+        uniqueMentions: identity.uniqueMentions || 0, candidatePairs: identity.candidatePairs || 0,
+        modelRequests: identity.modelRequests || 0, pendingSources: identity.pendingSources || 0,
+      } } : {}),
+    };
+  }
+
+  async _listAnalyses() {
+    const rows = new Map(this.importHistory.list().map((row) => [row.id, { ...row }]));
+    for (const job of this.importJobs.values()) if (this.importJobControllers.has(job.id) && !this.importHistory.isTombstoned(job)) rows.set(job.id, { ...job });
+    for (const body of this.manager.config.bodies) {
+      for (const row of readLedgerAnalyses(this.manager.stateDir, body)) {
+        if (this.importHistory.isTombstoned(row)) continue;
+        const existing = [...rows.values()].find((item) => item.bodyId === row.bodyId && item.importRunId === row.importRunId);
+        if (existing) {
+          rows.set(existing.id, { ...row, ...existing, canResumeSources: row.canResumeSources, sourceWindowIds: row.sourceWindowIds,
+            modelOverride: existing.modelOverride || row.modelOverride });
+        } else rows.set(row.id, row);
+      }
+    }
+    const settings = await this.handleRpc('import:listWorkspaces');
+    const archiveDirs = new Set([settings.defaultArchiveDir, ...[...rows.values()].map((row) => row.archiveDir),
+      ...this.manager.config.bodies.map((body) => path.join(bodyStateDirectory(this.manager.stateDir, body.id), 'import-checkpoints'))].filter(Boolean));
+    for (const directory of archiveDirs) {
+      let archive;
+      try { archive = readArchiveAnalysis(directory); } catch { continue; }
+      if (!archive) continue;
+      if (this.importHistory.isTombstoned(archive)) continue;
+      const matching = [...rows.values()].filter((row) => archive.importRunId ? row.bodyId === archive.bodyId && row.importRunId === archive.importRunId : row.archiveDir === directory);
+      if (matching.length) {
+        for (const row of matching) rows.set(row.id, { ...row, archiveDir: directory,
+          archivedSegments: archive.archivedSegments, total: row.total || archive.total, archiveStatus: archive.archiveStatus });
+      } else {
+        const id = `archive-${hashValue(directory).slice(0, 24)}`;
+        rows.set(id, { ...archive, id, importKind: 'recovered', status: 'error', stage: archive.archiveStatus,
+          current: archive.archivedSegments, message: '分析成果已存档，可继续整理' });
+      }
+    }
+    for (const row of rows.values()) {
+      if (!this.importJobControllers.has(row.id) && ['running', 'paused'].includes(row.status)) {
+        row.status = 'error'; row.message = '上次分析已中断，原文与完成的窗口成果保留，可继续处理';
+      }
+      const previous = this.importHistory.get(row.id);
+      const changed = !previous || ['archiveDir', 'status', 'updatedAt', 'archivedSegments', 'total', 'canResumeSources'].some((field) => previous[field] !== row[field])
+        || JSON.stringify(previous.sourceWindowIds || []) !== JSON.stringify(row.sourceWindowIds || [])
+        || JSON.stringify(previous.modelOverride || null) !== JSON.stringify(row.modelOverride || null);
+      if (changed) this.importHistory.save(row, true);
+    }
+    const latest = [...rows.values()].sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0));
+    const analyses = new Map();
+    for (const row of latest) {
+      const key = row.importRunId ? JSON.stringify([row.bodyId, row.importRunId]) : row.id;
+      const other = analyses.get(key);
+      if (!other || (this.importJobControllers.has(row.id) && !this.importJobControllers.has(other.id))) analyses.set(key, row);
+    }
+    return [...analyses.values()].slice(0, 50);
+  }
+
+  async _cancelImportJob(jobId) {
+    const id = String(jobId || '');
+    const job = this.importJobs.get(id);
+    if (!job) throw new Error('未找到对应的导入任务');
+    const controller = this.importJobControllers.get(id);
+    if (!controller) {
+      if (['running', 'paused'].includes(job.status)) {
+        job.status = 'cancelled';
+        job.stage = 'cancelled';
+        job.paused = false;
+        job.pauseRequested = false;
+        job.message = '任务已结束，可从已存档成果继续处理';
+        this._recordImportJob(job, true);
+      }
+      return job;
+    }
+    if (!controller.signal.aborted) controller.abort();
+    const completion = controller.completion;
+    if (completion) {
+      let timeout;
+      await Promise.race([completion, new Promise((resolve) => {
+        timeout = setTimeout(resolve, this.cancelGraceMs ?? 15000);
+      })]);
+      clearTimeout(timeout);
+    }
+    if (this.importJobControllers.get(id) === controller) {
+      this.importJobControllers.delete(id);
+      controller.dispose?.();
+      job.status = 'cancelled';
+      job.stage = 'cancelled';
+      job.paused = false;
+      job.pauseRequested = false;
+      job.stalled = false;
+      job.message = job.archivedSegments > 0
+        ? `已取消任务（已完成并实时存档的 ${job.archivedSegments} 段成果已保留，可随时恢复）`
+        : '任务已取消，可继续处理或删除记录';
+      this._recordImportJob(job, true);
+    }
+    return job;
+  }
+
+  async _deleteAnalysis(params = {}) {
+    const ids = Array.isArray(params.analysisIds) ? params.analysisIds.map(String) : [String(params.analysisId || '')];
+    const keys = [...new Set(ids.filter(Boolean))];
+    if (!keys.length) throw new Error('请选择要删除的分析记录');
+    const entries = keys.map((id) => {
+      const row = this.importHistory.get(id) || this.importJobs.get(id);
+      if (!row || this.importHistory.isTombstoned(row)) {
+        const error = new Error('未找到该分析记录，可能已删除或需要刷新列表');
+        error.code = 'IMPORT_ANALYSIS_NOT_FOUND';
+        throw error;
+      }
+      const related = [...this.importJobs.values()].filter((job) => job.id === row.id || job.originAnalysisId === row.id
+        || (row.importRunId && job.importRunId === row.importRunId) || (row.archiveDir && job.archiveDir === row.archiveDir));
+      return { id, row, related };
+    });
+    const active = entries.flatMap(({ related }) => related).filter((job) =>
+      ['running', 'paused'].includes(job.status) || this.importJobControllers.has(job.id));
+    if (active.length && !params.force) {
+      const error = new Error('分析任务仍在运行或暂停中，请选择取消并删除');
+      error.code = 'IMPORT_ANALYSIS_ACTIVE';
+      throw error;
+    }
+    if (params.force) {
+      for (const job of active) await this._cancelImportJob(job.id);
+    }
+
+    const deleted = [];
+    for (const { id, row, related } of entries) {
+      for (const job of related) {
+        this.importJobs.delete(job.id);
+        this.importJobControllers.get(job.id)?.dispose?.();
+        this.importJobControllers.delete(job.id);
+        if (job.id !== id) this.importHistory.tombstone(job, 'user-deleted');
+      }
+      this.importHistory.tombstone(row, 'user-deleted');
+      let purged = null;
+      if (params.purge === true) purged = purgeImportRunCaches(this.manager.stateDir, row);
+      deleted.push({ analysisId: id, importRunId: row.importRunId || '', purged });
+    }
+    return { deleted: true, count: deleted.length, analyses: deleted, preservedSources: true, preservedPublishedMemory: true };
+  }
+
+  async _openAnalysis(id) {
+    const active = this.importJobs.get(String(id));
+    if (active && this.importJobControllers.has(active.id)) return active;
+    await this._listAnalyses();
+    const row = this.importHistory.get(id);
+    if (!row) { const error = new Error('未找到该分析记录，请刷新最近分析列表'); error.code = 'IMPORT_JOB_NOT_FOUND'; throw error; }
+    const job = { ...row, status: row.status === 'done' ? 'done' : 'error', result: row.result || null,
+      message: row.status === 'done' ? row.message || '该次分析已完成' : `已找回上次分析：${row.archivedSegments || 0}/${row.sourceWindowIds?.length || row.total || 0} 个窗口已有成果，可继续处理` };
+    if (job.status === 'error' && job.error) {
+      const failure = normalizeWorkModelError(new Error(job.error));
+      if (isWorkModelServiceError(failure)) { job.error = failure.message; job.errorCode = failure.code; }
+    }
+    initializeImportJob(job, row.signature || '');
+    const windows = readLedgerWindows(this.manager.stateDir, row.bodyId, row.importRunId);
+    const sources = windows.length ? windows.slice(-32) : readArchivePreviewSources(row.archiveDir, row.sourceWindowIds);
+    if (sources.length) {
+      updateImportJobProgress(job, { sourceDocuments: sources, documentState: 'complete' });
+      job.currentDocuments = [...job._importState.documents.values()].slice(-8);
+      job.currentDocumentId = job.currentDocuments.at(-1)?.id || '';
+    }
+    this.importJobs.set(job.id, job);
+    return job;
+  }
+
+  async _continueAnalysis(params) {
+    const row = await this._openAnalysis(params.analysisId);
+    const current = this.importJobs.get(row.id), currentController = this.importJobControllers.get(row.id);
+    if (currentController) {
+      if (current.status === 'paused') currentController.resume();
+      if (params.wait && currentController.completion) await currentController.completion;
+      return current;
+    }
+    if (row.status === 'done') return row;
+    const modelOverride = Object.hasOwn(params, 'modelOverride') ? params.modelOverride : row.modelOverride || null;
+    const windows = readLedgerWindows(this.manager.stateDir, row.bodyId, row.importRunId);
+    if (!windows.length) {
+      if (row.sourceWindowIds?.length) throw new Error('该次分析的部分原文无法读取，请选择原始聊天文件补齐；已完成成果仍保留');
+      if (!row.archiveDir) throw new Error('该记录缺少原文与存档，请重新选择原始聊天文件');
+      return this.handleRpc('import:commitArchive', { bodyId: params.bodyId || row.bodyId, archiveDir: row.archiveDir, modelOverride, wait: params.wait });
+    }
+    const inst = await this.resolveBody(params.bodyId || row.bodyId);
+    if (!inst) throw new Error('请先选择一个可用的记忆体');
+    const sourceSignature = row.sourceSignature || row.signature || hashValue(['recovered', inst.meta.id, row.importRunId, modelOverride]);
+    const analysisGeneration = row.analysisGeneration || this.importHistory.analysisGeneration(sourceSignature, row.archiveDir || '');
+    const signature = analysisGeneration ? hashValue([sourceSignature, analysisGeneration]) : sourceSignature;
+    const existing = findResumableImportJob(this.importJobs, this.importJobControllers, signature);
+    if (existing) { if (params.wait) await this.importJobControllers.get(existing.id)?.completion; return existing; }
+    const job = { id: `job-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`, bodyId: inst.meta.id, bodyName: inst.meta.name,
+      importKind: 'recovered', originAnalysisId: row.id, importRunId: row.importRunId, sourceName: row.sourceName,
+      modelOverride, archiveDir: row.archiveDir || '', archivedSegments: row.archivedSegments || 0,
+      sourceSignature, analysisGeneration,
+      status: 'running', stage: 'recovering', current: 0, total: windows.length + 3,
+      message: '正在从保存的原文窗口恢复，已完成的分析成果将自动复用…', result: null, createdAt: Date.now() };
+    initializeImportJob(job, signature);
+    const ctrl = this._createJobController(job);
+    this.importJobs.set(job.id, job); this.importJobControllers.set(job.id, ctrl); this._recordImportJob(job, true);
+    ctrl.completion = (async () => {
+      try {
+        const result = await extractMemoriesFromConversations({ hostServices: this.hostServices, bodyInstance: inst,
+          preloadedWindows: windows, modelOverride, resumeRunId: row.importRunId, analysisGeneration, archiveDir: row.archiveDir || '', checkpointDir: path.join(inst.stateDir, 'import-checkpoints'),
+          pauseController: ctrl.pauseController, signal: ctrl.signal, onProgress: (progress) => this._updateImportJobIfCurrent(job, ctrl, progress),
+          addFeedback: (feedback) => this.manager.addFeedback(inst.meta.id, feedback).catch(() => {}),
+          onDelta: (delta) => { this.manager.broadcastDelta(inst.meta.id, delta); this.manager.recordActivity(inst.meta.id, { paths: delta.paths || [], kind: 'write' }); } });
+        if (this.importJobControllers.get(job.id) !== ctrl) return;
+        job.status = 'done'; job.result = result;
+        this._updateImportJobIfCurrent(job, ctrl, { stage: 'done', current: job.total, message: '已恢复并完成分析' });
+      } catch (error) {
+        if (this.importJobControllers.get(job.id) !== ctrl) return;
+        job.status = ctrl.signal.aborted ? 'cancelled' : 'error'; job.error = error.message || String(error); job.errorCode = error.code || '';
+        this._captureImportFailure(job, error);
+        this._updateImportJobIfCurrent(job, ctrl, { stage: job.status, message: job.error });
+      } finally {
+        if (this.importJobControllers.get(job.id) === ctrl) {
+          job.paused = false; job.pauseRequested = false;
+          ctrl.dispose();
+          this.importJobControllers.delete(job.id); this._recordImportJob(job, true);
+        }
+      }
+    })();
+    if (params.wait) await ctrl.completion;
+    return job;
+  }
+
+  _createJobController(job) {
+    const runtime = this;
+    const abortController = new AbortController();
+    let paused = false;
+    let watchdogTimer = null;
+    const waiters = [];
+    const wakeAll = () => {
+      while (waiters.length > 0) {
+        const fn = waiters.shift();
+        try {
+          fn();
+        } catch {
+          // ignore
+        }
+      }
+    };
+    const pauseController = {
+      isPaused: () => paused,
+      onFullyPaused: () => {
+        if (paused && !abortController.signal.aborted && job.status === 'running') {
+          job.status = 'paused';
+          job.paused = true;
+          job.pauseRequested = false;
+          job.updatedAt = Date.now();
+          job.lastProgressAt = job.updatedAt;
+          job.message = `已暂停分析（已完成 ${job.archivedSegments || job.current || 0} 段并实时存档，可随时继续或直接导入已存档进度）`;
+          runtime._recordImportJob(job, true);
+        }
+      },
+      waitUntilResumed: (sig) => {
+        if (!paused || sig?.aborted || abortController.signal.aborted) return Promise.resolve();
+        return new Promise((resolve) => {
+          const onDone = () => {
+            sig?.removeEventListener?.('abort', onDone);
+            resolve();
+          };
+          waiters.push(onDone);
+          sig?.addEventListener?.('abort', onDone, { once: true });
+        });
+      },
+    };
+    job.lastProgressAt ||= job.createdAt || Date.now();
+    const controller = {
+      signal: abortController.signal,
+      pauseController,
+      completion: null,
+      dispose() {
+        if (watchdogTimer !== null) clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      },
+      checkWatchdog(now = Date.now()) {
+        if (job.status !== 'running' || abortController.signal.aborted) return;
+        const inactiveFor = now - (job.lastProgressAt || job.createdAt || now);
+        if (inactiveFor >= 10 * 60 * 1000) {
+          job.status = 'error';
+          job.stage = 'error';
+          job.stalled = false;
+          job.errorCode = 'IMPORT_JOB_STALLED';
+          job.error = '任务连续 10 分钟没有进展，已自动中止。已完成成果保留，可继续处理。';
+          job.message = job.error;
+          job.updatedAt = now;
+          abortController.abort();
+          wakeAll();
+          if (runtime.importJobControllers.get(job.id) === controller) runtime.importJobControllers.delete(job.id);
+          controller.dispose();
+          runtime._recordImportJob(job, true);
+          return;
+        }
+        if (inactiveFor >= 4 * 60 * 1000 && !job.stalled) {
+          job.stalled = true;
+          job.stalledAt = now;
+          job.updatedAt = now;
+          runtime._recordImportJob(job, true);
+        }
+      },
+      pause() {
+        if (abortController.signal.aborted) return;
+        paused = true;
+        job.pauseRequested = true;
+        job.message = '正在完成当前处理步骤并保留成果，完成后将自动暂停…';
+      },
+      resume() {
+        if (abortController.signal.aborted) return;
+        paused = false;
+        job.paused = false;
+        job.pauseRequested = false;
+        job.lastProgressAt = Date.now();
+        job.stalled = false;
+        delete job.stalledAt;
+        if (job.status === 'paused') job.status = 'running';
+        job.message = '已恢复分析，正在继续当前处理阶段…';
+        wakeAll();
+      },
+      abort() {
+        paused = false;
+        job.paused = false;
+        job.pauseRequested = false;
+        abortController.abort();
+        wakeAll();
+      },
+    };
+    watchdogTimer = setInterval(() => controller.checkWatchdog(), 15000);
+    watchdogTimer.unref?.();
+    return controller;
+  }
+
+  _disposeBatch(batch) {
+    if (!batch) return;
+    try {
+      batch.archive?.close?.();
+    } catch {
+      // ignore
+    }
+    if (batch.tempFile) {
+      try {
+        fs.rmSync(batch.tempFile, { force: true });
+      } catch {
+        // ignore
+      }
+    }
   }
 
   _pruneUploadBatches() {
     const now = Date.now();
     for (const [id, b] of this.uploadBatches.entries()) {
-      if (now - b.createdAt > 60 * 60 * 1000) this.uploadBatches.delete(id);
+      if (now - b.createdAt > 60 * 60 * 1000) {
+        this._disposeBatch(b);
+        this.uploadBatches.delete(id);
+      }
     }
     while (this.uploadBatches.size > 6) {
       const oldest = this.uploadBatches.keys().next().value;
+      const b = this.uploadBatches.get(oldest);
+      this._disposeBatch(b);
       this.uploadBatches.delete(oldest);
     }
+  }
+
+  async registerArchiveFile(filePath, { filename = '', bodyId = '', isTempFile = false } = {}) {
+    this._pruneUploadBatches();
+    const displayName = String(filename || path.basename(filePath || 'export.zip'));
+    let archive;
+    try {
+      archive = openExportArchive(filePath, displayName);
+    } catch (err) {
+      if (isTempFile) {
+        try {
+          fs.rmSync(filePath, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+      throw err;
+    }
+
+    if (archive.totalCount === 0) {
+      archive.close();
+      if (isTempFile) {
+        try {
+          fs.rmSync(filePath, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+      throw new Error('未能从该文件中解析出有效对话，请确认是否为 DeepSeek / ChatGPT 导出的压缩包、JSON 或文本聊天记录');
+    }
+
+    const batchId = `batch-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+    this.uploadBatches.set(batchId, {
+      filename: displayName,
+      format: archive.format,
+      createdAt: Date.now(),
+      archive,
+      tempFile: isTempFile ? filePath : null,
+    });
+
+    const targetBodyId = bodyId || this.manager.config.defaultBodyId;
+    const inst = this.manager.config.bodies.length > 0 ? await this.resolveBody(targetBodyId) : null;
+    const importedSet = inst ? loadImportedIds(this.manager._importedFile(inst)) : new Set();
+    return {
+      batchId,
+      filename: displayName,
+      format: archive.format,
+      totalCount: archive.totalCount,
+      conversations: archive.listSummaries(importedSet),
+    };
   }
 
   async init() {
@@ -77,6 +648,19 @@ export class PalimpsestRuntime {
   }
 
   close() {
+    for (const ctrl of this.importJobControllers.values()) {
+      try {
+        ctrl.abort();
+        ctrl.dispose?.();
+      } catch {
+        // ignore
+      }
+    }
+    this.importJobControllers.clear();
+    for (const b of this.uploadBatches.values()) {
+      this._disposeBatch(b);
+    }
+    this.uploadBatches.clear();
     this.manager.close();
   }
 
@@ -92,8 +676,12 @@ export class PalimpsestRuntime {
     return this.manager.getDynamicContextForSession(sessionId);
   }
 
-  async prefetchForUserMessage(sessionId, userText) {
-    return this.manager.onUserMessage(sessionId, userText);
+  async prefetchForUserMessage(sessionId, userText, opts = {}) {
+    return this.manager.onUserMessage(sessionId, userText, opts);
+  }
+
+  async onAssistantMessage(sessionId, assistantText, opts = {}) {
+    return this.manager.onAssistantMessage(sessionId, assistantText, opts);
   }
 
   async resolveBody(bodyIdOrSession, { bySession = false } = {}) {
@@ -254,20 +842,42 @@ export class PalimpsestRuntime {
         return inst.facts.extractHeuristicFactsFromRepo(inst.repo);
       }
 
-      // --- L4 梦境整理（默认 auto 自动合并入仓） ---
+      // --- L3 未完挂念（蔡格尼克 Open Loops） & 潜意识微沉淀 ---
+      case 'openLoops:list': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.facts.listOpenLoops({ status: params.status || 'open', limit: params.limit || 20 });
+      }
+      case 'openLoops:upsert': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.facts.upsertOpenLoop(params || {});
+      }
+      case 'openLoops:close': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.facts.closeOpenLoop(params.id || params.topic, params.status || 'closed');
+      }
+      case 'scribe:run': {
+        return this.manager.triggerMicroScribe(params.sessionId, {
+          modelOverride: params.modelOverride || null,
+        });
+      }
+
+      // --- L4 梦境整理（默认 auto 自动合并入仓，自动接入宿主 LLM） ---
       case 'dream:list': {
         const inst = await this.resolveBody(bodyId);
         return inst.dream.listRuns();
       }
       case 'dream:run': {
         const inst = await this.resolveBody(bodyId);
+        const callDreamModel = params.forceLintOnly
+          ? null
+          : await createHostDreamModelCaller(this.hostServices, { modelOverride: params.modelOverride || null });
         return inst.repo.withWriteLock(() =>
           inst.dream.runDream({
             trigger: params.forceLintOnly ? 'lint_only' : 'manual',
             mergePolicy: params.mergePolicy || this.manager.config.defaultMergePolicy || 'auto',
             focusPrompt: params.focusPrompt || '',
             recentTranscripts: inst.transcripts,
-            callDreamModel: null,
+            callDreamModel,
           })
         );
       }
@@ -300,17 +910,54 @@ export class PalimpsestRuntime {
 
         const batchId = `batch-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
         const convMap = new Map(conversations.map((c) => [c.id, c]));
-        this.uploadBatches.set(batchId, { filename, createdAt: Date.now(), conversations: convMap });
+        const archive = {
+          filename,
+          format: 'memory',
+          totalCount: conversations.length,
+          listSummaries: (importedSet) => conversations.map((c) => summarizeConversation(c, importedSet)),
+          loadConversation: (cid) => convMap.get(String(cid)) || null,
+          close: () => convMap.clear(),
+        };
+        this.uploadBatches.set(batchId, {
+          filename,
+          format: 'memory',
+          createdAt: Date.now(),
+          archive,
+          tempFile: null,
+        });
 
         const inst = this.manager.config.bodies.length > 0 ? await this.resolveBody(bodyId) : null;
         const importedSet = inst ? loadImportedIds(this.manager._importedFile(inst)) : new Set();
         return {
           batchId,
           filename,
+          format: archive.format,
           totalCount: conversations.length,
-          conversations: conversations.map((c) => summarizeConversation(c, importedSet)),
+          conversations: archive.listSummaries(importedSet),
         };
       }
+
+      case 'import:parseLocalPath': {
+        const rawPath = String(params.filePath || '').trim();
+        if (!rawPath) throw new Error('请输入本地导出文件路径');
+        const resolved = path.resolve(rawPath.replace(/^~/, os.homedir()));
+        if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+          throw new Error(`未找到文件：${resolved}`);
+        }
+        if (!/\.(zip|json|md|txt)$/i.test(resolved)) {
+          throw new Error('仅支持 .zip / .json / .md / .txt 聊天记录导出文件');
+        }
+        return this.registerArchiveFile(resolved, {
+          filename: path.basename(resolved),
+          bodyId,
+          isTempFile: false,
+        });
+      }
+
+      case 'import:listAnalyses': return { analyses: await this._listAnalyses() };
+      case 'import:openAnalysis': return this._openAnalysis(params.analysisId);
+      case 'import:continueAnalysis': return this._continueAnalysis(params);
+      case 'import:deleteAnalysis': return this._deleteAnalysis(params);
 
       case 'import:listDshSessions': {
         const inst = this.manager.config.bodies.length > 0 ? await this.resolveBody(bodyId) : null;
@@ -320,18 +967,40 @@ export class PalimpsestRuntime {
       }
 
       case 'import:listWorkspaces': {
-        return { workspaces: listDshWorkspaces(this.hostServices) };
+        const cap = this.hostServices.directoryPicker?.capability?.();
+        const canPickDirectory = Boolean((cap?.kind === 'native' && typeof cap.pick === 'function') || process.platform === 'darwin');
+        const defaultImportDir = path.join(os.homedir(), 'Palimpsest-Imports');
+        return {
+          workspaces: listDshWorkspaces(this.hostServices),
+          defaultImportDir,
+          defaultArchiveDir: path.join(defaultImportDir, 'memory-archive'),
+          canPickDirectory,
+        };
+      }
+
+      case 'import:pickDirectory': {
+        return await pickSystemDirectory(this.hostServices, params.prompt || '选择目标文件夹');
+      }
+
+      case 'import:inspectArchive': {
+        const rawDir = String(params.archiveDir || '').trim() || path.join(os.homedir(), 'Palimpsest-Imports', 'memory-archive');
+        return inspectArchiveFolder(rawDir);
       }
 
       case 'import:previewConversation': {
         let conv = null;
         if (params.batchId) {
           const batch = this.uploadBatches.get(params.batchId);
-          conv = batch?.conversations.get(String(params.conversationId)) || null;
+          if (!batch) throw new Error('上传批次已过期，请返回第一步重新选择文件');
+          conv = batch.archive?.loadConversation(String(params.conversationId)) || null;
+          if (!conv) throw new Error('该对话不包含可预览的有效文本消息（可能仅含空白或已删除节点）');
         } else if (params.sessionId) {
           conv = await readDshHostSession(this.hostServices, params.sessionId);
+          if (!conv || !conv.messages?.length) throw new Error('该本机历史会话不包含可预览的有效文本消息');
+        } else {
+          throw new Error('缺少会话标识参数');
         }
-        if (!conv) throw new Error('未找到对应的对话记录（上传批次可能已过期，请重新选择文件）');
+        const summary = summarizeConversation(conv);
         const msgs = conv.messages || [];
         const total = msgs.length;
         // 返回前 6 条 + 末尾 4 条供快速判断是否有价值
@@ -345,33 +1014,56 @@ export class PalimpsestRuntime {
           createdAt: conv.createdAt,
           updatedAt: conv.updatedAt,
           messageCount: total,
+          totalChars: summary.totalChars,
+          estimatedChunks: summary.estimatedChunks,
+          attachmentCount: summary.attachmentCount || 0,
+          isLong: summary.isLong,
+          preview: summary.preview,
           sample,
         };
       }
 
       case 'import:startExtract': {
-        const extractToMemory = params.extractToMemory !== false;
-        const saveToDshSessions = Boolean(params.saveToDshSessions);
-        if (!extractToMemory && !saveToDshSessions) {
-          throw new Error('请至少勾选一项操作（提取到记忆 AI 或 导入为历史对话）');
+        const defaultExtract = params.extractToMemory !== false;
+        const defaultSaveToDsh = Boolean(params.saveToDshSessions);
+        const defaultBindToBody = params.bindImportedToBody !== false;
+
+        // 支持按单条会话独立配置（sessionPlans: [{ id, extractMemory, saveToDsh, bindToBody }]），同时兼容全局勾选
+        const planById = new Map();
+        if (Array.isArray(params.sessionPlans) && params.sessionPlans.length > 0) {
+          for (const p of params.sessionPlans) {
+            if (!p?.id) continue;
+            planById.set(String(p.id), {
+              extractMemory: Boolean(p.extractMemory),
+              saveToDsh: Boolean(p.saveToDsh),
+              bindToBody: p.bindToBody !== false,
+            });
+          }
         }
 
-        const inst = extractToMemory ? await this.resolveBody(bodyId) : null;
         const selectedConversations = [];
-
+        const selectedKeys = new Set();
+        const addSelected = (conversation, source = '') => {
+          if (!conversation?.messages?.length) return;
+          const contentKey = hashValue((conversation.messages || []).map((message) => [message.role, message.content || message.text || '', message.timestamp || '']));
+          const key = `${String(conversation.id || '')}|${contentKey}`;
+          if (selectedKeys.has(key)) return;
+          selectedKeys.add(key);
+          selectedConversations.push({ ...conversation, _importSource: source });
+        };
         if (params.batchId && Array.isArray(params.conversationIds)) {
           const batch = this.uploadBatches.get(params.batchId);
           if (!batch) throw new Error('上传批次已过期，请重新选择压缩包或文件');
-          for (const cid of params.conversationIds) {
-            const c = batch.conversations.get(String(cid));
-            if (c) selectedConversations.push(c);
+          for (const cid of new Set(params.conversationIds.map(String))) {
+            const c = batch.archive?.loadConversation(String(cid));
+            if (c) addSelected(c, 'upload');
           }
         }
         if (Array.isArray(params.dshSessionIds) && params.dshSessionIds.length > 0) {
-          for (const sid of params.dshSessionIds) {
+          for (const sid of new Set(params.dshSessionIds.map(String))) {
             try {
               const c = await readDshHostSession(this.hostServices, sid);
-              if (c && c.messages.length > 0) selectedConversations.push(c);
+              if (c && c.messages.length > 0) addSelected(c, 'host');
             } catch {
               // skip unreadable session
             }
@@ -382,93 +1074,237 @@ export class PalimpsestRuntime {
           throw new Error('请至少勾选一条包含有效内容的对话记录');
         }
 
+        const getPlan = (conv) => {
+          const explicit = planById.get(String(conv.id));
+          if (explicit) return explicit;
+          return {
+            extractMemory: defaultExtract,
+            saveToDsh: defaultSaveToDsh && conv.source !== 'dsh',
+            bindToBody: defaultBindToBody && defaultExtract,
+          };
+        };
+
+        const archivedDshSet = getDshArchivedSessionIds(this.hostServices);
+        const isArchivedConv = (c) => Boolean(c?.archived || (c?.source === 'dsh' && archivedDshSet.has(String(c.id))));
+        const toSaveDsh = selectedConversations.filter((c) => getPlan(c).saveToDsh && c.source !== 'dsh');
+        const toExtract = selectedConversations.filter((c) => getPlan(c).extractMemory && !isArchivedConv(c));
+        const anyBindToBody = toSaveDsh.some((c) => getPlan(c).bindToBody);
+
+        if (toExtract.length === 0 && toSaveDsh.length === 0) {
+          const allArchived = selectedConversations.every((c) => isArchivedConv(c));
+          throw new Error(
+            allArchived
+              ? '已归档的会话不参与记忆分析提取，请勾选非归档对话'
+              : '请至少为一条对话勾选「提取记忆」或「导入左侧对话」'
+          );
+        }
+
+        const inst = (toExtract.length > 0 || anyBindToBody) && this.manager.config.bodies.length > 0
+          ? await this.resolveBody(bodyId)
+          : null;
+        if (toExtract.length > 0 && !inst) {
+          throw new Error('当前没有可用的记忆 AI，请先新建一个记忆 AI 或仅选择导入为独立对话');
+        }
+
+        this._pruneImportJobs();
         const jobId = `job-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+        const rawArchiveDir = String(params.archiveDir || '').trim();
+        const resolvedArchiveDir = rawArchiveDir
+          ? resolveArchiveDirPath(rawArchiveDir)
+          : inst
+            ? path.join(inst.stateDir, 'import-checkpoints')
+            : '';
+        const sourceSignature = hashValue(['selection', inst?.meta?.id || null, selectedConversations.map((c) => [c.id, hashValue([c.title, c.createdAt, c.updatedAt, isArchivedConv(c), c.messages]), getPlan(c)]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+          params.modelOverride || null, resolvedArchiveDir, params.workspaceCwd || '']);
+        const analysisGeneration = this.importHistory.analysisGeneration(sourceSignature, resolvedArchiveDir);
+        const signature = analysisGeneration ? hashValue([sourceSignature, analysisGeneration]) : sourceSignature;
+        const existingJob = findResumableImportJob(this.importJobs, this.importJobControllers, signature, params.resumeJobId);
+        if (existingJob) {
+          const existingController = this.importJobControllers.get(existingJob.id);
+          if (params.resumeJobId && existingJob.status === 'paused') existingController?.resume();
+          if (params.wait === true && existingController?.completion) await existingController.completion;
+          return existingJob;
+        }
         const job = {
           id: jobId,
           bodyId: inst?.meta?.id || null,
           bodyName: inst?.meta?.name || '',
           status: 'running',
           stage: 'starting',
+          paused: false,
+          pauseRequested: false,
+          archiveDir: resolvedArchiveDir,
+          archivedSegments: 0,
           current: 0,
-          total: selectedConversations.length + 2,
+          total: toExtract.length + toSaveDsh.length + 2,
           message: '正在准备处理选中的对话记录…',
           result: null,
           error: null,
           createdAt: Date.now(),
         };
+        job.importKind = 'selection'; job.modelOverride = params.modelOverride || null; job.sourceSignature = sourceSignature; job.analysisGeneration = analysisGeneration;
+        initializeImportJob(job, signature);
+        const jobCtrl = this._createJobController(job);
         this.importJobs.set(jobId, job);
+        this.importJobControllers.set(jobId, jobCtrl);
+        this._recordImportJob(job, true);
 
         const runPromise = (async () => {
           const importedDshSessions = [];
-          if (saveToDshSessions) {
+          let importedStatelessCount = 0;
+          let unattachedCount = 0;
+          if (toSaveDsh.length > 0) {
             job.stage = 'saving-sessions';
-            job.message = `正在将 ${selectedConversations.length} 条对话写入左侧历史对话列表…`;
+            job.message = `正在将 ${toSaveDsh.length} 条对话写入左侧历史对话列表…`;
+            const allWs = listDshWorkspaces(this.hostServices);
+            const firstValidWs = allWs.find((w) => w.exists) || allWs[0];
             const targetCwd =
-              params.workspaceCwd ||
-              listDshWorkspaces(this.hostServices)[0]?.path ||
-              '';
-            if (!targetCwd) {
-              throw new Error('未找到目标工作区，请先选择要导入对话的工作区');
-            }
-            for (let i = 0; i < selectedConversations.length; i += 1) {
-              const c = selectedConversations[i];
-              // 已来自 DSH 本地的会话不重复写入
-              if (c.source === 'dsh') continue;
-              const written = await writeConversationToDshSession(this.hostServices, c, targetCwd);
-              if (written) importedDshSessions.push(written);
+              String(params.workspaceCwd || '').trim() ||
+              firstValidWs?.path ||
+              path.join(os.homedir(), 'Palimpsest-Imports');
+            for (let i = 0; i < toSaveDsh.length; i += 1) {
+              if (jobCtrl.signal.aborted) throw new Error('导入任务已取消');
+              if (jobCtrl.pauseController.isPaused()) {
+                jobCtrl.pauseController.onFullyPaused();
+                await jobCtrl.pauseController.waitUntilResumed(jobCtrl.signal);
+                if (jobCtrl.signal.aborted) throw new Error('导入任务已取消');
+              }
+              const c = toSaveDsh[i];
+              const p = getPlan(c);
+              this._updateImportJobIfCurrent(job, jobCtrl, { stage: 'saving-sessions', sourceDocuments: [{ ...c, windowId: `conversation-${c.id}` }], replaceDocuments: true });
+              job.current = i + 1;
+              job.message = `正在写入第 ${i + 1}/${toSaveDsh.length} 条左侧历史对话：《${c.title || '未命名对话'}》`;
+              const written = await writeConversationToDshSession(this.hostServices, c, targetCwd, { stateFile: path.join(this.manager.stateDir, 'session-imports.json') });
+              if (written) {
+                if (!written.attached && this.hostServices.workspaceRegistry) unattachedCount += 1;
+                const shouldBind = Boolean(p.bindToBody && inst?.meta?.id);
+                importedDshSessions.push({ ...written, boundToBody: shouldBind });
+                try {
+                  if (shouldBind) {
+                    await this.manager.setSessionState(written.sessionId, {
+                      mode: 'body',
+                      bodyId: inst.meta.id,
+                    });
+                  } else {
+                    // 独立于记忆体的会话：显式设为无记忆工作模式（stateless）
+                    await this.manager.setSessionState(written.sessionId, {
+                      mode: 'stateless',
+                      bodyId: null,
+                    });
+                    importedStatelessCount += 1;
+                  }
+                } catch {
+                  // ignore session binding failure
+                }
+              }
             }
           }
 
           let memoryResult = null;
-          if (extractToMemory && inst) {
+          if (toExtract.length > 0 && inst) {
+            if (jobCtrl.signal.aborted) throw new Error('整理任务已取消');
             memoryResult = await extractMemoriesFromConversations({
               hostServices: this.hostServices,
               bodyInstance: inst,
-              conversations: selectedConversations,
+              conversations: toExtract,
+              resumeRunId: this.importJobs.get(String(params.resumeJobId || ''))?.importRunId || '',
+              analysisGeneration,
               modelOverride: params.modelOverride || null,
-              onProgress: (p) => {
-                job.stage = p.stage;
-                job.current = p.current;
-                job.total = p.total;
-                job.message = p.message;
-              },
+              archiveDir: rawArchiveDir ? resolvedArchiveDir : '',
+              checkpointDir: path.join(inst.stateDir, 'import-checkpoints'),
+              pauseController: jobCtrl.pauseController,
+              signal: jobCtrl.signal,
+              onProgress: (p) => this._updateImportJobIfCurrent(job, jobCtrl, p),
               addFeedback: (fb) => {
                 this.manager.addFeedback(inst.meta.id, fb).catch(() => {});
               },
+              onDelta: (delta) => {
+                this.manager.broadcastDelta(inst.meta.id, delta);
+                this.manager.recordActivity(inst.meta.id, {
+                  paths: delta.paths || [],
+                  kind: 'write',
+                });
+              },
             });
-            markImportedIds(
-              this.manager._importedFile(inst),
-              selectedConversations.map((c) => c.id)
-            );
+            const actuallyPersisted =
+              (memoryResult?.writtenFiles?.length || 0) > 0 ||
+              (memoryResult?.factsWritten || 0) > 0 ||
+              (memoryResult?.episodesWritten || 0) > 0 ||
+              (memoryResult?.openLoopsWritten || 0) > 0;
+            if (actuallyPersisted) {
+              markImportedIds(
+                this.manager._importedFile(inst),
+                toExtract.map((c) => c.id)
+              );
+            }
           }
 
           return {
             conversationsCount: selectedConversations.length,
-            importedDshCount: importedDshSessions.length,
+            extractedCount: toExtract.length,
+            importedDshCount: importedDshSessions.filter((session) => !session.reused).length,
+            reusedDshCount: importedDshSessions.filter((session) => session.reused).length,
+            importedStatelessCount,
+            unattachedCount,
+            concurrencyUsed: memoryResult?.concurrencyUsed || 1,
+            resumedSegments: memoryResult?.resumedSegments || 0,
+            archivedSegmentsCount: memoryResult?.archivedSegmentsCount || job.archivedSegments || 0,
+            archiveDir: memoryResult?.archiveDir || job.archiveDir || '',
+            trivialSegmentsSkipped: memoryResult?.trivialSegmentsSkipped || 0,
+            skippedSegments: memoryResult?.skippedSegments || 0,
+            importedSessionIds: importedDshSessions.map((s) => s.sessionId),
             writtenFiles: memoryResult?.writtenFiles || [],
+            classifiedFilesWritten: memoryResult?.classifiedFilesWritten || 0,
+            archivedSnapshots: memoryResult?.archivedSnapshots || [],
+            initialPersonaWritten: Boolean(memoryResult?.initialPersonaWritten),
+            timelineUpdated: Boolean(memoryResult?.timelineUpdated),
+            episodesWritten: memoryResult?.episodesWritten || 0,
+            episodesUpdated: memoryResult?.episodesUpdated || 0,
             factsWritten: memoryResult?.factsWritten || 0,
+            openLoopsWritten: memoryResult?.openLoopsWritten || 0,
             momentsExtracted: memoryResult?.momentsExtracted || 0,
             eventsExtracted: memoryResult?.eventsExtracted || 0,
             frictionHintsFound: memoryResult?.frictionHintsFound || 0,
+            auditedWindows: memoryResult?.auditedWindows || 0,
+            identityStats: memoryResult?.identityStats || null,
+            documentReview: memoryResult?.documentReview || null,
+            unresolvedCount: memoryResult?.unresolvedCount || 0,
+            legacyWindows: memoryResult?.legacyWindows || 0,
+            publicationId: memoryResult?.publicationId || '',
+            importRunId: memoryResult?.importRunId || '',
             modelUsed: memoryResult?.modelUsed || '',
             summary:
               memoryResult?.summary ||
-              `已成功将 ${importedDshSessions.length} 条对话导入到左侧历史对话列表。`,
+              `已处理 ${importedDshSessions.length} 条左侧历史对话（新增 ${importedDshSessions.filter((session) => !session.reused).length} 条，复用 ${importedDshSessions.filter((session) => session.reused).length} 条）${importedStatelessCount > 0 ? `，其中 ${importedStatelessCount} 条为独立无记忆会话` : ''}。`,
           };
         })()
           .then((result) => {
+            if (this.importJobControllers.get(jobId) !== jobCtrl) return;
+            jobCtrl.dispose();
+            this.importJobControllers.delete(jobId);
             job.status = 'done';
             job.stage = 'done';
+            job.paused = false;
+            job.pauseRequested = false;
             job.current = job.total;
-            job.message = '处理完成';
+            this._updateImportJob(job, { stage: 'done', replaceDocuments: true, current: job.total, message: '处理完成' });
             job.result = result;
+            this._recordImportJob(job, true);
           })
           .catch((err) => {
-            job.status = 'error';
-            job.error = err?.message || String(err);
-            job.message = job.error;
+            if (this.importJobControllers.get(jobId) !== jobCtrl) return;
+            jobCtrl.dispose();
+            this.importJobControllers.delete(jobId);
+            job.paused = false;
+            job.pauseRequested = false;
+            job.status = jobCtrl.signal.aborted ? 'cancelled' : 'error';
+            job.error = err?.message || String(err); job.errorCode = err?.code || '';
+            this._captureImportFailure(job, err);
+            job.paused = false; job.pauseRequested = false;
+            this._updateImportJob(job, { stage: job.status, replaceDocuments: true, message: job.error });
           });
 
+        jobCtrl.completion = runPromise;
         if (params.wait === true) {
           await runPromise;
         }
@@ -477,13 +1313,203 @@ export class PalimpsestRuntime {
 
       case 'import:getJob': {
         const job = this.importJobs.get(String(params.jobId || ''));
+        if (!job) { const error = new Error('未找到对应的导入任务'); error.code = 'IMPORT_JOB_NOT_FOUND'; throw error; }
+        this.importJobControllers.get(job.id)?.checkWatchdog?.();
+        return { ...job, heartbeatAt: Date.now() };
+      }
+
+      case 'import:previewJobDocument': {
+        const job = this.importJobs.get(String(params.jobId || ''));
+        if (!job) { const error = new Error('未找到对应的导入任务'); error.code = 'IMPORT_JOB_NOT_FOUND'; throw error; }
+        return getImportJobPreview(job, params);
+      }
+
+      case 'import:pauseJob': {
+        const jid = String(params.jobId || '');
+        const job = this.importJobs.get(jid);
         if (!job) throw new Error('未找到对应的导入任务');
+        const ctrl = this.importJobControllers.get(jid);
+        if (ctrl && typeof ctrl.pause === 'function') {
+          ctrl.pause();
+        }
+        this._recordImportJob(job, true);
+        return job;
+      }
+
+      case 'import:resumeJob': {
+        const jid = String(params.jobId || '');
+        const job = this.importJobs.get(jid);
+        if (!job) throw new Error('未找到对应的导入任务');
+        const ctrl = this.importJobControllers.get(jid);
+        if (!ctrl && (job.status === 'running' || job.status === 'paused')) {
+          const error = new Error('后台任务已失去连接，请继续处理以恢复已存档的成果');
+          error.code = 'IMPORT_JOB_LOST'; throw error;
+        }
+        if (ctrl && typeof ctrl.resume === 'function') ctrl.resume();
+        this._recordImportJob(job, true);
+        return job;
+      }
+
+      case 'import:cancelJob': {
+        return this._cancelImportJob(params.jobId);
+      }
+
+      case 'import:rollbackPublication': {
+        const inst = await this.resolveBody(bodyId);
+        if (!inst) throw new Error('当前没有可用的记忆体');
+        return inst.repo.withWriteLock(() => rollbackImportPublication(inst, params.publicationId));
+      }
+
+      case 'import:revokeDecision': {
+        const inst = await this.resolveBody(bodyId);
+        if (!inst) throw new Error('当前没有可用的记忆体');
+        return inst.repo.withWriteLock(async () => {
+          const store = new ImportEvidenceStore(inst.index.db);
+          const row = store.db.prepare('SELECT * FROM import_decisions WHERE id = ?').get(String(params.decisionId || ''));
+          if (!row) throw new Error('找不到指定归并决定');
+          const active = store.db.prepare('SELECT publication_id FROM import_active_version WHERE singleton = 1').get()?.publication_id;
+          const publication = active ? store.db.prepare('SELECT run_id FROM import_publications WHERE id = ?').get(active) : null;
+          if (publication?.run_id !== row.run_id) throw new Error('该决定属于较早版本，请先重放相关证据后复核');
+          const result = await rollbackImportPublication(inst, active);
+          store.revokeDecision(row.id);
+          return { ...result, decisionId: row.id, revoked: true };
+        });
+      }
+
+      case 'import:commitArchive': {
+        const rawDir = String(params.archiveDir || '').trim();
+        if (!rawDir) throw new Error('请指定实时存档文件夹路径');
+        const inst = await this.resolveBody(bodyId);
+        if (!inst) throw new Error('当前没有可用的记忆 AI，请先新建一个记忆 AI');
+
+        this._pruneImportJobs();
+        const jobId = `job-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+        const resolvedArchiveDir = resolveArchiveDirPath(rawDir);
+        const segmentDir = path.join(resolvedArchiveDir, 'segments');
+        const sourceDigest = fs.existsSync(segmentDir) ? fs.readdirSync(segmentDir).filter((file) => /^seg-.*\.json$/i.test(file)).sort()
+          .map((file) => [file, hashValue(fs.readFileSync(path.join(segmentDir, file), 'utf8'))]) : [];
+        const signature = hashValue(['archive', inst.meta.id, resolvedArchiveDir, sourceDigest, params.modelOverride || null]);
+        const existingJob = findResumableImportJob(this.importJobs, this.importJobControllers, signature, params.resumeJobId);
+        if (existingJob) {
+          const controller = this.importJobControllers.get(existingJob.id);
+          if (params.resumeJobId && existingJob.status === 'paused') controller?.resume();
+          if (params.wait === true && controller?.completion) await controller.completion;
+          return existingJob;
+        }
+        const job = {
+          id: jobId,
+          bodyId: inst.meta.id,
+          bodyName: inst.meta.name,
+          status: 'running',
+          stage: 'merging',
+          paused: false,
+          pauseRequested: false,
+          archiveDir: resolvedArchiveDir,
+          archivedSegments: 0,
+          current: 0,
+          total: 3,
+          message: '正在读取实时存档目录中的已完成分段…',
+          result: null,
+          error: null,
+          createdAt: Date.now(),
+        };
+        job.importKind = 'archive'; job.modelOverride = params.modelOverride || null;
+        initializeImportJob(job, signature);
+        const jobCtrl = this._createJobController(job);
+        this.importJobs.set(jobId, job);
+        this.importJobControllers.set(jobId, jobCtrl);
+        this._recordImportJob(job, true);
+
+        const runPromise = (async () => {
+          const memoryResult = await importFromArchiveFolder({
+            hostServices: this.hostServices,
+            bodyInstance: inst,
+            archiveDir: resolvedArchiveDir,
+            modelOverride: params.modelOverride || null,
+            pauseController: jobCtrl.pauseController,
+            signal: jobCtrl.signal,
+            onProgress: (p) => this._updateImportJobIfCurrent(job, jobCtrl, p),
+            addFeedback: (fb) => {
+              this.manager.addFeedback(inst.meta.id, fb).catch(() => {});
+            },
+            onDelta: (delta) => {
+              this.manager.broadcastDelta(inst.meta.id, delta);
+              this.manager.recordActivity(inst.meta.id, {
+                paths: delta.paths || [],
+                kind: 'write',
+              });
+            },
+          });
+
+          return {
+            conversationsCount: memoryResult.conversationsCount || 0,
+            extractedCount: memoryResult.conversationsCount || 0,
+            importedDshCount: 0,
+            importedStatelessCount: 0,
+            unattachedCount: 0,
+            concurrencyUsed: 1,
+            resumedSegments: memoryResult.resumedSegments || 0,
+            archivedSegmentsCount: memoryResult.archivedSegmentsCount || 0,
+            archiveDir: memoryResult.archiveDir || resolvedArchiveDir,
+            trivialSegmentsSkipped: 0,
+            skippedSegments: 0,
+            importedSessionIds: [],
+            writtenFiles: memoryResult.writtenFiles || [],
+            classifiedFilesWritten: memoryResult.classifiedFilesWritten || 0,
+            archivedSnapshots: memoryResult.archivedSnapshots || [],
+            initialPersonaWritten: Boolean(memoryResult.initialPersonaWritten),
+            timelineUpdated: Boolean(memoryResult.timelineUpdated),
+            episodesWritten: memoryResult.episodesWritten || 0,
+            episodesUpdated: memoryResult.episodesUpdated || 0,
+            factsWritten: memoryResult.factsWritten || 0,
+            openLoopsWritten: memoryResult.openLoopsWritten || 0,
+            momentsExtracted: memoryResult.momentsExtracted || 0,
+            eventsExtracted: memoryResult.eventsExtracted || 0,
+            frictionHintsFound: memoryResult.frictionHintsFound || 0,
+            auditedWindows: memoryResult.auditedWindows || 0,
+            identityStats: memoryResult.identityStats || null,
+            documentReview: memoryResult.documentReview || null,
+            unresolvedCount: memoryResult.unresolvedCount || 0,
+            legacyWindows: memoryResult.legacyWindows || 0,
+            publicationId: memoryResult.publicationId || '',
+            importRunId: memoryResult.importRunId || '',
+            modelUsed: memoryResult.modelUsed || '',
+            summary: memoryResult.summary,
+          };
+        })()
+          .then((result) => {
+            if (this.importJobControllers.get(jobId) !== jobCtrl) return;
+            jobCtrl.dispose();
+            this.importJobControllers.delete(jobId);
+            job.status = 'done';
+            job.stage = 'done';
+            job.current = job.total;
+            job.paused = false; job.pauseRequested = false;
+            this._updateImportJob(job, { stage: 'done', replaceDocuments: true, current: job.total, message: '已从实时存档导入记忆' });
+            job.result = result;
+            this._recordImportJob(job, true);
+          })
+          .catch((err) => {
+            if (this.importJobControllers.get(jobId) !== jobCtrl) return;
+            jobCtrl.dispose();
+            this.importJobControllers.delete(jobId);
+            job.status = jobCtrl.signal.aborted ? 'cancelled' : 'error';
+            job.error = err?.message || String(err); job.errorCode = err?.code || '';
+            this._captureImportFailure(job, err);
+            job.paused = false; job.pauseRequested = false;
+            this._updateImportJob(job, { stage: job.status, replaceDocuments: true, message: job.error });
+          });
+
+        jobCtrl.completion = runPromise;
+        if (params.wait === true) {
+          await runPromise;
+        }
         return job;
       }
 
       // --- 无记忆工作 AI 根因反查与人设松绑 ---
       case 'curator:listModels':
-        return listAvailableWorkModels(this.hostServices);
+        return await listAvailableWorkModels(this.hostServices);
 
       case 'curator:listFeedback':
         return this.manager.listFeedback(bodyId, { includeResolved: Boolean(params.includeResolved) });
@@ -549,6 +1575,7 @@ export function apply(ctx, config = {}) {
     prefetchTopK: readVal(config?.prefetchTopK),
     dreamMode: readVal(config?.dreamMode) || 'auto',
     dreamAutoStepInterval: readVal(config?.dreamAutoStepInterval),
+    logger: ctx.logger || null,
   });
 
   const readyPromise = runtime.init().catch((err) => {
@@ -586,12 +1613,29 @@ export function apply(ctx, config = {}) {
       if (runtime.hostServices.workspaceRegistry === scope.workspaceRegistry) runtime.hostServices.workspaceRegistry = null;
     });
   });
+  ctx.inject(['directoryPicker'], (scope) => {
+    runtime.hostServices.directoryPicker = scope.directoryPicker;
+    scope.effect(() => () => {
+      if (runtime.hostServices.directoryPicker === scope.directoryPicker) runtime.hostServices.directoryPicker = null;
+    });
+  });
 
   ctx.effect(() => () => {
     runtime.close();
   }, 'palimpsest: runtime cleanup');
 
   // 1. 按会话注册冻结核心记忆前缀 + 每轮动态预取（无记忆工作模式严格返回空字符串，0 Token 污染）
+  let preStepActive = false;
+  const handledMessageIds = new Set();
+  const rememberHandledId = (id) => {
+    if (!id) return;
+    handledMessageIds.add(id);
+    if (handledMessageIds.size > 200) {
+      const oldest = handledMessageIds.values().next().value;
+      handledMessageIds.delete(oldest);
+    }
+  };
+
   ctx.inject(['systemPrompt'], (scope) => {
     scope.effect(() => {
       const disposeSection = scope.systemPrompt.section({
@@ -611,6 +1655,8 @@ export function apply(ctx, config = {}) {
               order: 260,
               interpolate: false,
               text: (assembleCtx) => {
+                // 若 DSH agent/pre-step 已接管当轮实时预取，则避免在 runtime-context 中重复注入
+                if (preStepActive) return '';
                 const sid = resolveSessionId(assembleCtx);
                 return runtime.getDynamicContextForSession(sid);
               },
@@ -624,26 +1670,83 @@ export function apply(ctx, config = {}) {
     }, 'palimpsest: systemPrompt');
   });
 
-  // 2. 监听用户消息到达，按会话执行所选记忆体的三路混合预取与后台周期整理
-  ctx.on?.('session/event', (session, event) => {
-    if (!event || event.type !== 'user/message') return;
-    const blocks = event.data?.content || [];
-    const text = Array.isArray(blocks)
-      ? blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
-      : String(blocks || '');
-    if (!text.trim() || text.includes('<system-reminder>')) return;
-    const sid = session?.id || '__default__';
-    readyPromise.then(() => runtime.prefetchForUserMessage(sid, text)).catch(() => {});
+  // 2a. 主路径：拦截 DSH agent/pre-step，在当轮请求发给模型前同步完成三路混合预取并注入本轮记忆上下文
+  ctx.on?.('agent/pre-step', async (preCtx, next) => {
+    preStepActive = true;
+    const decision = await next();
+    if (!decision || decision.kind === 'reject' || preCtx?.signal?.aborted) return decision;
+
+    const sid = resolveSessionId(preCtx);
+    const incoming = Array.isArray(preCtx?.messages) ? preCtx.messages : [];
+    const userTexts = [];
+    let firstMsgId = '';
+    for (const msg of incoming) {
+      const text = extractRealUserText(msg);
+      if (text) {
+        userTexts.push(text);
+        if (msg?.id) {
+          if (!firstMsgId) firstMsgId = msg.id;
+          rememberHandledId(msg.id);
+        }
+      }
+    }
+    if (userTexts.length === 0) return decision;
+
+    try {
+      await readyPromise;
+      const recalled = await runtime.prefetchForUserMessage(sid, userTexts.join('\n'), { msgId: firstMsgId });
+      if (!recalled || preCtx?.signal?.aborted) return decision;
+      const recallMsg = {
+        id: crypto.randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text: `<system-reminder>\n${recalled}\n</system-reminder>` }],
+        source: {
+          kind: 'palimpsest-active-recall',
+          form: 'snapshot',
+          sections: [{ name: 'palimpsest:active-recall', text: recalled }],
+        },
+      };
+      return {
+        ...decision,
+        messages: [...(decision.messages || []), recallMsg],
+      };
+    } catch (err) {
+      ctx.logger?.warn?.('[palimpsest] 当轮自动记忆预取失败:', err?.message || err);
+      return decision;
+    }
   });
 
-  // 3. 注册 7 个一等公民记忆工具：
-  //    - 通过 when({ agent }) 在「无记忆工作模式」下彻底隐藏工具声明与调用
-  //    - 执行时通过 exec.agent.sessionId 自动路由到当前会话绑定的那个记忆体
+  // 2b. 兜底路径与助手回复采集：
+  //     - user/message：兼容未触发 agent/pre-step 的外部场景（按 msgId 去重，过滤系统消息）
+  //     - assistant/message：采集双边轨迹并调度后台潜意识微沉淀
+  ctx.on?.('session/event', (session, event) => {
+    if (!event) return;
+    const sid = session?.id || '__default__';
+    if (event.type === 'user/message') {
+      const msgId = event.data?.id;
+      if (msgId && handledMessageIds.has(msgId)) return;
+      const text = extractRealUserText(event.data);
+      if (!text) return;
+      if (msgId) rememberHandledId(msgId);
+      readyPromise.then(() => runtime.prefetchForUserMessage(sid, text, { msgId })).catch(() => {});
+      return;
+    }
+    if (event.type === 'assistant/message') {
+      const msgId = event.data?.message?.id || event.data?.id || '';
+      const text = extractAssistantPlainText(event.data);
+      if (!text) return;
+      readyPromise.then(() => runtime.onAssistantMessage(sid, text, { msgId })).catch(() => {});
+    }
+  });
+
+  // 3. 注册 8 个一等公民记忆工具：
+  //    - 通过 when() 按会话动态显隐，在「无记忆工作模式」下彻底隐藏工具声明与调用
+  //    - 执行时通过 resolveSessionId(exec) 自动路由到当前会话绑定的那个记忆体
   ctx.inject(['tools'], (scope) => {
     const registerRaw = (def) => {
       if (typeof scope.tools?.register === 'function') {
         return scope.tools.register(def, {
-          when: ({ agent } = {}) => runtime.isMemoryEnabledForSession(agent?.sessionId),
+          when: (toolCtx = {}) => runtime.isMemoryEnabledForSession(resolveSessionId(toolCtx)),
         });
       }
       return () => {};
@@ -701,13 +1804,14 @@ export function apply(ctx, config = {}) {
 
         registerRaw({
           name: 'palimpsest_memory_read',
-          description: '读取当前记忆体仓库中指定相对路径的 Markdown 文件，可按行号区间精确读取。',
+          description: '读取当前记忆体仓库中指定相对路径的 Markdown 文件，可按行号区间或事件锚点（如 evt-20260604-71ae）精确读取。',
           parameters: {
             type: 'object',
             properties: {
-              path: { type: 'string', description: '相对路径，如 persona.md 或 reference/people.md' },
+              path: { type: 'string', description: '相对路径，如 persona.md 或 reference/episodes/2026-06.md' },
               start_line: { type: 'number' },
               end_line: { type: 'number' },
+              anchor: { type: 'string', description: '可选：事件或段落锚点 ID（如 evt-20260604-71ae），自动定位并读取该条完整记录' },
             },
             required: ['path'],
             additionalProperties: false,
@@ -719,9 +1823,36 @@ export function apply(ctx, config = {}) {
           allowParallel: () => true,
           async execute(args, exec) {
             const inst = await requireBody(exec);
-            const f = inst.repo.readFile(args.path, { startLine: args.start_line, endLine: args.end_line });
+            let startLine = args.start_line;
+            let endLine = args.end_line;
+            const rawAnchor = String(args.anchor || '').replace(/^#/, '').trim();
+            if (rawAnchor && !startLine && !endLine) {
+              const full = inst.repo.readFile(args.path);
+              const lines = String(full.raw || '').split('\n');
+              const hitIdx = lines.findIndex((l) => l.includes(`[${rawAnchor}]`) || l.includes(`#${rawAnchor}`));
+              if (hitIdx !== -1) {
+                startLine = Math.max(1, hitIdx + 1);
+                let stop = Math.min(lines.length, hitIdx + 35);
+                for (let j = hitIdx + 1; j < stop; j += 1) {
+                  if (/^#{1,3}\s+/.test(lines[j])) {
+                    stop = j;
+                    break;
+                  }
+                }
+                endLine = Math.max(startLine, stop);
+              }
+            }
+            const f = inst.repo.readFile(args.path, { startLine, endLine });
             runtime.manager.recordActivity(inst.meta.id, { paths: [f.path], kind: 'read' });
-            return { bodyId: inst.meta.id, path: f.path, lines: f.lines, content: f.slice };
+            let content = f.slice;
+            let truncated = false;
+            // 超大账本/时间轴文件未指定行区间时自动分页保护，避免单次读盘撑爆模型上下文
+            if (!startLine && !endLine && content.length > 24000) {
+              const firstLines = String(f.raw || '').split('\n').slice(0, 120).join('\n');
+              content = `${firstLines}\n\n...（文件共 ${f.lines} 行 / ${content.length} 字符，已安全截取 L1-L120。请传 start_line/end_line 或 anchor，或先用 palimpsest_memory_search 定位具体行号）`;
+              truncated = true;
+            }
+            return { bodyId: inst.meta.id, path: f.path, lines: f.lines, truncated, content };
           },
         }),
 
@@ -748,6 +1879,11 @@ export function apply(ctx, config = {}) {
               const res = inst.repo.writeFile(args.path, args.content, { commitMessage: args.commit_message });
               await inst.index.syncFromRepo(inst.repo);
               runtime.manager.recordActivity(inst.meta.id, { paths: [res.path], kind: 'write' });
+              runtime.manager.broadcastDelta(inst.meta.id, {
+                summary: `已写入记忆文件 ${res.path}`,
+                paths: [res.path],
+                commitHash: res.commitHash,
+              });
               return { bodyId: inst.meta.id, bodyName: inst.meta.name, path: res.path, commitHash: res.commitHash };
             });
           },
@@ -780,6 +1916,11 @@ export function apply(ctx, config = {}) {
                 commitMessage: args.commit_message,
               });
               await inst.index.syncFromRepo(inst.repo);
+              runtime.manager.broadcastDelta(inst.meta.id, {
+                summary: `已更新记忆文件 ${res.path}`,
+                paths: [res.path],
+                commitHash: res.commitHash,
+              });
               return { bodyId: inst.meta.id, bodyName: inst.meta.name, path: res.path, commitHash: res.commitHash };
             });
           },
@@ -824,7 +1965,7 @@ export function apply(ctx, config = {}) {
           },
           async execute(args, exec) {
             const inst = await requireBody(exec);
-            return inst.facts.upsertFact({
+            const res = inst.facts.upsertFact({
               subject: args.subject,
               predicate: args.predicate,
               object: args.object,
@@ -832,6 +1973,11 @@ export function apply(ctx, config = {}) {
               sourcePath: args.source_path,
               sourceQuote: args.source_quote,
             });
+            runtime.manager.broadcastDelta(inst.meta.id, {
+              summary: `事实更新：${args.subject} · ${args.predicate} = ${args.object}`,
+              paths: [args.source_path],
+            });
+            return res;
           },
         }),
 
@@ -882,13 +2028,14 @@ export function apply(ctx, config = {}) {
           },
           async execute(args, exec) {
             const inst = await requireBody(exec);
+            const callDreamModel = await createHostDreamModelCaller(runtime.hostServices);
             return inst.repo.withWriteLock(() =>
               inst.dream.runDream({
-                trigger: 'lint_only',
+                trigger: callDreamModel ? 'manual_tool' : 'lint_only',
                 mergePolicy: args?.merge_policy || runtime.manager.config.defaultMergePolicy || 'auto',
                 focusPrompt: args?.focus_prompt || '',
                 recentTranscripts: inst.transcripts,
-                callDreamModel: null,
+                callDreamModel,
               })
             );
           },
@@ -903,33 +2050,100 @@ export function apply(ctx, config = {}) {
     }, 'palimpsest: tools');
   });
 
-  // 4. 注册独立受鉴权保护的 Fetch 路由 /api/palimpsest/rpc（绝不占用 /api 共享拦截器）
+  // 4. 注册独立受鉴权保护的 Fetch 路由 /api/palimpsest/rpc 与流式上传路由 /api/palimpsest/upload（绝不占用 /api 共享拦截器）
   ctx.inject(['connection'], (scope) => {
     if (typeof scope.connection?.fetch?.register !== 'function') return;
-    scope.effect(
-      () =>
-        scope.connection.fetch.register({
-          path: '/api/palimpsest/rpc',
-          methods: ['POST'],
-          requestBody: 'buffered',
-          fetch: async (request) => {
+    scope.effect(() => {
+      const disposeRpc = scope.connection.fetch.register({
+        path: '/api/palimpsest/rpc',
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          try {
+            await readyPromise;
+            const body = await request.json().catch(() => ({}));
+            const result = await runtime.handleRpc(body.method, body.params || {});
+            return new Response(JSON.stringify({ ok: true, result }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+            });
+          } catch (err) {
+            return new Response(JSON.stringify({ ok: false, error: err?.message || String(err), code: err?.code || '' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+            });
+          }
+        },
+      });
+
+      const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1 GiB
+      const disposeUpload = scope.connection.fetch.register({
+        path: '/api/palimpsest/upload',
+        methods: ['POST'],
+        requestBody: 'streaming',
+        fetch: async (request) => {
+          let tmpFile = '';
+          try {
+            await readyPromise;
+            const url = new URL(request.url, 'http://localhost');
+            const rawName = request.headers.get('x-palimpsest-filename') || url.searchParams.get('filename') || 'export.zip';
+            let filename = 'export.zip';
             try {
-              await readyPromise;
-              const body = await request.json().catch(() => ({}));
-              const result = await runtime.handleRpc(body.method, body.params || {});
-              return new Response(JSON.stringify({ ok: true, result }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
-              });
-            } catch (err) {
-              return new Response(JSON.stringify({ ok: false, error: err?.message || String(err) }), {
-                status: 400,
-                headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
-              });
+              filename = decodeURIComponent(rawName);
+            } catch {
+              filename = rawName;
             }
-          },
-        }),
-      'palimpsest: /api/palimpsest/rpc'
-    );
+            const bodyId = request.headers.get('x-palimpsest-body-id') || url.searchParams.get('bodyId') || '';
+            const ext = path.extname(filename).toLowerCase() || '.zip';
+            if (!['.zip', '.json', '.md', '.txt'].includes(ext)) {
+              throw new Error('仅支持 .zip / .json / .md / .txt 格式的聊天记录文件');
+            }
+            if (!request.body) {
+              throw new Error('缺少上传文件流');
+            }
+
+            tmpFile = path.join(os.tmpdir(), `palimpsest-upload-${crypto.randomUUID()}${ext}`);
+            let writtenBytes = 0;
+            const ws = fs.createWriteStream(tmpFile);
+            const nodeReadable = Readable.fromWeb(request.body);
+            nodeReadable.on('data', (chunk) => {
+              writtenBytes += chunk.length;
+              if (writtenBytes > MAX_UPLOAD_BYTES) {
+                nodeReadable.destroy(new Error('上传文件超过 1GB 上限'));
+              }
+            });
+            await pipeline(nodeReadable, ws);
+
+            const result = await runtime.registerArchiveFile(tmpFile, {
+              filename,
+              bodyId,
+              isTempFile: true,
+            });
+            tmpFile = ''; // 所有权已交由 batch 管理
+            return new Response(JSON.stringify({ ok: true, result }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+            });
+          } catch (err) {
+            if (tmpFile) {
+              try {
+                fs.rmSync(tmpFile, { force: true });
+              } catch {
+                // ignore
+              }
+            }
+            return new Response(JSON.stringify({ ok: false, error: err?.message || String(err), code: err?.code || '' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+            });
+          }
+        },
+      });
+
+      return () => {
+        disposeRpc?.();
+        disposeUpload?.();
+      };
+    }, 'palimpsest: /api/palimpsest/rpc & /api/palimpsest/upload');
   });
 }

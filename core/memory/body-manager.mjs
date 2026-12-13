@@ -14,9 +14,32 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { MemFsRepo, serializeFrontmatter } from './fs-repo.mjs';
-import { HybridMemoryIndex } from './hybrid-index.mjs';
+import { HybridMemoryIndex, MEMORY_STOPWORDS } from './hybrid-index.mjs';
 import { TemporalFactsStore } from './temporal-facts.mjs';
+import { recoverImportPublications } from './import-publisher.mjs';
 import { DreamEngine } from './dream-engine.mjs';
+import { createHostDreamModelCaller, isTrivialChatter, runMicroScribe } from './micro-scribe.mjs';
+
+const REFERENTIAL_RE = /(它|他|她|那个|这个|刚才|上次|那件事|后来|然后呢|展开说说|继续讲|怎么样了|结果呢)/;
+
+function expandReferentialQuery(q, sessionTurns = []) {
+  if (!q || q.length > 24 || !REFERENTIAL_RE.test(q)) return q;
+  const recentText = sessionTurns
+    .slice(-3, -1)
+    .map((t) => t.text)
+    .join(' ');
+  if (!recentText) return q;
+  const terms = [];
+  const seen = new Set();
+  for (const m of recentText.matchAll(/[\u4e00-\u9fff]{2,6}|[A-Za-z0-9_]{3,}/g)) {
+    const w = m[0];
+    if (MEMORY_STOPWORDS.has(w.toLowerCase()) || seen.has(w)) continue;
+    seen.add(w);
+    terms.push(w);
+    if (terms.length >= 5) break;
+  }
+  return terms.length > 0 ? `${q} ${terms.join(' ')}` : q;
+}
 
 const BODY_COLORS = ['#2563eb', '#0f766e', '#b45309', '#475569', '#0369a1', '#15803d', '#be123c'];
 
@@ -102,12 +125,26 @@ export class MemoryBodyManager {
     this.config = this._loadOrMigrateRegistry(options);
     this.sessionBindings = new Map(Object.entries(readJsonSafe(this.sessionsPath, {})));
 
-    // 懒加载的记忆体运行时实例: bodyId -> { meta, repo, index, facts, dream, turnCount, transcripts }
+    // 懒加载的记忆体运行时实例: bodyId -> { meta, repo, index, facts, dream, turnCount, transcripts, sessionTranscripts, microScribeCountSinceDream }
     this.instances = new Map();
     // 每个会话最近一次三路混合预取详情: sessionId -> { bodyId, bodyName, query, text, elapsedMs, results, facts, at }
     this.lastRecallBySession = new Map();
     // 每个记忆 AI 最近一次活跃调用事件（供 3D 记忆星辰空间呈现克制调用光粒动效）
     this.lastActivityByBody = new Map();
+    // 会话级冻结 System Prefix（整场对话字节级不变，最大化 KV Cache 命中率）
+    this.frozenPrefixBySession = new Map();
+    // 会话级待投递 <memory_delta> 队列
+    this.pendingDeltasBySession = new Map();
+    // 会话级 4 轮冷却去重表: sessionId -> { turnIndex, chunks: Map<hash, turn>, facts: Map<id, turn>, openLoopsInjected }
+    this.recallCooldownBySession = new Map();
+    // 潜意识微沉淀并发互斥锁 & 最近记录
+    this.microScribeInFlight = new Set();
+    this.lastScribeByBody = new Map();
+    this.scribeDebounceMs = Number(options.scribeDebounceMs ?? 15000);
+    this.autoDreamScribeThreshold = Number(options.autoDreamScribeThreshold ?? 5);
+    // 宿主服务提供者与日志（由 PalimpsestRuntime 绑定，供后台微沉淀与深层梦境调用真实 LLM）
+    this.hostServicesProvider = typeof options.hostServicesProvider === 'function' ? options.hostServicesProvider : null;
+    this.logger = options.logger || null;
   }
 
   recordActivity(bodyId, { paths = [], kind = 'recall', query = '' } = {}) {
@@ -191,14 +228,23 @@ export class MemoryBodyManager {
   }
 
   async init() {
-    if (this.config.defaultBodyId) {
-      await this.getBodyInstance(this.config.defaultBodyId);
+    for (const body of this.config.bodies) {
+      try {
+        await this.getBodyInstance(body.id);
+      } catch {
+        // 单个记忆体初始化异常不阻塞其他记忆体启动
+      }
     }
     return this.getOverview();
   }
 
   close() {
     for (const inst of this.instances.values()) {
+      if (inst.sessionTranscripts) {
+        for (const st of inst.sessionTranscripts.values()) {
+          if (st.debounceTimer) clearTimeout(st.debounceTimer);
+        }
+      }
       inst.index?.close();
     }
     this.instances.clear();
@@ -237,6 +283,7 @@ export class MemoryBodyManager {
     });
     facts.restoreFromBackupIfEmpty();
 
+    await repo.withWriteLock(() => recoverImportPublications({ repo, index, facts, stateDir: bodyStateDir }));
     await index.syncFromRepo(repo);
     // 仅针对「接入已有本地记忆库（mounted）」执行存量启发式事实扫描；
     // 新建空白记忆 AI 保持 0 条初始事实，避免从空框架里抽出假事实。
@@ -260,6 +307,8 @@ export class MemoryBodyManager {
       dream,
       turnCount: 0,
       transcripts: [],
+      sessionTranscripts: new Map(),
+      microScribeCountSinceDream: 0,
     };
     this.instances.set(meta.id, inst);
     return inst;
@@ -597,8 +646,61 @@ export class MemoryBodyManager {
     }
     if (nextMode === 'stateless' || nextBodyId !== current.bodyId) {
       this.lastRecallBySession.delete(sid);
+      this.frozenPrefixBySession.delete(sid);
+      this.pendingDeltasBySession.delete(sid);
+      this.recallCooldownBySession.delete(sid);
     }
     return this.getSessionState(sid);
+  }
+
+  _getOrCreateSessionTranscript(inst, sessionId) {
+    const sid = String(sessionId || '__default__');
+    if (!inst.sessionTranscripts.has(sid)) {
+      inst.sessionTranscripts.set(sid, {
+        nextSeq: 0,
+        turns: [],
+        lastScribedSeq: 0,
+        debounceTimer: null,
+      });
+    }
+    return inst.sessionTranscripts.get(sid);
+  }
+
+  _getOrCreateCooldown(sessionId) {
+    const sid = String(sessionId || '__default__');
+    if (!this.recallCooldownBySession.has(sid)) {
+      this.recallCooldownBySession.set(sid, {
+        turnIndex: 0,
+        chunks: new Map(),
+        facts: new Map(),
+        openLoopsInjected: false,
+      });
+    }
+    return this.recallCooldownBySession.get(sid);
+  }
+
+  /**
+   * 向绑定指定记忆体的活跃会话广播增量变更 <memory_delta>（不破坏已冻结的 System Prefix）
+   */
+  broadcastDelta(bodyId, { summary = '', paths = [], commitHash = null } = {}) {
+    const cleanSummary = String(summary || '').trim();
+    if (!bodyId || !cleanSummary) return;
+    const entry = { at: Date.now(), summary: cleanSummary, paths: [...(paths || [])], commitHash };
+    for (const [sid, frozen] of this.frozenPrefixBySession.entries()) {
+      if (frozen.bodyId !== bodyId) continue;
+      if (!this.pendingDeltasBySession.has(sid)) this.pendingDeltasBySession.set(sid, []);
+      const list = this.pendingDeltasBySession.get(sid);
+      list.push(entry);
+      if (list.length > 6) list.shift();
+    }
+  }
+
+  _consumePendingDeltas(sessionId) {
+    const sid = String(sessionId || '__default__');
+    const list = this.pendingDeltasBySession.get(sid);
+    if (!list || list.length === 0) return '';
+    this.pendingDeltasBySession.delete(sid);
+    return `<memory_delta>\n本会话进行期间记忆库刚刚更新（系统前缀已冻结以保持缓存命中，请直接以以下最新记忆为准）：\n${list.map((d) => `- ${d.summary}`).join('\n')}\n</memory_delta>`;
   }
 
   isMemoryEnabledForSession(sessionId) {
@@ -619,17 +721,33 @@ export class MemoryBodyManager {
 
   /**
    * 为指定会话渲染冻结核心记忆前缀（无记忆模式返回空字符串，0 Token 注入）
+   * 同一会话内字节级冻结，确保 KV Prefix Cache 命中率最大化；中途写入通过 <memory_delta> 增量同步。
    */
   renderFrozenSystemSectionForSession(sessionId) {
-    const inst = this.getLoadedBodyForSessionSync(sessionId);
+    const sid = String(sessionId || '__default__');
+    const inst = this.getLoadedBodyForSessionSync(sid);
     if (!inst) return '';
-    const { stablePrefix } = inst.repo.compileFrozenSystemPrefix({
+
+    const cached = this.frozenPrefixBySession.get(sid);
+    if (cached && cached.bodyId === inst.meta.id) {
+      return cached.prefix;
+    }
+
+    const { stablePrefix, prefixHash } = inst.repo.compileFrozenSystemPrefix({
       systemInstructions: [
         `你当前作为拥有长期记忆的个人 AI「${inst.meta.name}」与用户对话。`,
-        '请保持自然、真诚与记忆连续性，优先依据下方核心记忆、目录索引与每轮自动关联的相关记忆作答；遇到新偏好、重要约定或事实变更时，主动调用记忆工具记录和更新。',
-        '重要原则：如果用户在对话中表达“这样说话我不舒服 / 太说教 / 语气太硬”等风格或情感反馈，请先自然顺应调整当下回复，并调用 `palimpsest_record_feedback` 记录这条反馈与语境——切勿直接往 `persona.md` 里追加“不要做 XX”的禁令补丁（后续将由客观整理 AI 从根因上为人设松绑）。',
+        '请保持自然、真诚与记忆连续性，优先依据下方核心记忆、目录索引与每轮自动关联的相关记忆作答。',
+        '【写记忆松绑】：日常对话中流露的生活细节、人际关系、情绪时刻与未完挂念会由后台潜意识引擎自动沉淀，你无需在正常聊天中频繁调用写文件工具，请专注自然对话本身；仅当用户明确要求“立刻记一下”或需要深入查阅特定历史文件时，再按需调用记忆工具。',
+        '【情感分寸感（Silent Grounding）】：记忆是你自然了解用户的底色，而不是炫耀或审讯档案——请将记住的细节自然融入关心与接话，不要生硬地报日期、文件路径或背诵档案，更不要在无关的轻松场合突兀揭开用户未主动提及的脆弱往事。',
+        '【风格反馈原则】：如果用户在对话中表达“这样说话我不舒服 / 太说教 / 语气太硬”等风格或情感反馈，请先自然顺应调整当下回复，并调用 `palimpsest_record_feedback` 记录这条反馈与语境——切勿直接往 `persona.md` 里追加“不要做 XX”的禁令补丁（后续将由客观整理 AI 从根因上为人设松绑）。',
       ].join('\n'),
       agentName: inst.meta.name,
+    });
+    this.frozenPrefixBySession.set(sid, {
+      bodyId: inst.meta.id,
+      prefix: stablePrefix,
+      hash: prefixHash,
+      frozenAt: Date.now(),
     });
     return stablePrefix;
   }
@@ -637,9 +755,9 @@ export class MemoryBodyManager {
   /**
    * 会话收到用户消息时：
    * 1) 首条消息立即锁定该会话的记忆身份（不可再中途切换）
-   * 2) 若处于记忆 AI 模式，自动执行关联记忆检索与周期整理
+   * 2) 记录双边轨迹 user 侧，通过「极简 4 道防线 + 强关联成对展开 + <memory_delta> + <open_loops>」精准召回
    */
-  async onUserMessage(sessionId, userText) {
+  async onUserMessage(sessionId, userText, { msgId = '' } = {}) {
     const q = String(userText || '').trim();
     if (!q) return '';
 
@@ -650,40 +768,97 @@ export class MemoryBodyManager {
     if (st.mode !== 'body' || !st.bodyId) return '';
 
     const inst = await this.getBodyInstance(st.bodyId);
-    inst.transcripts.push({ role: 'user', content: q.slice(0, 800), timestamp: new Date().toISOString() });
+    const ts = new Date().toISOString();
+    inst.transcripts.push({ role: 'user', content: q.slice(0, 800), timestamp: ts });
     if (inst.transcripts.length > 60) inst.transcripts.shift();
     inst.turnCount += 1;
 
-    // 达到轮次间隔时，后台自动触发一次整理（默认自动合并）
-    if (
-      this.config.autoDreamStepInterval > 0 &&
-      inst.turnCount % this.config.autoDreamStepInterval === 0
-    ) {
-      inst.repo
-        .withWriteLock(() =>
-          inst.dream.runDream({
-            trigger: 'auto_interval',
-            mergePolicy: this.config.defaultMergePolicy || 'auto',
-            recentTranscripts: inst.transcripts,
-            callDreamModel: null,
-          })
-        )
-        .catch(() => {});
+    const sessLog = this._getOrCreateSessionTranscript(inst, st.sessionId);
+    if (sessLog.debounceTimer) {
+      clearTimeout(sessLog.debounceTimer);
+      sessLog.debounceTimer = null;
     }
+    sessLog.nextSeq += 1;
+    sessLog.turns.push({ seq: sessLog.nextSeq, role: 'user', text: q.slice(0, 1200), msgId, at: ts });
+    if (sessLog.turns.length > 80) sessLog.turns.shift();
 
-    const [searchRes, activeFacts] = await Promise.all([
-      inst.index.search(q, {
-        topK: this.config.prefetchTopK || 5,
-        tokenBudget: this.config.prefetchTokenBudget || 1500,
-      }),
-      Promise.resolve(inst.facts.queryRelevantFacts(q, 5)),
-    ]);
+    const cooldown = this._getOrCreateCooldown(st.sessionId);
+    cooldown.turnIndex += 1;
 
     const parts = [];
-    if (activeFacts.length > 0) {
+    const deltaBlock = this._consumePendingDeltas(st.sessionId);
+    if (deltaBlock) parts.push(deltaBlock);
+
+    // 新会话第 1 轮：轻量附带最多 3 条活跃的蔡格尼克未完挂念（Open Loops）
+    if (!cooldown.openLoopsInjected) {
+      cooldown.openLoopsInjected = true;
+      const openLoops = inst.facts.listOpenLoops({ status: 'open', limit: 3 });
+      if (openLoops.length > 0) {
+        parts.push(
+          `<open_loops>\n以下是用户近期提及、尚未完全闭环的挂念事项（若当下话题契合可自然关心一句，切勿生硬突兀）：\n` +
+            openLoops
+              .map(
+                (l) =>
+                  `- ${l.topic}${l.tone ? `（${l.tone}）` : ''}：${l.context}${l.check_after ? ` [参考时间: ${l.check_after}]` : ''}`
+              )
+              .join('\n') +
+            `\n</open_loops>`
+        );
+      }
+    }
+
+    // 防线 1：纯寒暄/极短确认直接跳过检索，绝不硬凑噪声
+    if (isTrivialChatter(q)) {
+      const combinedOnly = parts.join('\n\n');
+      return combinedOnly;
+    }
+
+    // 防线 1b：强指代短追问借用上一轮实义词补全查询
+    const effectiveQuery = expandReferentialQuery(q, sessLog.turns);
+
+    // 防线 2：自动预取隔离已常驻 <core_memory> 的核心文件（直查 SQLite 0.05ms，绝不递归扫盘）
+    const corePaths = inst.index.getCorePaths();
+
+    const readGeneration = inst.index._importGeneration || 0;
+    let [searchRes, rawFacts] = await Promise.all([
+      inst.index.search(effectiveQuery, {
+        topK: this.config.prefetchTopK || 5,
+        tokenBudget: this.config.prefetchTokenBudget || 1500,
+        excludePaths: corePaths,
+        strictMode: true,
+        expandLinkedPairs: true,
+      }),
+      Promise.resolve(inst.facts.queryRelevantFacts(effectiveQuery, 5, { minScore: 2 })),
+    ]);
+
+    if (readGeneration !== (inst.index._importGeneration || 0)) {
+      searchRes = await inst.index.search(effectiveQuery, { topK: this.config.prefetchTopK || 5, tokenBudget: this.config.prefetchTokenBudget || 1500, excludePaths: inst.index.getCorePaths(), strictMode: true, expandLinkedPairs: true });
+      rawFacts = inst.facts.queryRelevantFacts(effectiveQuery, 5, { minScore: 2 });
+    }
+
+    // 防线 4：会话级 4 轮冷却去重（最近 4 轮内已完整注入且未修改的内容不重复刷屏）
+    const COOLDOWN_TURNS = 4;
+    const freshResults = [];
+    for (const r of searchRes.results) {
+      const hashKey = r.contentHash || `${r.path}:${r.lineStart}:${r.lineEnd}`;
+      const lastTurn = cooldown.chunks.get(hashKey);
+      if (lastTurn !== undefined && cooldown.turnIndex - lastTurn < COOLDOWN_TURNS) continue;
+      cooldown.chunks.set(hashKey, cooldown.turnIndex);
+      freshResults.push(r);
+    }
+
+    const freshFacts = [];
+    for (const f of rawFacts) {
+      const lastTurn = cooldown.facts.get(f.id);
+      if (lastTurn !== undefined && cooldown.turnIndex - lastTurn < COOLDOWN_TURNS) continue;
+      cooldown.facts.set(f.id, cooldown.turnIndex);
+      freshFacts.push(f);
+    }
+
+    if (freshFacts.length > 0) {
       parts.push(
         `[${inst.meta.name}] 相关关键事实：\n` +
-          activeFacts
+          freshFacts
             .map(
               (f) =>
                 `- [${f.subject} · ${f.predicate}] ${f.object} (自 ${f.valid_from || f.recorded_at.slice(0, 10)}，出处 ${f.source_path})`
@@ -691,11 +866,21 @@ export class MemoryBodyManager {
             .join('\n')
       );
     }
-    if (searchRes.results.length > 0) {
+    if (freshResults.length > 0) {
       parts.push(
         `[${inst.meta.name}] 相关历史记忆：\n` +
-          searchRes.results
-            .map((r, i) => `[${i + 1}] ${r.path}${r.heading ? ` > ${r.heading}` : ''} (L${r.lineStart}-L${r.lineEnd})\n${r.snippet}`)
+          freshResults
+            .map((r, i) => {
+              const roleTag =
+                r.linkedVia === 'summary->fact'
+                  ? ' · 关联事实原貌'
+                  : r.linkedVia === 'fact->summary'
+                    ? ' · 关联关系总结'
+                    : '';
+              const descPart = r.docDescription ? ` (${r.docDescription})` : '';
+              const tonePart = r.tone ? ` [情绪:${r.tone}]` : '';
+              return `[${i + 1}] ${r.path}${descPart}${r.heading ? ` > ${r.heading}` : ''} (L${r.lineStart}-L${r.lineEnd}${roleTag})${tonePart}\n${r.snippet}`;
+            })
             .join('\n\n')
       );
     }
@@ -707,18 +892,122 @@ export class MemoryBodyManager {
       query: q,
       text: combined,
       elapsedMs: searchRes.debug.elapsedMs,
-      results: searchRes.results,
-      facts: activeFacts,
+      results: freshResults,
+      facts: freshFacts,
       at: Date.now(),
     });
     const recalledPaths = [
-      ...searchRes.results.map((r) => r.path),
-      ...activeFacts.map((f) => f.source_path),
+      ...freshResults.map((r) => r.path),
+      ...freshFacts.map((f) => f.source_path?.split('#')[0]),
     ].filter(Boolean);
     if (recalledPaths.length > 0) {
       this.recordActivity(inst.meta.id, { paths: recalledPaths, kind: 'recall', query: q });
     }
     return combined;
+  }
+
+  /**
+   * 采集助手纯文本回复并调度潜意识微沉淀（15s 空闲去抖 / 满 2 轮立即异步触发）
+   */
+  async onAssistantMessage(sessionId, assistantText, { msgId = '' } = {}) {
+    const clean = String(assistantText || '').trim();
+    if (!clean) return;
+
+    const st = this.getSessionState(sessionId);
+    if (st.mode !== 'body' || !st.bodyId) return;
+
+    const inst = await this.getBodyInstance(st.bodyId);
+    const ts = new Date().toISOString();
+    inst.transcripts.push({ role: 'assistant', content: clean.slice(0, 800), timestamp: ts });
+    if (inst.transcripts.length > 60) inst.transcripts.shift();
+
+    const sessLog = this._getOrCreateSessionTranscript(inst, st.sessionId);
+    sessLog.nextSeq += 1;
+    sessLog.turns.push({ seq: sessLog.nextSeq, role: 'assistant', text: clean.slice(0, 1200), msgId, at: ts });
+    if (sessLog.turns.length > 80) sessLog.turns.shift();
+
+    const pendingCount = sessLog.turns.filter((t) => t.seq > sessLog.lastScribedSeq).length;
+    if (sessLog.debounceTimer) clearTimeout(sessLog.debounceTimer);
+    // 连续快聊满 2 轮（4 条增量）时让步 1.5s 再异步微沉淀，避免与紧随其后的首帧渲染撞车；否则走 15s 空闲去抖
+    const delay = pendingCount >= 4 ? Math.min(1500, Math.max(50, this.scribeDebounceMs)) : Math.max(50, this.scribeDebounceMs);
+    sessLog.debounceTimer = setTimeout(() => {
+      sessLog.debounceTimer = null;
+      this.triggerMicroScribe(st.sessionId).catch((err) => {
+        this.logger?.warn?.('[palimpsest] 潜意识微沉淀失败:', err?.message || err);
+      });
+    }, delay);
+    sessLog.debounceTimer.unref?.();
+  }
+
+  /**
+   * 执行一次潜意识微沉淀（单会话增量水印 + 互斥防重入 + 满阈值自动触发深层梦境巩固）
+   */
+  async triggerMicroScribe(sessionId, { modelOverride = null } = {}) {
+    const st = this.getSessionState(sessionId);
+    if (st.mode !== 'body' || !st.bodyId) return { skipped: true, reason: 'stateless' };
+
+    const inst = await this.getBodyInstance(st.bodyId);
+    if (this.microScribeInFlight.has(inst.meta.id)) {
+      return { skipped: true, reason: 'in_flight' };
+    }
+
+    const sessLog = this._getOrCreateSessionTranscript(inst, st.sessionId);
+    const deltaTurns = sessLog.turns.filter((t) => t.seq > sessLog.lastScribedSeq);
+    if (deltaTurns.length === 0) return { skipped: true, reason: 'no_delta' };
+
+    const hostServices = this.hostServicesProvider ? this.hostServicesProvider() : null;
+    if (!hostServices?.llm) {
+      return { skipped: true, reason: 'no_llm' };
+    }
+
+    const targetWatermark = deltaTurns[deltaTurns.length - 1].seq;
+    this.microScribeInFlight.add(inst.meta.id);
+    try {
+      const res = await runMicroScribe({
+        hostServices,
+        bodyInstance: inst,
+        turns: deltaTurns,
+        modelOverride,
+        addFeedback: (fb) => this.addFeedback(inst.meta.id, fb),
+        onDelta: (delta) => this.broadcastDelta(inst.meta.id, delta),
+      });
+
+      // 只要非 no_llm 异常就推进水印，避免同一批寒暄反复重跑
+      if (res.reason !== 'no_llm') {
+        sessLog.lastScribedSeq = Math.max(sessLog.lastScribedSeq, targetWatermark);
+      }
+
+      if (!res.skipped) {
+        this.lastScribeByBody.set(inst.meta.id, { ...res, at: Date.now() });
+        if (res.writtenPaths?.length > 0) {
+          this.recordActivity(inst.meta.id, { paths: res.writtenPaths, kind: 'write', query: '潜意识微沉淀' });
+        }
+        inst.microScribeCountSinceDream += 1;
+        if (
+          this.autoDreamScribeThreshold > 0 &&
+          inst.microScribeCountSinceDream >= this.autoDreamScribeThreshold &&
+          !inst.dream.isRunning()
+        ) {
+          inst.microScribeCountSinceDream = 0;
+          const callDreamModel = await createHostDreamModelCaller(hostServices, { modelOverride });
+          inst.repo
+            .withWriteLock(() =>
+              inst.dream.runDream({
+                trigger: 'auto_scribe_threshold',
+                mergePolicy: this.config.defaultMergePolicy || 'auto',
+                recentTranscripts: inst.transcripts,
+                callDreamModel,
+              })
+            )
+            .catch((err) => {
+              this.logger?.warn?.('[palimpsest] 自动深层梦境巩固失败:', err?.message || err);
+            });
+        }
+      }
+      return res;
+    } finally {
+      this.microScribeInFlight.delete(inst.meta.id);
+    }
   }
 
   getDynamicContextForSession(sessionId) {
@@ -774,6 +1063,8 @@ export class MemoryBodyManager {
       coreFilesCount: coreFiles.length,
       overLimitCount: coreFiles.filter((f) => f.overLimit).length,
       pendingDreamCount: inst.dream.getPendingReviews().length,
+      openLoopsCount: inst.facts.listOpenLoops({ status: 'open', limit: 10 }).length,
+      lastScribe: this.lastScribeByBody.get(inst.meta.id) || null,
       indexStats: inst.index.getStats(),
       factsStats: inst.facts.getStats(),
       git: inst.repo.getStatus(),

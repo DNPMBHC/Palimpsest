@@ -204,7 +204,7 @@ export function parseUnifiedDiff(diffText = '') {
 }
 
 export class MemFsRepo {
-  constructor({ memoryDir, worktreesDir, agentName = '默认记忆助手', authorEmail = 'memory@palimpsest.local' }) {
+  constructor({ memoryDir, worktreesDir, agentName = '默认记忆助手', authorEmail = 'DNPMBHC@gmail.com' }) {
     this.memoryDir = path.resolve(memoryDir);
     this.worktreesDir = worktreesDir
       ? path.resolve(worktreesDir)
@@ -244,7 +244,8 @@ export class MemFsRepo {
 
   runGit(args, { cwd = this.memoryDir, allowFailure = false } = {}) {
     try {
-      return execFileSync('git', args, {
+      // 强制关闭 core.quotepath，确保中文文件名在 status / diff / show 中原样输出 UTF-8
+      return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
         cwd,
         encoding: 'utf8',
         maxBuffer: 16 * 1024 * 1024,
@@ -340,6 +341,7 @@ export class MemFsRepo {
   }
 
   listFiles({ baseDir = this.memoryDir, includeAssets = true } = {}) {
+    if (baseDir === this.memoryDir && this._activeSnapshotDir) baseDir = this._activeSnapshotDir;
     const results = [];
     const walk = (dir) => {
       if (!fs.existsSync(dir)) return;
@@ -414,6 +416,7 @@ export class MemFsRepo {
   }
 
   readFile(relPath, { startLine, endLine, baseDir = this.memoryDir } = {}) {
+    if (baseDir === this.memoryDir && this._activeSnapshotDir) baseDir = this._activeSnapshotDir;
     const { relPath: norm, fullPath } = this.resolveSafePath(relPath, baseDir);
     if (!fs.existsSync(fullPath)) {
       throw new Error(`记忆文件不存在: ${norm}`);
@@ -530,9 +533,30 @@ export class MemFsRepo {
       }
     }
 
-    // 目录归属隐式索引边（若子目录有 MEMORY.md 且未显式链接，则连一条弱边，保证图谱连通性）
+    // 目录归属隐式索引边：子目录 MEMORY.md -> 子文件，以及根/父级 MEMORY.md -> 子目录 MEMORY.md，保证整张记忆图谱从根可达
     for (const f of files) {
-      if (!f.isMarkdown || /(^|\/)MEMORY\.md$/i.test(f.path)) continue;
+      if (!f.isMarkdown) continue;
+      if (/(^|\/)MEMORY\.md$/i.test(f.path)) {
+        if (f.path === 'MEMORY.md') continue;
+        const dir = path.posix.dirname(f.path);
+        const parentDir = path.posix.dirname(dir);
+        const parentIdx =
+          parentDir && parentDir !== '.' && fileSet.has(`${parentDir}/MEMORY.md`)
+            ? `${parentDir}/MEMORY.md`
+            : fileSet.has('MEMORY.md')
+              ? 'MEMORY.md'
+              : null;
+        if (parentIdx && parentIdx !== f.path) {
+          const key = `${parentIdx}->${f.path}`;
+          if (!seenEdge.has(key)) {
+            seenEdge.add(key);
+            edges.push({ source: parentIdx, target: f.path, kind: 'index', label: dir });
+            nodeMap.get(parentIdx).outDegree += 1;
+            nodeMap.get(f.path).inDegree += 1;
+          }
+        }
+        continue;
+      }
       const dir = path.posix.dirname(f.path);
       if (dir && dir !== '.') {
         const idxPath = `${dir}/MEMORY.md`;
@@ -718,14 +742,16 @@ export class MemFsRepo {
           message: `${f.path} 缺少 YAML frontmatter（name / description）`,
         });
       }
-      if (f.chars > (f.limit || MAX_FILE_CHARS)) {
+      const isAppendOnlyLedger = /^(reference\/episodes\/.+\.md|timeline\/events\.md)$/i.test(f.path);
+      const effectiveLimit = f.limit || (isAppendOnlyLedger ? 600000 : MAX_FILE_CHARS);
+      if (f.chars > effectiveLimit) {
         issues.push({
           id: `oversize:${f.path}`,
           severity: 'warning',
           code: 'OVERSIZE_FILE',
           path: f.path,
           fixable: false,
-          message: `${f.path} 长度为 ${f.chars} 字符，超过建议上限 ${f.limit || MAX_FILE_CHARS}，建议拆分`,
+          message: `${f.path} 长度为 ${f.chars} 字符，超过建议上限 ${effectiveLimit}，建议拆分`,
         });
       }
       for (const link of f.links) {
@@ -804,6 +830,31 @@ export class MemFsRepo {
         fixed.push(`已生成目录索引 ${issue.path}`);
       }
     }
+
+    // 确保根 MEMORY.md 显式链接到所有子目录 MEMORY.md，消除孤岛子图
+    const allAfter = this.listFiles({ includeAssets: false }).filter((x) => x.isMarkdown);
+    const subIndexes = allAfter
+      .filter((x) => x.path !== 'MEMORY.md' && /(^|\/)MEMORY\.md$/i.test(x.path))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    if (subIndexes.length > 0 && allAfter.some((x) => x.path === 'MEMORY.md')) {
+      const rootFile = this.readFile('MEMORY.md');
+      const existingRootLinks = new Set((rootFile.links || []).map((l) => l.target));
+      const missingSubLinks = subIndexes.filter((idx) => !existingRootLinks.has(idx.path));
+      if (missingSubLinks.length > 0) {
+        const appendLines = missingSubLinks.map((idx) => {
+          const dirName = path.posix.dirname(idx.path);
+          return `- [${dirName}/](${idx.path}) — ${dirName} 目录索引`;
+        });
+        const baseRaw = rootFile.raw.trimEnd();
+        const hasSection = /^##\s+已建档子目录索引/m.test(baseRaw);
+        const nextRoot = hasSection
+          ? `${baseRaw}\n${appendLines.join('\n')}\n`
+          : `${baseRaw}\n\n## 已建档子目录索引\n${appendLines.join('\n')}\n`;
+        this.writeFile('MEMORY.md', nextRoot, { autoCommit: false });
+        fixed.push(`已在根 MEMORY.md 挂载 ${missingSubLinks.length} 个子目录索引链接`);
+      }
+    }
+
     if (fixed.length > 0 || report.issues.some((i) => i.code === 'GIT_DIRTY')) {
       this.commitAll(`lint: 自动修复 ${fixed.length} 项记忆规范问题`);
     }
@@ -840,7 +891,7 @@ export class MemFsRepo {
     const stableSections = [
       `<system_instructions>\n${baseInstruction}\n</system_instructions>`,
       `<core_memory>\n${coreBlocks.join('\n\n')}\n</core_memory>`,
-      `<memory_index_tree>\n以下为外部按需记忆目录树（可用 memory_search / memory_read 按需深入）：\n${treeLines.join('\n') || '(空)'}\n</memory_index_tree>`,
+      `<memory_index_tree>\n以下为外部按需记忆目录树（可用 palimpsest_memory_search / palimpsest_memory_read 按需深入）：\n${treeLines.join('\n') || '(空)'}\n</memory_index_tree>`,
     ];
     if (skillsSummary) {
       stableSections.push(`<available_skills>\n${skillsSummary}\n</available_skills>`);

@@ -1,3 +1,4 @@
+import { getSegmentBudget } from './context-budget.mjs';
 /**
  * Palimpsest 多源聊天记录导入与超长对话智能分段引擎（零外部依赖）
  *
@@ -13,16 +14,172 @@
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
 const MAX_ZIP_ENTRY_BYTES = 80 * 1024 * 1024; // 单文件解压上限 80MB
 const TIME_GAP_MS = 4 * 60 * 60 * 1000; // 4 小时视作自然时间断层
 
+function parseZip64Extra(extraBuf, needUncomp, needComp, needOffset) {
+  let pos = 0;
+  const out = {};
+  while (pos + 4 <= extraBuf.length) {
+    const headerId = extraBuf.readUInt16LE(pos);
+    const dataSize = extraBuf.readUInt16LE(pos + 2);
+    pos += 4;
+    if (pos + dataSize > extraBuf.length) break;
+    if (headerId === 0x0001) {
+      let p = pos;
+      if (needUncomp && p + 8 <= pos + dataSize) {
+        out.uncompSize = Number(extraBuf.readBigUInt64LE(p));
+        p += 8;
+      }
+      if (needComp && p + 8 <= pos + dataSize) {
+        out.compSize = Number(extraBuf.readBigUInt64LE(p));
+        p += 8;
+      }
+      if (needOffset && p + 8 <= pos + dataSize) {
+        out.localHeaderOffset = Number(extraBuf.readBigUInt64LE(p));
+        p += 8;
+      }
+      break;
+    }
+    pos += dataSize;
+  }
+  return out;
+}
+
 /**
- * 纯 Node 零依赖 ZIP 解压器（支持 Store=0 与 Deflate=8）
+ * 基于磁盘随机读取的零依赖 ZIP 阅读器（支持标准 ZIP 与 ZIP64）
+ * 仅读取末尾中央目录，按需解压单个条目，170MB+ 官方导出包可毫秒级建索引且不爆内存
  */
-export function extractZipEntries(buf) {
+export class ZipArchiveReader {
+  constructor(filePath) {
+    this.filePath = filePath;
+    this.fd = fs.openSync(filePath, 'r');
+    this.fileSize = fs.fstatSync(this.fd).size;
+    this.entries = new Map();
+    this._indexCentralDirectory();
+  }
+
+  _readAt(offset, length) {
+    const len = Math.max(0, Math.min(length, this.fileSize - offset));
+    const buf = Buffer.allocUnsafe(len);
+    let total = 0;
+    while (total < len) {
+      const n = fs.readSync(this.fd, buf, total, len - total, offset + total);
+      if (n <= 0) break;
+      total += n;
+    }
+    return total === len ? buf : buf.subarray(0, total);
+  }
+
+  _indexCentralDirectory() {
+    if (this.fileSize < 22) throw new Error('无效的压缩包文件');
+    const tailLen = Math.min(this.fileSize, 65557);
+    const tailOffset = this.fileSize - tailLen;
+    const tail = this._readAt(tailOffset, tailLen);
+
+    let eocdRel = -1;
+    for (let i = tail.length - 22; i >= 0; i -= 1) {
+      if (tail.readUInt32LE(i) === 0x06054b50) {
+        eocdRel = i;
+        break;
+      }
+    }
+    if (eocdRel === -1) throw new Error('未能识别 ZIP 压缩包目录结构');
+
+    let entryCount = tail.readUInt16LE(eocdRel + 10);
+    let cdSize = tail.readUInt32LE(eocdRel + 12);
+    let cdOffset = tail.readUInt32LE(eocdRel + 16);
+
+    // 兼容 ZIP64 EOCD
+    if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      const locOffset = tailOffset + eocdRel - 20;
+      if (locOffset >= 0) {
+        const loc = this._readAt(locOffset, 20);
+        if (loc.length === 20 && loc.readUInt32LE(0) === 0x07064b50) {
+          const z64Offset = Number(loc.readBigUInt64LE(8));
+          const z64 = this._readAt(z64Offset, 56);
+          if (z64.length >= 56 && z64.readUInt32LE(0) === 0x06064b50) {
+            entryCount = Number(z64.readBigUInt64LE(32));
+            cdSize = Number(z64.readBigUInt64LE(40));
+            cdOffset = Number(z64.readBigUInt64LE(48));
+          }
+        }
+      }
+    }
+
+    const cdBuf = this._readAt(cdOffset, cdSize);
+    let cursor = 0;
+    for (let i = 0; i < entryCount; i += 1) {
+      if (cursor + 46 > cdBuf.length || cdBuf.readUInt32LE(cursor) !== 0x02014b50) break;
+      const method = cdBuf.readUInt16LE(cursor + 10);
+      let compSize = cdBuf.readUInt32LE(cursor + 20);
+      let uncompSize = cdBuf.readUInt32LE(cursor + 24);
+      const nameLen = cdBuf.readUInt16LE(cursor + 28);
+      const extraLen = cdBuf.readUInt16LE(cursor + 30);
+      const commentLen = cdBuf.readUInt16LE(cursor + 32);
+      let localHeaderOffset = cdBuf.readUInt32LE(cursor + 42);
+
+      const name = cdBuf.toString('utf8', cursor + 46, cursor + 46 + nameLen);
+      if (extraLen > 0 && (uncompSize === 0xffffffff || compSize === 0xffffffff || localHeaderOffset === 0xffffffff)) {
+        const extra = cdBuf.subarray(cursor + 46 + nameLen, cursor + 46 + nameLen + extraLen);
+        const z64 = parseZip64Extra(extra, uncompSize === 0xffffffff, compSize === 0xffffffff, localHeaderOffset === 0xffffffff);
+        if (z64.uncompSize !== undefined) uncompSize = z64.uncompSize;
+        if (z64.compSize !== undefined) compSize = z64.compSize;
+        if (z64.localHeaderOffset !== undefined) localHeaderOffset = z64.localHeaderOffset;
+      }
+      cursor += 46 + nameLen + extraLen + commentLen;
+      if (name.endsWith('/')) continue;
+      this.entries.set(name, { name, method, compSize, uncompSize, localHeaderOffset });
+    }
+  }
+
+  has(name) {
+    return this.entries.has(name);
+  }
+
+  listNames() {
+    return [...this.entries.keys()];
+  }
+
+  readEntry(name, { maxBytes = MAX_ZIP_ENTRY_BYTES } = {}) {
+    const meta = this.entries.get(name);
+    if (!meta) return null;
+    if (meta.uncompSize > maxBytes) {
+      throw new Error(`压缩包条目 ${name} 超过大小上限 (${Math.round(maxBytes / 1024 / 1024)}MB)`);
+    }
+    const lh = this._readAt(meta.localHeaderOffset, 30);
+    if (lh.length < 30 || lh.readUInt32LE(0) !== 0x04034b50) return null;
+    const lhNameLen = lh.readUInt16LE(26);
+    const lhExtraLen = lh.readUInt16LE(28);
+    const dataStart = meta.localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+    const compressed = this._readAt(dataStart, meta.compSize);
+    if (meta.method === 0) return compressed;
+    if (meta.method === 8) {
+      return zlib.inflateRawSync(compressed, { maxOutputLength: maxBytes });
+    }
+    throw new Error(`不支持的 ZIP 压缩算法: ${meta.method}`);
+  }
+
+  close() {
+    if (this.fd !== null) {
+      try {
+        fs.closeSync(this.fd);
+      } catch {
+        // ignore
+      }
+      this.fd = null;
+    }
+  }
+}
+
+/**
+ * 纯 Node 零依赖内存 ZIP 解压器（支持 Store=0 与 Deflate=8）
+ */
+export function extractZipEntries(buf, { filter = null } = {}) {
   const buffer = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
   if (buffer.length < 22) throw new Error('无效的压缩包文件');
 
@@ -56,6 +213,7 @@ export function extractZipEntries(buf) {
     cursor += 46 + nameLen + extraLen + commentLen;
 
     if (name.endsWith('/') || uncompSize > MAX_ZIP_ENTRY_BYTES) continue;
+    if (typeof filter === 'function' && !filter(name)) continue;
     if (localHeaderOffset + 30 > buffer.length) continue;
     if (buffer.readUInt32LE(localHeaderOffset) !== 0x04034b50) continue;
 
@@ -107,15 +265,110 @@ export function cleanMessageText(raw = '') {
     .replace(/\r\n/g, '\n')
     .trim();
   if (!text) return '';
-  // 对单条极端冗长的纯堆栈/代码块做温和压缩，保留首尾上下文
-  if (text.length > 4500) {
-    text = `${text.slice(0, 2600)}\n\n[…中间省略 ${text.length - 3800} 字较长文本…]\n\n${text.slice(-1200)}`;
-  }
   return text;
 }
 
 /**
- * 解析 DeepSeek 网页版官方导出单条会话（树形 mapping + fragments）
+ * 解析 DeepSeek 网页版官方导出 v3 单会话（chat_sessions/<id>.json: messages 数组 + parent_id + current_message_id + fragments）
+ */
+export function parseDeepSeekV3Session(session) {
+  if (!session || typeof session !== 'object' || !Array.isArray(session.messages)) return null;
+  const rawNodes = session.messages.filter((m) => m && typeof m === 'object' && m.id !== undefined && m.id !== null);
+  if (rawNodes.length === 0) return null;
+
+  const byId = new Map();
+  const childrenMap = new Map();
+  const roots = [];
+  for (const node of rawNodes) {
+    byId.set(node.id, node);
+    const pid = node.parent_id;
+    if (pid === null || pid === undefined) {
+      roots.push(node);
+    } else {
+      if (!childrenMap.has(pid)) childrenMap.set(pid, []);
+      childrenMap.get(pid).push(node);
+    }
+  }
+
+  // 优先沿着 current_message_id 回溯主分支（精确还原用户在 DeepSeek 网页端看到的当前分支）
+  let branch = [];
+  if (session.current_message_id !== null && session.current_message_id !== undefined && byId.has(session.current_message_id)) {
+    const visited = new Set();
+    let cur = byId.get(session.current_message_id);
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      branch.push(cur);
+      cur = cur.parent_id !== null && cur.parent_id !== undefined ? byId.get(cur.parent_id) : null;
+    }
+    branch.reverse();
+  } else {
+    // 回退：从根节点沿最后一个子节点遍历最新分支
+    const visited = new Set();
+    let cur = roots[roots.length - 1] || rawNodes[0];
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      branch.push(cur);
+      const kids = childrenMap.get(cur.id) || [];
+      cur = kids.length > 0 ? kids[kids.length - 1] : null;
+    }
+  }
+
+  const messages = [];
+  let attachmentCount = 0;
+
+  for (const node of branch) {
+    const rawRole = String(node.role || '').toUpperCase();
+    const role = rawRole === 'USER' || rawRole === 'HUMAN' ? 'user' : rawRole === 'ASSISTANT' || rawRole === 'MODEL' ? 'assistant' : null;
+    if (!role) continue;
+    const ts = toIsoTime(node.inserted_at || node.created_at || node.timestamp);
+    const textParts = [];
+    const fileLabels = [];
+
+    for (const frag of Array.isArray(node.fragments) ? node.fragments : []) {
+      const ftype = String(frag?.type || '').toUpperCase();
+      if (ftype === 'REQUEST' || ftype === 'RESPONSE' || ftype === 'TEXT') {
+        const c = String(frag.content || '').trim();
+        if (c) textParts.push(c);
+      } else if (ftype === 'FILE' && Array.isArray(frag.files)) {
+        for (const f of frag.files) {
+          attachmentCount += 1;
+          const fname = String(f?.file_name || '附件').trim();
+          fileLabels.push(f?.is_image ? `[图片: ${fname}]` : `[附件: ${fname}]`);
+        }
+      }
+      // 刻意过滤 THINK / TOOL_SEARCH / TOOL_OPEN / CONTENT_RISK 等内部过程噪声
+    }
+
+    if (fileLabels.length > 0) {
+      textParts.push(fileLabels.join(' '));
+    }
+
+    const cleaned = cleanMessageText(textParts.join('\n\n'));
+    if (cleaned) {
+      messages.push({ id: node.id, role, text: cleaned, timestamp: ts });
+    }
+  }
+
+  if (messages.length === 0) return null;
+  const createdAt = toIsoTime(session.inserted_at || session.created_at) || messages[0]?.timestamp || '';
+  const updatedAt = toIsoTime(session.updated_at || session.update_time) || messages[messages.length - 1]?.timestamp || createdAt;
+  const fallbackTitle = (messages.find((m) => m.role === 'user')?.text || messages[0].text || '').replace(/\s+/g, ' ').slice(0, 36);
+
+  return {
+    id: String(session.id || crypto.createHash('sha1').update(`${fallbackTitle}:${createdAt}:${messages.length}`).digest('hex').slice(0, 12)),
+    title: String(session.title || '').trim() || fallbackTitle || '未命名对话',
+    pinned: Boolean(session.pinned),
+    archived: Boolean(session.archived || session.is_archived),
+    source: 'deepseek-v3',
+    createdAt,
+    updatedAt,
+    attachmentCount,
+    messages,
+  };
+}
+
+/**
+ * 解析 DeepSeek 网页版官方导出单条会话（v1/v2 树形 mapping + fragments）
  */
 function parseDeepSeekConversation(conv) {
   const mapping = conv?.mapping;
@@ -158,11 +411,11 @@ function parseDeepSeekConversation(conv) {
         }
         if (reqParts.length > 0) {
           const cleaned = cleanMessageText(reqParts.join('\n\n'));
-          if (cleaned) messages.push({ role: 'user', text: cleaned, timestamp: ts });
+          if (cleaned) messages.push({ id: `${msg.id || curId}:user`, role: 'user', text: cleaned, timestamp: ts });
         }
         if (resParts.length > 0) {
           const cleaned = cleanMessageText(resParts.join('\n\n'));
-          if (cleaned) messages.push({ role: 'assistant', text: cleaned, timestamp: ts });
+          if (cleaned) messages.push({ id: `${msg.id || curId}:assistant`, role: 'assistant', text: cleaned, timestamp: ts });
         }
       } else if (msg.content || msg.text) {
         const rawRole = String(msg.role || msg.author?.role || '').toLowerCase();
@@ -174,7 +427,7 @@ function parseDeepSeekConversation(conv) {
           else if (Array.isArray(msg.content)) rawText = msg.content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n');
           else if (typeof msg.text === 'string') rawText = msg.text;
           const cleaned = cleanMessageText(rawText);
-          if (cleaned) messages.push({ role, text: cleaned, timestamp: ts || toIsoTime(msg.create_time) });
+          if (cleaned) messages.push({ id: msg.id || curId, role, text: cleaned, timestamp: ts || toIsoTime(msg.create_time) });
         }
       }
     }
@@ -235,7 +488,7 @@ function parseGenericJsonConversations(parsed, filename = 'import.json') {
               : '';
         const cleaned = cleanMessageText(txt);
         if (cleaned) {
-          messages.push({ role, text: cleaned, timestamp: toIsoTime(m.timestamp || m.created_at || m.inserted_at) });
+          messages.push({ id: m.id || m.uuid, role, text: cleaned, timestamp: toIsoTime(m.timestamp || m.created_at || m.inserted_at) });
         }
       }
       if (messages.length > 0) {
@@ -261,15 +514,15 @@ function parseGenericJsonConversations(parsed, filename = 'import.json') {
       const role = rawRole === 'user' || rawRole === 'human' ? 'user' : rawRole === 'assistant' || rawRole === 'model' ? 'assistant' : null;
       if (!role) continue;
       const cleaned = cleanMessageText(typeof m.content === 'string' ? m.content : m.text || '');
-      if (cleaned) messages.push({ role, text: cleaned, timestamp: toIsoTime(m.timestamp || m.created_at) });
+      if (cleaned) messages.push({ id: m.id || m.uuid, role, text: cleaned, timestamp: toIsoTime(m.timestamp || m.created_at) });
     }
     if (messages.length > 0) {
       out.push({
         id: crypto.createHash('sha1').update(filename + messages.length).digest('hex').slice(0, 12),
         title: path.basename(filename, path.extname(filename)),
         source: 'archive',
-        createdAt: messages[0].timestamp || new Date().toISOString(),
-        updatedAt: messages[messages.length - 1].timestamp || new Date().toISOString(),
+        createdAt: messages[0].timestamp || '',
+        updatedAt: messages[messages.length - 1].timestamp || '',
         messages,
       });
     }
@@ -310,18 +563,18 @@ function parseTextConversation(text, filename = 'chat.txt') {
   const now = new Date().toISOString();
   return [
     {
-      id: crypto.createHash('sha1').update(filename + text.slice(0, 200)).digest('hex').slice(0, 12),
+      id: crypto.createHash('sha1').update(filename + text).digest('hex').slice(0, 12),
       title: path.basename(filename, path.extname(filename)),
       source: 'file',
-      createdAt: now,
-      updatedAt: now,
+      createdAt: '',
+      updatedAt: '',
       messages,
     },
   ];
 }
 
 /**
- * 统一解析上传的文件 Buffer（支持 .zip / .json / .md / .txt）
+ * 统一解析上传的文件 Buffer（支持 DeepSeek v3/v2/v1 .zip、ChatGPT .zip/.json、Markdown/TXT）
  */
 export function parseUploadedExport(filename, buffer) {
   const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
@@ -330,36 +583,67 @@ export function parseUploadedExport(filename, buffer) {
 
   let conversations = [];
   if (isZip) {
-    const entries = extractZipEntries(buf);
-    // 优先查找 conversations.json
-    const jsonEntries = [...entries.entries()].filter(([name]) => /\.json$/i.test(name) && !name.startsWith('__MACOSX/'));
-    jsonEntries.sort((a, b) => {
-      const aConv = /conversations\.json$/i.test(a[0]) ? 0 : 1;
-      const bConv = /conversations\.json$/i.test(b[0]) ? 0 : 1;
-      return aConv - bConv;
+    // 跳过媒体附件与 __MACOSX 目录，避免解压无用图片
+    const entries = extractZipEntries(buf, {
+      filter: (name) => !name.startsWith('__MACOSX/') && !/_files\//.test(name) && /\.(json|md|txt)$/i.test(name),
     });
-    for (const [entryName, data] of jsonEntries) {
-      try {
-        const parsed = JSON.parse(data.toString('utf8'));
-        const list = parseGenericJsonConversations(parsed, entryName);
-        if (list.length > 0) {
-          conversations.push(...list);
-          if (/conversations\.json$/i.test(entryName)) break;
+
+    // 优先检测 DeepSeek 官方导出 v3（chat_sessions/<id>.json）
+    const v3SessionEntries = [...entries.entries()].filter(([name]) => /^chat_sessions\/[^/]+\.json$/i.test(name));
+    if (v3SessionEntries.length > 0) {
+      for (const [, data] of v3SessionEntries) {
+        try {
+          const parsed = JSON.parse(data.toString('utf8'));
+          const conv = parseDeepSeekV3Session(parsed);
+          if (conv) conversations.push(conv);
+        } catch {
+          // skip malformed session json
         }
-      } catch {
-        // skip unrelated json
       }
     }
+
+    if (conversations.length === 0) {
+      // 查找 conversations.json 或其他 JSON
+      const jsonEntries = [...entries.entries()].filter(([name]) => /\.json$/i.test(name) && !/^(manifest|user|chat_session_index)\.json$/i.test(path.posix.basename(name)));
+      jsonEntries.sort((a, b) => {
+        const aConv = /conversations\.json$/i.test(a[0]) ? 0 : 1;
+        const bConv = /conversations\.json$/i.test(b[0]) ? 0 : 1;
+        return aConv - bConv;
+      });
+      for (const [entryName, data] of jsonEntries) {
+        try {
+          const parsed = JSON.parse(data.toString('utf8'));
+          if (parsed && !Array.isArray(parsed) && Array.isArray(parsed.messages) && parsed.messages.some((m) => Array.isArray(m?.fragments))) {
+            const v3 = parseDeepSeekV3Session(parsed);
+            if (v3) conversations.push(v3);
+            continue;
+          }
+          const list = parseGenericJsonConversations(parsed, entryName);
+          if (list.length > 0) {
+            conversations.push(...list);
+            if (/conversations\.json$/i.test(entryName)) break;
+          }
+        } catch {
+          // skip unrelated json
+        }
+      }
+    }
+
     if (conversations.length === 0) {
       for (const [entryName, data] of entries.entries()) {
-        if (/\.(md|txt)$/i.test(entryName) && !entryName.startsWith('__MACOSX/')) {
+        if (/\.(md|txt)$/i.test(entryName)) {
           conversations.push(...parseTextConversation(data.toString('utf8'), entryName));
         }
       }
     }
   } else if (lower.endsWith('.json')) {
     const parsed = JSON.parse(buf.toString('utf8'));
-    conversations = parseGenericJsonConversations(parsed, filename);
+    if (parsed && !Array.isArray(parsed) && Array.isArray(parsed.messages) && parsed.messages.some((m) => Array.isArray(m?.fragments))) {
+      const v3 = parseDeepSeekV3Session(parsed);
+      conversations = v3 ? [v3] : [];
+    } else {
+      conversations = parseGenericJsonConversations(parsed, filename);
+    }
   } else {
     conversations = parseTextConversation(buf.toString('utf8'), filename);
   }
@@ -367,6 +651,215 @@ export function parseUploadedExport(filename, buffer) {
   // 按最新时间倒序排列方便用户挑选
   conversations.sort((a, b) => String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt)));
   return conversations;
+}
+
+/**
+ * 打开磁盘上的导出压缩包或单文件（DeepSeek v3 支持零解压全量建索引 + 按需加载单条会话）
+ * 返回统一句柄：{ filename, format, totalCount, listSummaries(importedSet), loadConversation(id), close() }
+ */
+export function openExportArchive(filePath, filename = path.basename(filePath)) {
+  const lower = String(filename || filePath || '').toLowerCase();
+  const fdProbe = fs.openSync(filePath, 'r');
+  let isZip = lower.endsWith('.zip');
+  try {
+    const magic = Buffer.allocUnsafe(4);
+    const n = fs.readSync(fdProbe, magic, 0, 4, 0);
+    if (n === 4 && magic.readUInt32LE(0) === 0x04034b50) isZip = true;
+  } finally {
+    fs.closeSync(fdProbe);
+  }
+
+  if (isZip) {
+    const reader = new ZipArchiveReader(filePath);
+    const names = reader.listNames();
+    const indexEntryName = names.find((n) => /(^|\/)chat_session_index\.json$/i.test(n) && !n.startsWith('__MACOSX/'));
+    const v3JsonNames = names.filter((n) => /(^|\/)chat_sessions\/[^/]+\.json$/i.test(n) && !n.startsWith('__MACOSX/'));
+
+    if (indexEntryName || v3JsonNames.length > 0) {
+      // DeepSeek 官方导出 v3：毫秒级建索引，完全不解压 1000+ 附件与未勾选会话
+      const prefix = indexEntryName ? indexEntryName.slice(0, indexEntryName.length - 'chat_session_index.json'.length) : '';
+      const entryById = new Map();
+      for (const n of v3JsonNames) {
+        const base = path.posix.basename(n, '.json');
+        entryById.set(base, n);
+      }
+
+      const indexRows = [];
+      if (indexEntryName) {
+        try {
+          const rawIdx = JSON.parse(reader.readEntry(indexEntryName).toString('utf8'));
+          if (Array.isArray(rawIdx)) {
+            for (const item of rawIdx) {
+              const id = String(item?.id || '').trim();
+              if (!id) continue;
+              const entryName = entryById.get(id) || `${prefix}chat_sessions/${id}.json`;
+              if (!reader.has(entryName)) continue;
+              const msgCount = Number(item.message_count || 0);
+              indexRows.push({
+                id,
+                title: String(item.title || '').trim() || `对话 ${id.slice(0, 8)}`,
+                pinned: Boolean(item.pinned),
+                archived: Boolean(item.archived || item.is_archived),
+                source: 'deepseek-v3',
+                createdAt: toIsoTime(item.inserted_at || item.created_at),
+                updatedAt: toIsoTime(item.updated_at || item.inserted_at),
+                messageCount: msgCount > 0 ? msgCount : null,
+                entryName,
+              });
+            }
+          }
+        } catch {
+          // fallback to scanning v3JsonNames below
+        }
+      }
+
+      if (indexRows.length === 0) {
+        for (const [id, entryName] of entryById.entries()) {
+          indexRows.push({
+            id,
+            title: `对话 ${id.slice(0, 8)}`,
+            pinned: false,
+            source: 'deepseek-v3',
+            createdAt: '',
+            updatedAt: '',
+            messageCount: 0,
+            entryName,
+          });
+        }
+      }
+
+      indexRows.sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt));
+      });
+
+      const rowMap = new Map(indexRows.map((r) => [r.id, r]));
+      const loadedCache = new Map(); // id -> parsed conversation
+
+      const loadConversation = (id) => {
+        const key = String(id);
+        if (loadedCache.has(key)) return loadedCache.get(key);
+        const row = rowMap.get(key);
+        if (!row) return null;
+        const buf = reader.readEntry(row.entryName);
+        if (!buf) return null;
+        const parsed = JSON.parse(buf.toString('utf8'));
+        const conv = parseDeepSeekV3Session(parsed);
+        if (conv) {
+          loadedCache.set(key, conv);
+          // 缓存上限控制，防止内存膨胀
+          if (loadedCache.size > 32) {
+            const oldest = loadedCache.keys().next().value;
+            loadedCache.delete(oldest);
+          }
+        }
+        return conv;
+      };
+
+      return {
+        filename,
+        format: 'deepseek-v3-zip',
+        totalCount: indexRows.length,
+        listSummaries(importedSet = new Set()) {
+          return indexRows.map((r) => {
+            const cached = loadedCache.get(r.id);
+            if (cached) return summarizeConversation(cached, importedSet);
+            // 基于消息条数给出轻量估算，若无法识别消息数则置为 null（不显示虚假数字），点击预览后精确回填
+            const knownCount = Number(r.messageCount) > 0 ? Number(r.messageCount) : null;
+            const estChunks = knownCount ? Math.max(1, Math.ceil(knownCount / 18)) : null;
+            return {
+              id: r.id,
+              title: r.title,
+              pinned: r.pinned,
+              archived: Boolean(r.archived),
+              source: r.source,
+              createdAt: r.createdAt,
+              updatedAt: r.updatedAt,
+              messageCount: knownCount,
+              totalChars: 0,
+              estimatedChunks: estChunks,
+              isLong: Boolean(knownCount && knownCount >= 40),
+              alreadyImported: importedSet.has(r.id),
+              preview: '',
+              lazy: true,
+            };
+          });
+        },
+        loadConversation,
+        close() {
+          loadedCache.clear();
+          reader.close();
+        },
+      };
+    }
+
+    // 非 v3 ZIP（DeepSeek v1/v2 conversations.json、ChatGPT zip、或 MD/TXT zip）：仅解压文本/JSON，跳过媒体
+    let conversations = [];
+    try {
+      const jsonNames = names.filter((n) => /\.json$/i.test(n) && !n.startsWith('__MACOSX/') && !/_files\//.test(n));
+      jsonNames.sort((a, b) => (/conversations\.json$/i.test(a) ? 0 : 1) - (/conversations\.json$/i.test(b) ? 0 : 1));
+      for (const entryName of jsonNames) {
+        try {
+          const data = reader.readEntry(entryName);
+          if (!data) continue;
+          const parsed = JSON.parse(data.toString('utf8'));
+          const list = parseGenericJsonConversations(parsed, entryName);
+          if (list.length > 0) {
+            conversations.push(...list);
+            if (/conversations\.json$/i.test(entryName)) break;
+          }
+        } catch {
+          // skip
+        }
+      }
+      if (conversations.length === 0) {
+        for (const entryName of names) {
+          if (/\.(md|txt)$/i.test(entryName) && !entryName.startsWith('__MACOSX/')) {
+            const data = reader.readEntry(entryName);
+            if (data) conversations.push(...parseTextConversation(data.toString('utf8'), entryName));
+          }
+        }
+      }
+    } finally {
+      reader.close();
+    }
+
+    conversations.sort((a, b) => String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt)));
+    const convMap = new Map(conversations.map((c) => [c.id, c]));
+    return {
+      filename,
+      format: 'archive-zip',
+      totalCount: conversations.length,
+      listSummaries(importedSet = new Set()) {
+        return conversations.map((c) => summarizeConversation(c, importedSet));
+      },
+      loadConversation(id) {
+        return convMap.get(String(id)) || null;
+      },
+      close() {
+        convMap.clear();
+      },
+    };
+  }
+
+  // 非 ZIP 单文件（.json / .md / .txt）
+  const buf = fs.readFileSync(filePath);
+  const conversations = parseUploadedExport(filename, buf);
+  const convMap = new Map(conversations.map((c) => [c.id, c]));
+  return {
+    filename,
+    format: lower.endsWith('.json') ? 'json' : 'text',
+    totalCount: conversations.length,
+    listSummaries(importedSet = new Set()) {
+      return conversations.map((c) => summarizeConversation(c, importedSet));
+    },
+    loadConversation(id) {
+      return convMap.get(String(id)) || null;
+    },
+    close() {
+      convMap.clear();
+    },
+  };
 }
 
 /**
@@ -379,91 +872,112 @@ export function summarizeConversation(conv, importedSet = new Set()) {
   return {
     id: conv.id,
     title: conv.title || '未命名对话',
+    pinned: Boolean(conv.pinned),
     source: conv.source || 'archive',
     createdAt: conv.createdAt || '',
     updatedAt: conv.updatedAt || conv.createdAt || '',
     messageCount: conv.messages?.length || 0,
     totalChars,
+    attachmentCount: conv.attachmentCount || 0,
     estimatedChunks: segments.length,
     isLong: totalChars > 10000 || segments.length > 1,
     alreadyImported: importedSet.has(conv.id),
     preview: firstUser.slice(0, 120),
+    lazy: false,
   };
+}
+
+/**
+ * 根据目标模型上下文窗口计算安全分段预算（小上下文窗口自动收紧，防止截断丢失细节）
+ */
+export function estimateSegmentBudget(modelInfo = null) {
+  return getSegmentBudget(modelInfo);
+}
+
+const TRIVIAL_SEGMENT_RE =
+  /^(嗯+|哦+|好(的|吧|呀|哒)?|行|可以|明白|收到|知道(了)?|谢谢|感谢|多谢|继续|ok|okay|yes|no|thanks|thx|你好|hi|hello|在吗|测试|test)+[!！。.,，?？~～\s]*$/i;
+
+/**
+ * 判断分段是否仅包含极短无意义寒暄，可直接跳过模型调用以节省耗时
+ */
+export function isTrivialSegment(seg) {
+  if (!seg) return true;
+  if ((seg.messageCount || 0) > 2) return false;
+  const userText = String(seg.userText || '').trim();
+  if (!userText) return seg.chars < 40;
+  const meaningful = userText.replace(/[\s\p{P}\p{S}]+/gu, '');
+  if (meaningful.length < 6 && TRIVIAL_SEGMENT_RE.test(userText)) return true;
+  return false;
 }
 
 /**
  * L1 · 智能分段算法：按时间断层（>4h）与完整问答轮次切分超长对话，段间保留 2 轮上下文重叠
  */
-export function segmentSingleConversation(conv, { targetChars = 6500, hardMaxChars = 9000, overlapMessages = 2 } = {}) {
-  const msgs = conv?.messages || [];
-  if (msgs.length === 0) return [];
-
-  const segments = [];
-  let current = [];
-  let currentChars = 0;
-
-  const pushSegment = () => {
-    if (current.length === 0) return;
-    const firstTs = current.find((m) => m.timestamp)?.timestamp || conv.createdAt || '';
-    const lastTs = [...current].reverse().find((m) => m.timestamp)?.timestamp || conv.updatedAt || firstTs;
-    const formatted = current
-      .map((m) => {
-        const who = m.role === 'user' ? '用户' : 'AI';
-        const st = formatStamp(m.timestamp);
-        return `[${st || '未知时间'}] ${who}：\n${m.text}`;
-      })
-      .join('\n\n---\n\n');
-
-    segments.push({
-      conversationId: conv.id,
-      title: conv.title || '未命名对话',
-      segmentIndex: segments.length + 1,
-      startTime: firstTs,
-      endTime: lastTs,
-      messageCount: current.length,
-      chars: formatted.length,
-      text: formatted,
-    });
-  };
-
-  for (let i = 0; i < msgs.length; i += 1) {
-    const m = msgs[i];
-    const prev = current[current.length - 1];
-    const msgLen = (m.text?.length || 0) + 40;
-
-    // 检查是否遇到自然时间断层（> 4 小时）
-    let timeGapBreak = false;
-    if (prev?.timestamp && m.timestamp && currentChars >= 1200) {
-      const diff = new Date(m.timestamp).getTime() - new Date(prev.timestamp).getTime();
-      if (Number.isFinite(diff) && diff >= TIME_GAP_MS) {
-        timeGapBreak = true;
+export function segmentSingleConversation(conv, options = {}) {
+  const { targetChars: requestedTarget, hardMaxChars: requestedMax, overlapMessages = 2 } = { ...estimateSegmentBudget(), ...options };
+  const hardMaxChars = Math.max(400, requestedMax);
+  const targetChars = Math.min(hardMaxChars, Math.max(200, requestedTarget));
+  const namespace = String(conv?.source || 'archive');
+  const conversationId = String(conv?.id || crypto.createHash('sha256').update(JSON.stringify(conv?.messages || [])).digest('hex'));
+  const messages = (conv?.messages || []).map((m, index) => {
+    const text = String(m.text || '');
+    const sourceId = String(m.id ?? m.messageId ?? crypto.createHash('sha256').update(JSON.stringify([namespace, conversationId, index, m.role, m.timestamp || '', text])).digest('hex').slice(0, 24));
+    const messageId = `msg-${crypto.createHash('sha256').update(JSON.stringify([namespace, conversationId, sourceId, m.role])).digest('hex').slice(0, 24)}`;
+    return { ...m, text, sourceId, messageId, messageIndex: index, namespace, conversationId };
+  });
+  const units = [];
+  let turn = 0;
+  for (const m of messages) {
+    if (m.role === 'user' || turn === 0) turn += 1;
+    const capacity = Math.max(100, hardMaxChars - 240);
+    let start = 0;
+    do {
+      let end = Math.min(m.text.length, start + capacity);
+      if (end < m.text.length) {
+        const boundary = m.text.lastIndexOf('\n', end);
+        if (boundary > start + capacity / 2) end = boundary + 1;
+        if (end > start && /[\uD800-\uDBFF]/.test(m.text[end - 1])) end -= 1;
       }
-    }
-
-    // 尽量在 user 发言前断句（保证一问一答完整），避免把问答对拆散
-    const atTurnBoundary = m.role === 'user' && current.length >= 2;
-    const shouldSplit =
-      timeGapBreak ||
-      (currentChars + msgLen > targetChars && atTurnBoundary) ||
-      (currentChars + msgLen > hardMaxChars && current.length > 0);
-
-    if (shouldSplit) {
-      pushSegment();
-      // 非时间断层切分时，保留最后 overlapMessages 条消息作为前情上下文衔接
-      const carry = !timeGapBreak && overlapMessages > 0 ? current.slice(-overlapMessages) : [];
-      current = [...carry];
-      currentChars = current.reduce((s, item) => s + (item.text?.length || 0) + 40, 0);
-    }
-
-    current.push(m);
-    currentChars += msgLen;
+      units.push({ ...m, turnId: `${conversationId}:turn-${turn}`, rangeStart: start, rangeEnd: end, text: m.text.slice(start, end), ownership: 'primary' });
+      start = end;
+    } while (start < m.text.length);
   }
-  pushSegment();
-
-  // 补齐总段数标注
-  const total = segments.length;
-  for (const seg of segments) seg.totalSegments = total;
-  return segments;
+  const groups = [];
+  let group = [], chars = 0;
+  for (const unit of units) {
+    const length = unit.text.length + 180;
+    const previous = group.at(-1);
+    const gap = previous?.timestamp && unit.timestamp ? new Date(unit.timestamp) - new Date(previous.timestamp) : 0;
+    const boundary = unit.role === 'user' && unit.rangeStart === 0;
+    if (group.length && (chars + length > hardMaxChars || (boundary && chars >= targetChars) || (gap >= TIME_GAP_MS && chars >= 1200))) {
+      groups.push(group); group = []; chars = 0;
+    }
+    group.push(unit); chars += length;
+  }
+  if (group.length) groups.push(group);
+  return groups.map((primary, index) => {
+    const previous = groups[index - 1] || [];
+    const first = primary[0];
+    const timeGap = previous.at(-1)?.timestamp && first.timestamp ? new Date(first.timestamp) - new Date(previous.at(-1).timestamp) : 0;
+    let context = timeGap >= TIME_GAP_MS ? [] : previous.slice(-overlapMessages).map((m) => ({ ...m, ownership: 'context' }));
+    let length = primary.reduce((n, m) => n + m.text.length + 180, 0);
+    while (context.length && length + context.reduce((n, m) => n + m.text.length + 180, 0) > hardMaxChars) context.shift();
+    const combined = [...context, ...primary];
+    const text = combined.map((m) => `[${m.timestamp || '未知时间'} | ${m.role} | ${m.messageId} ${m.rangeStart}:${m.rangeEnd} ${m.ownership === 'primary' ? '主分析' : '仅语境'}]\n${m.text}`).join('\n\n---\n\n');
+    const inputHash = crypto.createHash('sha256').update(JSON.stringify(combined)).digest('hex');
+    return {
+      conversationId, namespace, title: conv.title || '未命名对话',
+      windowId: `window-${inputHash.slice(0, 24)}`, inputHash,
+      segmentIndex: index + 1, totalSegments: groups.length,
+      startTime: primary.find((m) => m.timestamp)?.timestamp || '',
+      endTime: [...primary].reverse().find((m) => m.timestamp)?.timestamp || '',
+      messageCount: primary.length, userMessageCount: primary.filter((m) => m.role === 'user').length,
+      userText: primary.filter((m) => m.role === 'user').map((m) => m.text).join('\n'),
+      chars: text.length, text, messages: combined,
+      primaryRanges: primary.map((m) => ({ messageId: m.messageId, start: m.rangeStart, end: m.rangeEnd })),
+      sourceQuality: 'raw',
+    };
+  });
 }
 
 /**
@@ -490,45 +1004,124 @@ function extractMessagesFromDshEvents(events = []) {
     const type = String(ev.type || '');
     const ts = toIsoTime(ev.timestamp || ev.createdAt || ev.time || ev.data?.timestamp);
     if (type === 'user/message') {
-      const blocks = ev.data?.content || [];
+      // 仅提取真实用户发言，过滤 DSH 内部注入的 user-approval / time-context / runtime-context / skill-catalog
+      const srcKind = ev.data?.source?.kind;
+      if (srcKind && srcKind !== 'user') continue;
+      const blocks = ev.data?.content || ev.data?.message?.content || [];
       const raw = Array.isArray(blocks)
         ? blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
         : String(blocks || '');
       const cleaned = cleanMessageText(raw);
-      if (cleaned) messages.push({ role: 'user', text: cleaned, timestamp: ts });
+      if (cleaned) messages.push({ id: ev.id, role: 'user', text: cleaned, timestamp: ts });
     } else if (type === 'assistant/message' || type === 'assistant/turn' || type === 'model/response') {
-      const blocks = ev.data?.content || ev.data?.blocks || [];
+      // DSH v4 真实结构为 ev.data.message.content（同时兼容旧结构 ev.data.content / ev.data.blocks）
+      const blocks = ev.data?.message?.content || ev.data?.content || ev.data?.blocks || [];
       const raw = Array.isArray(blocks)
         ? blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
         : typeof ev.data?.text === 'string'
           ? ev.data.text
           : '';
       const cleaned = cleanMessageText(raw);
-      if (cleaned) messages.push({ role: 'assistant', text: cleaned, timestamp: ts });
+      if (cleaned) messages.push({ id: ev.id, role: 'assistant', text: cleaned, timestamp: ts });
     }
   }
   return messages;
 }
 
-export async function listDshHostSessions(hostServices = {}, importedSet = new Set()) {
+/**
+ * 读取 DeepSeek Harness 宿主的已归档会话 ID 集合（优先通过 workspaceRegistry API，回退读取 ~/.dsh/storages/workspace.json）
+ */
+export function getDshArchivedSessionIds(hostServices = {}) {
+  const archived = new Set();
+  const ws = hostServices?.workspaceRegistry;
+  let resolvedFromRegistry = false;
+
+  if (ws) {
+    try {
+      const candidates = [
+        typeof ws.getArchivedSessionIds === 'function' ? ws.getArchivedSessionIds() : null,
+        typeof ws.listArchivedSessionIds === 'function' ? ws.listArchivedSessionIds() : null,
+        typeof ws.getSnapshot === 'function' ? ws.getSnapshot()?.archivedSessionIds : null,
+        Array.isArray(ws.archivedSessionIds) ? ws.archivedSessionIds : null,
+      ];
+      for (const arr of candidates) {
+        if (Array.isArray(arr)) {
+          resolvedFromRegistry = true;
+          for (const id of arr) if (id) archived.add(String(id));
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!resolvedFromRegistry) {
+    try {
+      const wsFile = path.join(os.homedir(), '.dsh', 'storages', 'workspace.json');
+      if (fs.existsSync(wsFile)) {
+        const parsed = JSON.parse(fs.readFileSync(wsFile, 'utf8'));
+        const ids = parsed?.global?.archivedSessionIds;
+        if (Array.isArray(ids)) {
+          for (const id of ids) if (id) archived.add(String(id));
+        }
+      }
+    } catch {
+      // ignore disk fallback failure
+    }
+  }
+
+  return archived;
+}
+
+export async function listDshHostSessions(hostServices = {}, importedSet = new Set(), { excludeArchived = true } = {}) {
   const { sessionQuery, sessionPersistence } = hostServices;
+  const archivedSet = excludeArchived ? getDshArchivedSessionIds(hostServices) : new Set();
   const rows = [];
 
   if (sessionQuery && typeof sessionQuery.listSessions === 'function') {
-    const records = await sessionQuery.listSessions();
-    for (const r of records || []) {
+    const records = (await sessionQuery.listSessions()) || [];
+    // 批量读取 DSH log-backed 会话真实标题（SessionHeader 本身不含 title）
+    const titleMap = new Map();
+    const allIds = records.map((r) => String(r.id || r.sessionId || r.header?.id || '')).filter(Boolean);
+    if (allIds.length > 0 && typeof sessionQuery.readTitleSnapshots === 'function') {
+      try {
+        const obsList = await sessionQuery.readTitleSnapshots(allIds);
+        for (const item of obsList || []) {
+          if (item?.status === 'fulfilled' && item.value?.title?.title) {
+            titleMap.set(String(item.sessionId), {
+              title: String(item.value.title.title).trim(),
+              updatedAt: toIsoTime(item.value.title.updatedAt),
+            });
+          }
+        }
+      } catch {
+        // 标题批量读取失败时安全回退
+      }
+    }
+
+    for (const r of records) {
       const id = String(r.id || r.sessionId || r.header?.id || '');
       if (!id) continue;
-      const title = String(r.title || r.header?.title || '').trim() || `会话 ${id.slice(0, 8)}`;
+      const isArchived = Boolean(r.archived || r.isArchived || r.header?.archived || archivedSet.has(id));
+      if (excludeArchived && isArchived) continue;
+      const titleInfo = titleMap.get(id);
+      const title =
+        titleInfo?.title ||
+        String(r.title || r.header?.title || '').trim() ||
+        `会话 ${id.slice(0, 8)}`;
       const createdAt = toIsoTime(r.createdAt || r.header?.createdAt);
-      const updatedAt = toIsoTime(r.updatedAt || r.lastEventAt || r.header?.updatedAt) || createdAt;
+      const updatedAt = toIsoTime(r.updatedAt || r.lastEventAt || r.header?.updatedAt) || titleInfo?.updatedAt || createdAt;
+      const rawCount = Number(r.eventCount || r.turnCount || 0);
       rows.push({
         id,
         title,
+        archived: isArchived,
         source: 'dsh',
         createdAt,
         updatedAt,
-        messageCount: r.eventCount || r.turnCount || 0,
+        messageCount: rawCount > 0 ? rawCount : null,
+        estimatedChunks: rawCount > 0 ? Math.max(1, Math.ceil(rawCount / 18)) : null,
+        lazy: rawCount <= 0,
         alreadyImported: importedSet.has(id),
       });
     }
@@ -537,13 +1130,19 @@ export async function listDshHostSessions(hostServices = {}, importedSet = new S
     for (const s of snaps || []) {
       const id = String(s.header?.id || '');
       if (!id) continue;
+      const isArchived = Boolean(s.archived || s.header?.archived || archivedSet.has(id));
+      if (excludeArchived && isArchived) continue;
+      const rawCount = Number(s.eventCount || 0);
       rows.push({
         id,
         title: String(s.header?.title || '').trim() || `会话 ${id.slice(0, 8)}`,
+        archived: isArchived,
         source: 'dsh',
         createdAt: toIsoTime(s.header?.createdAt),
         updatedAt: toIsoTime(s.header?.updatedAt || s.header?.createdAt),
-        messageCount: s.eventCount || 0,
+        messageCount: rawCount > 0 ? rawCount : null,
+        estimatedChunks: rawCount > 0 ? Math.max(1, Math.ceil(rawCount / 18)) : null,
+        lazy: rawCount <= 0,
         alreadyImported: importedSet.has(id),
       });
     }
@@ -560,14 +1159,23 @@ export async function readDshHostSession(hostServices = {}, sessionId) {
 
   if (sessionQuery && typeof sessionQuery.readSession === 'function') {
     const snap = await sessionQuery.readSession(sessionId);
-    header = snap?.header || snap?.meta || null;
+    // DSH SessionLogSnapshot 的 header 字段名为 snap.session（兼容 snap.header / snap.meta）
+    header = snap?.session || snap?.header || snap?.meta || null;
     events = snap?.events || [];
   } else if (sessionPersistence && typeof sessionPersistence.inspect === 'function') {
     const snap = await sessionPersistence.inspect(sessionId);
-    header = snap?.meta || null;
+    header = snap?.meta || snap?.session || null;
     events = snap?.events || [];
   } else {
     throw new Error('当前宿主环境未提供历史会话读取服务');
+  }
+
+  // 从 session/title 事件折叠最新标题
+  let foldedTitle = '';
+  for (const ev of events) {
+    if (ev?.type === 'session/title' && typeof ev.data?.title === 'string' && ev.data.title.trim()) {
+      foldedTitle = ev.data.title.trim();
+    }
   }
 
   const messages = extractMessagesFromDshEvents(events);
@@ -575,7 +1183,7 @@ export async function readDshHostSession(hostServices = {}, sessionId) {
   const updatedAt = toIsoTime(header?.updatedAt) || messages[messages.length - 1]?.timestamp || createdAt;
   return {
     id: String(sessionId),
-    title: String(header?.title || '').trim() || messages[0]?.text?.slice(0, 32) || `会话 ${String(sessionId).slice(0, 8)}`,
+    title: foldedTitle || String(header?.title || '').trim() || messages[0]?.text?.slice(0, 32) || `会话 ${String(sessionId).slice(0, 8)}`,
     source: 'dsh',
     createdAt,
     updatedAt,
@@ -613,11 +1221,21 @@ export function listDshWorkspaces(hostServices = {}) {
   try {
     const list = workspaceRegistry.list() || [];
     return list
-      .map((w) => ({
-        id: String(w.id || ''),
-        title: String(w.title || path.basename(w.path || '') || '默认工作区'),
-        path: String(w.path || ''),
-      }))
+      .map((w) => {
+        const p = String(w.path || '');
+        let exists = false;
+        try {
+          exists = Boolean(p && fs.existsSync(p) && fs.statSync(p).isDirectory());
+        } catch {
+          exists = false;
+        }
+        return {
+          id: String(w.id || ''),
+          title: String(w.title || path.basename(p) || '默认工作区'),
+          path: p,
+          exists,
+        };
+      })
       .filter((w) => w.path);
   } catch {
     return [];
@@ -627,17 +1245,31 @@ export function listDshWorkspaces(hostServices = {}) {
 /**
  * 将选中的单条对话写入 DeepSeek Harness 本地会话持久化（完整整合官方导入为对话功能）
  */
-export async function writeConversationToDshSession(hostServices = {}, conv, cwd) {
+export async function writeConversationToDshSession(hostServices = {}, conv, cwd, { stateFile = '' } = {}) {
   const { sessionPersistence } = hostServices;
   if (!sessionPersistence || typeof sessionPersistence.create !== 'function') {
     throw new Error('当前宿主环境未提供会话写入服务');
   }
-  if (!cwd) throw new Error('请选择要导入到的目标工作区');
+  const rawCwd = String(cwd || '').trim();
+  if (!rawCwd) throw new Error('请选择或输入要导入到的目标文件夹');
+
+  // 展开 ~ 并确保目标文件夹真实存在，再用 realpath 对齐 DSH Workspace.path 规范
+  const expandedCwd = rawCwd.startsWith('~') ? path.join(os.homedir(), rawCwd.slice(1)) : rawCwd;
+  const absCwd = path.resolve(expandedCwd);
+  if (fs.existsSync(absCwd)) {
+    if (!fs.statSync(absCwd).isDirectory()) {
+      throw new Error(`目标路径不是文件夹：${absCwd}`);
+    }
+  } else {
+    fs.mkdirSync(absCwd, { recursive: true });
+  }
+  const canonicalCwd = fs.realpathSync(absCwd);
 
   const msgs = (conv?.messages || []).filter((m) => m.role === 'user' || m.role === 'assistant');
   if (msgs.length === 0) return null;
 
-  const baseTime = conv.createdAt ? new Date(conv.createdAt).getTime() || Date.now() : Date.now();
+  const rawBase = conv.createdAt ? new Date(conv.createdAt).getTime() : NaN;
+  const baseTime = Number.isFinite(rawBase) && rawBase >= 0 ? Math.trunc(rawBase) : Date.now();
   let curTime = baseTime;
   const events = [];
   const pushEv = (ev) => {
@@ -647,20 +1279,35 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
   };
   const advanceTo = (iso) => {
     const ms = iso ? new Date(iso).getTime() : NaN;
-    if (Number.isFinite(ms)) curTime = Math.max(curTime, ms);
+    if (Number.isFinite(ms) && ms >= 0) curTime = Math.max(curTime, Math.trunc(ms));
     else curTime += 1000;
   };
 
-  // 将连续消息按 user -> assistant 配对为标准 DSH Turn
+  // 将连续消息按 user -> assistant 配对为标准 DSH Turn（合并连续同角色发言，避免丢失消息）
   const pairs = [];
   let i = 0;
   while (i < msgs.length) {
     if (msgs[i].role === 'user') {
-      const u = msgs[i];
-      const a = msgs[i + 1]?.role === 'assistant' ? msgs[i + 1] : null;
-      pairs.push({ user: u, assistant: a });
-      i += a ? 2 : 1;
+      const userTexts = [msgs[i].text];
+      const userTs = msgs[i].timestamp;
+      i += 1;
+      while (i < msgs.length && msgs[i].role === 'user') {
+        userTexts.push(msgs[i].text);
+        i += 1;
+      }
+      const assistantTexts = [];
+      let assistantTs = '';
+      while (i < msgs.length && msgs[i].role === 'assistant') {
+        assistantTexts.push(msgs[i].text);
+        if (!assistantTs && msgs[i].timestamp) assistantTs = msgs[i].timestamp;
+        i += 1;
+      }
+      pairs.push({
+        user: { text: userTexts.join('\n\n'), timestamp: userTs },
+        assistant: assistantTexts.length > 0 ? { text: assistantTexts.join('\n\n'), timestamp: assistantTs } : null,
+      });
     } else {
+      // 罕见情况：开场直接是 assistant 消息，跳过至第一条 user 发言
       i += 1;
     }
   }
@@ -697,7 +1344,7 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
         id: crypto.randomUUID(),
         role: 'user',
         content: [{ type: 'text', text: user.text }],
-        source: { kind: 'palimpsest-import' },
+        source: { kind: 'user' },
       },
       surfaceOp: 'append',
     });
@@ -731,26 +1378,55 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
   }
 
   if (conv.title) {
+    // Preserve source timestamps on message events, but date the title/update
+    // event at import time so recency-based host sidebars surface the new row.
+    curTime = Math.max(curTime, Date.now());
     pushEv({
       type: 'session/title',
-      data: { title: String(conv.title).slice(0, 120), source: 'import' },
+      data: {
+        title: String(conv.title).slice(0, 120),
+        messageSeqs: [],
+        source: { kind: 'user' },
+      },
     });
   }
 
-  const sessionId = `session-${crypto.randomUUID()}`;
   const header = {
     version: 4,
-    id: sessionId,
     createdAt: baseTime,
-    cwd,
+    cwd: canonicalCwd,
     isSeeded: false,
+    delegationDepth: 0,
   };
-  const handle = await sessionPersistence.create(header);
-  try {
-    await handle.append(events);
-    await handle.flush();
-  } finally {
-    await handle.close();
+  const { persistImportedSession } = await import('./import-session-store.mjs');
+  const { sessionId, reused } = await persistImportedSession(hostServices, { conv, cwd: canonicalCwd, events, header, stateFile });
+
+  // A persisted session is not necessarily visible in the sidebar until the
+  // workspace registry accounts for it. Fail visibly so a retry can reuse the
+  // durable session receipt and finish this attachment instead of reporting a
+  // successful import that appears to have vanished.
+  const { workspaceRegistry } = hostServices;
+  if (!workspaceRegistry || typeof workspaceRegistry.list !== 'function') {
+    throw new Error(`会话 ${sessionId} 已保存，但当前宿主未提供工作区挂载服务；请重试以完成显示`);
   }
-  return { sessionId, title: conv.title, cwd };
+  let targetWs;
+  try {
+    const workspaces = workspaceRegistry.list() || [];
+    targetWs = workspaces.find((w) => {
+      if (!w?.path) return false;
+      const wPath = fs.existsSync(w.path) ? fs.realpathSync(w.path) : path.resolve(w.path);
+      return wPath === canonicalCwd;
+    });
+    if (!targetWs && typeof workspaceRegistry.create === 'function') {
+      targetWs = await workspaceRegistry.create(canonicalCwd);
+    }
+    if (!targetWs || typeof targetWs.attachSession !== 'function') {
+      throw new Error('目标工作区不可用或不支持会话挂载');
+    }
+    await targetWs.attachSession(sessionId);
+  } catch (err) {
+    throw new Error(`会话 ${sessionId} 已保存，但未能挂载到目标工作区，因此尚未显示；请重试。${err?.message || ''}`, { cause: err });
+  }
+
+  return { sessionId, title: conv.title, cwd: canonicalCwd, attached: true, reused };
 }

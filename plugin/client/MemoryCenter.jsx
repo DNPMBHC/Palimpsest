@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { palimpsestRpc } from './rpc.js';
 import ImportWizardModal from './ImportWizardModal.jsx';
 import MemorySpace3D from './MemorySpace3D.jsx';
+import { GROUP_ORDER, computeGraphLayout } from './graph-layout.mjs';
+import { buildGraphHierarchy, createGraphSceneView } from './graph-hierarchy.mjs';
 import {
   getActiveCenterBodyId,
   refreshBodies,
@@ -10,258 +12,54 @@ import {
   subscribePalimpsestStore,
 } from './store.js';
 
-const GROUP_ORDER = ['ASSETS', 'ARCHIVE', 'PROJECTS', 'REFERENCE', 'HUMAN', 'PERSONA', 'MEMORY', 'SYSTEM', 'CORE', 'SKILLS'];
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const CORE_Z_LIFT = 48;
-
-function nodeRadius(chars = 0) {
-  const c = Math.max(0, Number(chars) || 0);
-  if (c >= 10000) return 17.5;
-  if (c >= 5000) return 13.5;
-  if (c >= 2000) return 11;
-  return 8.5;
-}
-
-function nodeGradId(tier) {
-  if (tier === 'core') return 'url(#plm-grad-core)';
-  if (tier === 'skill') return 'url(#plm-grad-skill)';
-  return 'url(#plm-grad-ext)';
-}
 
 function nodeAccentColor(tier) {
-  if (tier === 'core') return 'var(--plm-primary)';
-  if (tier === 'skill') return 'var(--plm-node-skill)';
-  return 'var(--plm-node-ext)';
+  if (tier === 'core') return 'var(--memory-scene-core-accent)';
+  if (tier === 'skill') return 'var(--memory-scene-skill-accent)';
+  return 'var(--memory-scene-external-accent)';
 }
 
-function projectPoint(x, y, z, pivot, spatial) {
-  if (!spatial) return { x, y };
-  const dx = x - pivot.x;
-  const dy = y - pivot.y;
-  // 克制的等轴测偏转（-13° 旋转 + 0.74 纵深压缩），保留可读性同时拉开空间层次
-  const rad = (-13 * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-  const rx = dx * cos - dy * sin;
-  const ry = (dx * sin + dy * cos) * 0.74;
-  return {
-    x: pivot.x + rx,
-    y: pivot.y + ry - z,
-  };
+function nodeFillColor(tier, isAggregate = false) {
+  if (isAggregate) return 'var(--memory-scene-aggregate-fill)';
+  if (tier === 'core') return 'var(--memory-scene-core-fill)';
+  if (tier === 'skill') return 'var(--memory-scene-skill-fill)';
+  return 'var(--memory-scene-external-fill)';
 }
 
-function computeGraphLayout(nodes = [], fileMetaMap = new Map(), spatial = true) {
-  const groupsMap = new Map();
-  for (const n of nodes) {
-    const g = n.group || 'OTHER';
-    if (!groupsMap.has(g)) groupsMap.set(g, []);
-    groupsMap.get(g).push(n);
-  }
-  const groupNames = [...groupsMap.keys()].sort((a, b) => {
-    const ia = GROUP_ORDER.indexOf(a);
-    const ib = GROUP_ORDER.indexOf(b);
-    if (ia >= 0 && ib >= 0) return ia - ib;
-    if (ia >= 0) return -1;
-    if (ib >= 0) return 1;
-    return a.localeCompare(b);
-  });
-
-  const anchors = {
-    ASSETS: { cx: 160, cy: 70 },
-    ARCHIVE: { cx: 210, cy: 170 },
-    PROJECTS: { cx: 115, cy: 365 },
-    REFERENCE: { cx: 315, cy: 405 },
-    HUMAN: { cx: 235, cy: 565 },
-    MEMORY: { cx: 470, cy: 325 },
-    PERSONA: { cx: 500, cy: 175 },
-    SYSTEM: { cx: 390, cy: 230 },
-    CORE: { cx: 340, cy: 130 },
-    SKILLS: { cx: 520, cy: 485 },
-  };
-
-  const rawNodes = [];
-  const rawBoxes = [];
-  let extraIdx = 0;
-
-  for (const gName of groupNames) {
-    const list = groupsMap.get(gName);
-    const anchor = anchors[gName] || { cx: 540 + (extraIdx % 2) * 165, cy: 170 + Math.floor(extraIdx++ / 2) * 190 };
-    const count = list.length;
-    const cols = count === 1 ? 1 : count <= 4 ? 2 : 3;
-    const spacingX = count <= 2 ? 84 : 78;
-    const spacingY = count <= 2 ? 74 : 70;
-    const rows = Math.ceil(count / cols);
-    const innerW = Math.max(1, cols - 1) * spacingX;
-    const innerH = Math.max(1, rows - 1) * spacingY;
-
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    let isCoreGroup = true;
-
-    list.forEach((n, idx) => {
-      const col = idx % cols;
-      const row = Math.floor(idx / cols);
-      const jitterX = count > 2 && row % 2 === 1 ? 14 : 0;
-      const x = anchor.cx - innerW / 2 + col * spacingX + jitterX;
-      const y = anchor.cy - innerH / 2 + row * spacingY;
-      const r = nodeRadius(n.chars);
-      const fileMeta = fileMetaMap.get(n.path);
-      if (n.tier !== 'core') isCoreGroup = false;
-
-      rawNodes.push({
-        ...n,
-        rawX: x,
-        rawY: y,
-        z: n.tier === 'core' ? CORE_Z_LIFT : 0,
-        r,
-        limit: fileMeta?.limit || null,
-        bodyChars: fileMeta?.bodyChars ?? n.chars,
-        limitUsageRatio: fileMeta?.limitUsageRatio ?? 0,
-        overLimit: Boolean(fileMeta?.overLimit),
-      });
-      minX = Math.min(minX, x - r - 30);
-      maxX = Math.max(maxX, x + r + 30);
-      minY = Math.min(minY, y - r - 26);
-      maxY = Math.max(maxY, y + r + 34);
-    });
-
-    rawBoxes.push({
-      name: gName,
-      isCoreGroup,
-      z: isCoreGroup ? CORE_Z_LIFT : 0,
-      minX,
-      maxX,
-      minY,
-      maxY,
-    });
-  }
-
-  // 计算基准中心，用于立体投影旋转锚点
-  let rawMinX = Infinity;
-  let rawMaxX = -Infinity;
-  let rawMinY = Infinity;
-  let rawMaxY = -Infinity;
-  for (const b of rawBoxes) {
-    rawMinX = Math.min(rawMinX, b.minX);
-    rawMaxX = Math.max(rawMaxX, b.maxX);
-    rawMinY = Math.min(rawMinY, b.minY);
-    rawMaxY = Math.max(rawMaxY, b.maxY);
-  }
-  const pivot = Number.isFinite(rawMinX)
-    ? { x: (rawMinX + rawMaxX) / 2, y: (rawMinY + rawMaxY) / 2 }
-    : { x: 300, y: 260 };
-
-  const nodeMap = new Map();
-  let vbMinX = Infinity;
-  let vbMinY = Infinity;
-  let vbMaxX = -Infinity;
-  let vbMaxY = -Infinity;
-
-  const includePt = (p, margin = 0) => {
-    vbMinX = Math.min(vbMinX, p.x - margin);
-    vbMaxX = Math.max(vbMaxX, p.x + margin);
-    vbMinY = Math.min(vbMinY, p.y - margin);
-    vbMaxY = Math.max(vbMaxY, p.y + margin);
-  };
-
-  const boxes = rawBoxes.map((b) => {
-    const corners = [
-      projectPoint(b.minX, b.minY, b.z, pivot, spatial),
-      projectPoint(b.maxX, b.minY, b.z, pivot, spatial),
-      projectPoint(b.maxX, b.maxY, b.z, pivot, spatial),
-      projectPoint(b.minX, b.maxY, b.z, pivot, spatial),
-    ];
-    const groundCorners = [
-      projectPoint(b.minX, b.minY, 0, pivot, spatial),
-      projectPoint(b.maxX, b.minY, 0, pivot, spatial),
-      projectPoint(b.maxX, b.maxY, 0, pivot, spatial),
-      projectPoint(b.minX, b.maxY, 0, pivot, spatial),
-    ];
-    corners.forEach((c) => includePt(c, 16));
-    groundCorners.forEach((c) => includePt(c, 12));
-    return {
-      ...b,
-      corners,
-      groundCorners,
-      points: corners.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '),
-      groundPoints: groundCorners.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '),
-      labelPos: { x: corners[0].x + 2, y: corners[0].y - 9 },
-    };
-  });
-
-  for (const n of rawNodes) {
-    const pos = projectPoint(n.rawX, n.rawY, n.z, pivot, spatial);
-    const ground = projectPoint(n.rawX, n.rawY, 0, pivot, spatial);
-    includePt(pos, n.r + 24);
-    includePt(ground, n.r + 12);
-    nodeMap.set(n.id, {
-      ...n,
-      x: pos.x,
-      y: pos.y,
-      gx: ground.x,
-      gy: ground.y,
-    });
-  }
-
-  if (!Number.isFinite(vbMinX)) {
-    vbMinX = 0;
-    vbMinY = 0;
-    vbMaxX = 560;
-    vbMaxY = 440;
-  }
-  const pad = 54;
-  return {
-    nodeMap,
-    boxes,
-    bounds: {
-      x: vbMinX - pad,
-      y: vbMinY - pad,
-      w: Math.max(400, vbMaxX - vbMinX + pad * 2),
-      h: Math.max(340, vbMaxY - vbMinY + pad * 2),
-    },
-  };
+function formatAggregateCount(value = 0) {
+  const count = Math.max(0, Number(value) || 0);
+  if (count >= 10000) return `${(count / 1000).toFixed(0)}k`;
+  if (count >= 1000) return `${(count / 1000).toFixed(1)}k`;
+  return String(count);
 }
 
-function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [], onOpenFile, onSwitchTo3D }) {
-  const [viewMode, setViewMode] = useState('flat'); // flat (2D 平面蓝图) | spatial (2.5D)
+function GraphCanvas({
+  graph,
+  layout,
+  highlightedPaths = [],
+  selectedNodeId = '',
+  matchingNodeIds = new Set(),
+  onSelectNode,
+  graphControlsRef,
+}) {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
-  const [tilt, setTilt] = useState({ rx: 0, ry: 0 });
   const [hoveredId, setHoveredId] = useState(null);
   const dragRef = useRef(null);
-  const wrapRef = useRef(null);
-
-  const spatial = viewMode === 'spatial';
-
-  const fileMetaMap = useMemo(() => {
-    const m = new Map();
-    for (const f of files) m.set(f.path, f);
-    return m;
-  }, [files]);
 
   const highlightSet = useMemo(() => new Set(highlightedPaths || []), [highlightedPaths]);
-  const layout = useMemo(() => computeGraphLayout(graph?.nodes || [], fileMetaMap, spatial), [graph, fileMetaMap, spatial]);
   const edges = graph?.edges || [];
-
-  const stats = useMemo(() => {
-    const all = [...layout.nodeMap.values()];
-    const coreNodes = all.filter((n) => n.tier === 'core');
-    const extNodes = all.filter((n) => n.tier !== 'core');
-    const touched = all.filter((n) => highlightSet.has(n.path)).length;
-    return { core: coreNodes.length, ext: extNodes.length, edges: edges.length, touched };
-  }, [layout.nodeMap, edges, highlightSet]);
-
   const connectedSet = useMemo(() => {
-    if (!hoveredId) return null;
-    const s = new Set([hoveredId]);
+    const focusId = hoveredId || selectedNodeId;
+    if (!focusId) return null;
+    const s = new Set([focusId]);
     for (const e of edges) {
-      if (e.source === hoveredId) s.add(e.target);
-      if (e.target === hoveredId) s.add(e.source);
+      if (e.source === focusId) s.add(e.target);
+      if (e.target === focusId) s.add(e.source);
     }
     return s;
-  }, [hoveredId, edges]);
+  }, [hoveredId, selectedNodeId, edges]);
 
   const hovered = hoveredId ? layout.nodeMap.get(hoveredId) : null;
   const viewBox = useMemo(() => {
@@ -273,53 +71,72 @@ function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [],
     return `${cx - vw / 2} ${cy - vh / 2} ${vw} ${vh}`;
   }, [layout.bounds, zoom, pan]);
 
+  useEffect(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, [layout]);
+
+  useEffect(() => {
+    const node = selectedNodeId ? layout.nodeMap.get(selectedNodeId) : null;
+    if (!node) return;
+
+    setPan({
+      x: layout.bounds.x + layout.bounds.w / 2 - node.x,
+      y: layout.bounds.y + layout.bounds.h / 2 - node.y,
+    });
+  }, [selectedNodeId, layout]);
+
+  useEffect(() => {
+    if (!graphControlsRef) return undefined;
+
+    graphControlsRef.current = {
+      fit: () => {
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+      },
+      zoomIn: () => setZoom((current) => Math.min(2.6, +(current * 1.2).toFixed(2))),
+      zoomOut: () => setZoom((current) => Math.max(0.45, +(current / 1.2).toFixed(2))),
+      reset: () => {
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+      },
+    };
+
+    return () => {
+      graphControlsRef.current = null;
+    };
+  }, [graphControlsRef]);
+
   const externalBoxes = useMemo(() => layout.boxes.filter((b) => !b.isCoreGroup), [layout.boxes]);
   const coreBoxes = useMemo(() => layout.boxes.filter((b) => b.isCoreGroup), [layout.boxes]);
-  const sortedNodes = useMemo(() => {
-    // 底层外部节点先绘制，顶层悬浮核心节点后绘制（自然遮挡深度顺序）
-    return [...layout.nodeMap.values()].sort((a, b) => (a.z - b.z) || (a.y - b.y));
-  }, [layout.nodeMap]);
-
-  const handleParallaxMove = (e) => {
-    if (!spatial || dragRef.current || !wrapRef.current) return;
-    const rect = wrapRef.current.getBoundingClientRect();
-    const nx = (e.clientX - rect.left) / Math.max(1, rect.width) - 0.5;
-    const ny = (e.clientY - rect.top) / Math.max(1, rect.height) - 0.5;
-    setTilt({
-      rx: Number((-ny * 4.2).toFixed(2)),
-      ry: Number((nx * 5.2).toFixed(2)),
+  const orbitGuides = useMemo(() => {
+    const median = (values) => {
+      if (!values.length) return 0;
+      const ordered = [...values].sort((a, b) => a - b);
+      return ordered[Math.floor(ordered.length / 2)];
+    };
+    return ['core', 'skill', 'external'].flatMap((tier) => {
+      const boxes = layout.boxes.filter((box) => box.tier === tier);
+      if (boxes.length === 0) return [];
+      const radii = boxes.map((box) => {
+        if (tier !== 'core') return Math.hypot((box.minX + box.maxX) / 2, (box.minY + box.maxY) / 2);
+        return Math.max(
+          Math.hypot(box.minX, box.minY),
+          Math.hypot(box.minX, box.maxY),
+          Math.hypot(box.maxX, box.minY),
+          Math.hypot(box.maxX, box.maxY),
+        ) + 28;
+      });
+      const radius = median(radii);
+      return radius > 24 ? [{ tier, radius }] : [];
     });
-  };
-
+  }, [layout.boxes]);
   return (
     <div
-      ref={wrapRef}
-      className="plm-graph-wrap"
-      onMouseMove={handleParallaxMove}
-      onMouseLeave={() => setTilt({ rx: 0, ry: 0 })}
+      className="plm-graph-wrap memory-graph-renderer"
     >
-      {/* 左上角极简架构状态微条（全部为真实实时指标） */}
-      <div className="plm-arch-hud">
-        <span className="plm-arch-hud-dot" />
-        <span className="plm-arch-hud-tag">{spatial ? '2.5D 叠书空间' : '2D 平面蓝图'}</span>
-        <span>·</span>
-        <span>核心 {stats.core}</span>
-        <span>外部 {stats.ext}</span>
-        <span>引用 {stats.edges}</span>
-        <span>事实 {factsCount}</span>
-        {stats.touched > 0 && (
-          <>
-            <span>·</span>
-            <span style={{ color: 'var(--plm-primary)' }}>联动 {stats.touched}</span>
-          </>
-        )}
-      </div>
-
       <div
         className="plm-graph-stage"
-        style={{
-          transform: spatial ? `rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg)` : 'none',
-        }}
       >
         <svg
           className="plm-graph-svg"
@@ -328,7 +145,6 @@ function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [],
           onPointerDown={(e) => {
             if (e.target.closest('g[data-node]')) return;
             dragRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
-            setTilt({ rx: 0, ry: 0 });
           }}
           onPointerMove={(e) => {
             if (!dragRef.current) return;
@@ -348,35 +164,34 @@ function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [],
             setZoom((z) => Math.max(0.45, Math.min(2.6, Number((z * (e.deltaY < 0 ? 1.12 : 0.89)).toFixed(3)))));
           }}
         >
-          <defs>
-            {/* 球体微高光材质：让节点在空间中呈现精密瓷质立体感 */}
-            <radialGradient id="plm-grad-core" cx="35%" cy="30%" r="70%">
-              <stop offset="0%" stopColor="var(--plm-node-core-hi)" />
-              <stop offset="100%" stopColor="var(--plm-primary)" />
-            </radialGradient>
-            <radialGradient id="plm-grad-ext" cx="35%" cy="30%" r="70%">
-              <stop offset="0%" stopColor="var(--plm-node-ext-hi)" />
-              <stop offset="100%" stopColor="var(--plm-node-ext)" />
-            </radialGradient>
-            <radialGradient id="plm-grad-skill" cx="35%" cy="30%" r="70%">
-              <stop offset="0%" stopColor="var(--plm-node-skill-hi)" />
-              <stop offset="100%" stopColor="var(--plm-node-skill)" />
-            </radialGradient>
-          </defs>
+          <g className="memory-graph-orbit-guides" aria-hidden="true" pointerEvents="none">
+            {orbitGuides.map(({ tier, radius }) => (
+              <circle
+                key={`orbit-${tier}`}
+                className={`memory-graph-orbit is-${tier}`}
+                cx="0"
+                cy="0"
+                r={radius.toFixed(1)}
+                vectorEffect="non-scaling-stroke"
+              />
+            ))}
+          </g>
 
           {/* 1. 底层（Z = 0）外部知识平面分组地坪框 */}
           {externalBoxes.map((b) => (
             <g key={`ext-${b.name}`}>
               <polygon
+                className="memory-graph-region"
                 points={b.points}
-                fill="var(--plm-group-tint)"
-                stroke="var(--plm-group-stroke)"
+                fill="var(--memory-scene-fill)"
+                stroke="var(--memory-scene-boundary)"
                 strokeWidth="1"
+                strokeDasharray="2 7"
               />
               <text
                 x={b.labelPos.x}
                 y={b.labelPos.y}
-                fill="var(--plm-fg-3)"
+                fill="var(--memory-scene-fg-dim)"
                 fontSize="10.5"
                 fontWeight="600"
                 letterSpacing="0.08em"
@@ -386,88 +201,55 @@ function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [],
             </g>
           ))}
 
-          {/* 2. 核心层在底层地面（Z = 0）的投影虚框（仅 2.5D 模式显示空间高度差） */}
-          {spatial &&
-            coreBoxes.map((b) => (
-              <g key={`core-ground-${b.name}`} opacity="0.55">
-                <polygon
-                  points={b.groundPoints}
-                  fill="none"
-                  stroke="var(--plm-group-stroke)"
-                  strokeWidth="0.9"
-                  strokeDasharray="3 4"
-                />
-                {/* 四角极细垂直空间支撑线 */}
-                {[0, 1, 2, 3].map((ci) => (
-                  <line
-                    key={ci}
-                    x1={b.groundCorners[ci].x}
-                    y1={b.groundCorners[ci].y}
-                    x2={b.corners[ci].x}
-                    y2={b.corners[ci].y}
-                    stroke="var(--plm-core-plate-stroke)"
-                    strokeWidth="0.7"
-                    strokeDasharray="2 3"
-                    opacity="0.45"
-                  />
-                ))}
-              </g>
-            ))}
-
-          {/* 3. 核心层悬浮玻璃托板（Z = +48px） */}
+          {/* 核心分类使用同样的分组框，节点位置由共享布局计算。 */}
           {coreBoxes.map((b) => (
             <g key={`core-plate-${b.name}`}>
               <polygon
+                className="memory-graph-region"
                 points={b.points}
-                fill={spatial ? 'var(--plm-core-plate-fill)' : 'var(--plm-group-tint)'}
-                stroke={spatial ? 'var(--plm-core-plate-stroke)' : 'var(--plm-group-stroke)'}
+                fill="var(--memory-scene-fill)"
+                stroke="var(--memory-scene-boundary)"
                 strokeWidth="1"
+                strokeDasharray="2 7"
               />
               <text
                 x={b.labelPos.x}
                 y={b.labelPos.y}
-                fill={spatial ? 'var(--plm-primary)' : 'var(--plm-fg-3)'}
+                fill="var(--memory-scene-fg-dim)"
                 fontSize="10.5"
                 fontWeight="600"
                 letterSpacing="0.08em"
-                opacity={spatial ? 0.9 : 1}
               >
                 {b.name}
               </text>
             </g>
           ))}
 
-          {/* 4. 节点间连线（立体模式下为空间拱形飞线 + 悬停激活 HippoRAG 扩散流光） */}
+          {/* 关联线保持低对比，焦点关系再加强显示。 */}
           {edges.map((e, i) => {
             const s = layout.nodeMap.get(e.source);
             const t = layout.nodeMap.get(e.target);
             if (!s || !t) return null;
             const hl = hoveredId && (e.source === hoveredId || e.target === hoveredId);
             const dim = hoveredId && !hl;
-            const crossLayer = s.z !== t.z;
-            const mx = (s.x + t.x) / 2;
-            const my = (s.y + t.y) / 2;
-            const dist = Math.hypot(t.x - s.x, t.y - s.y);
-            const arcLift = spatial ? Math.min(44, (crossLayer ? 26 : 12) + dist * 0.06) : 0;
-            const d = spatial
-              ? `M ${s.x.toFixed(1)} ${s.y.toFixed(1)} Q ${mx.toFixed(1)} ${(my - arcLift).toFixed(1)} ${t.x.toFixed(1)} ${t.y.toFixed(1)}`
-              : `M ${s.x.toFixed(1)} ${s.y.toFixed(1)} L ${t.x.toFixed(1)} ${t.y.toFixed(1)}`;
+            const d = `M ${s.x.toFixed(1)} ${s.y.toFixed(1)} L ${t.x.toFixed(1)} ${t.y.toFixed(1)}`;
 
             return (
               <g key={i}>
+                <title>{e.count > 1 ? `${e.count} 条关联` : '关联'}</title>
                 <path
                   d={d}
                   fill="none"
-                  stroke={hl ? 'var(--plm-primary)' : 'var(--plm-border-strong)'}
-                  strokeWidth={hl ? 1.7 : 1}
-                  strokeOpacity={dim ? 0.1 : hl ? 0.72 : 0.42}
+                  stroke={hl ? 'var(--memory-scene-accent)' : 'var(--memory-scene-boundary)'}
+                  strokeWidth={hl ? 1.7 : Math.min(1.8, 1 + Math.log2(e.count || 1) * 0.12)}
+                  strokeOpacity={dim ? 0.08 : hl ? 0.58 : Math.min(0.34, 0.18 + Math.log2(e.count || 1) * 0.025)}
                   strokeDasharray={e.kind === 'index' ? '3 3' : undefined}
                 />
                 {hl && (
                   <path
                     d={d}
                     fill="none"
-                    stroke="var(--plm-primary)"
+                    stroke="var(--memory-scene-accent)"
                     strokeWidth="2.1"
                     strokeLinecap="round"
                     className="plm-edge-pulse"
@@ -477,41 +259,20 @@ function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [],
             );
           })}
 
-          {/* 5. 立体落地投影与垂直锚柱（仅 2.5D 模式） */}
-          {spatial &&
-            sortedNodes.map((n) => {
-              const dim = connectedSet && !connectedSet.has(n.id);
-              return (
-                <g key={`shadow-${n.id}`} style={{ opacity: dim ? 0.14 : 1, transition: 'opacity 160ms ease' }}>
-                  <ellipse
-                    cx={n.gx}
-                    cy={n.gy + (n.z === 0 ? n.r * 0.65 : 2)}
-                    rx={n.r * (n.z > 0 ? 0.86 : 0.92)}
-                    ry={n.r * 0.36}
-                    fill="var(--plm-ground-shadow)"
-                  />
-                  {n.z > 0 && (
-                    <line
-                      x1={n.gx}
-                      y1={n.gy}
-                      x2={n.x}
-                      y2={n.y + n.r}
-                      stroke="var(--plm-primary)"
-                      strokeWidth="0.9"
-                      strokeDasharray="2 3"
-                      opacity="0.38"
-                    />
-                  )}
-                </g>
-              );
-            })}
-
-          {/* 6. 记忆节点球体 + 容量弧环 + 演化联动雷达波纹 */}
-          {sortedNodes.map((n) => {
+          {/* 记忆节点和容量标记 */}
+          {[...layout.nodeMap.values()].map((n) => {
             const isHovered = hoveredId === n.id;
             const isCommitHit = highlightSet.has(n.path);
-            const dim = connectedSet && !connectedSet.has(n.id);
-            const shortLabel = n.label.length > 14 ? `${n.label.slice(0, 12)}…` : n.label;
+            const isSelected = selectedNodeId === n.id;
+            const isSearchHit = matchingNodeIds.has(n.id);
+            const dim = connectedSet && !connectedSet.has(n.id) && !isSearchHit;
+            const label = String(n.label || n.path || '未命名记忆');
+            const isAggregate = n.kind === 'aggregate';
+            const shortLabel = isAggregate
+              ? (label.length > 9 ? `${label.slice(0, 8)}…` : label)
+              : label.length > 5 ? `${label.slice(0, 4)}…` : label;
+            const showLabel = isAggregate || isHovered || isSelected
+              || (zoom >= 1.28 && layout.nodeMap.size <= 18);
 
             // 核心节点真实容量弧环参数
             const hasCap = Boolean(n.limit && n.limit > 0);
@@ -519,39 +280,66 @@ function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [],
             const capCirc = 2 * Math.PI * capR;
             const capRatio = Math.max(0.03, Math.min(1, n.limitUsageRatio || 0));
             const capColor = n.overLimit
-              ? 'var(--plm-danger)'
+              ? 'var(--memory-scene-danger)'
               : capRatio >= 0.85
-                ? 'var(--plm-warning)'
-                : 'var(--plm-primary)';
+                ? 'var(--memory-scene-warning)'
+                : 'var(--memory-scene-accent)';
+
+            const frameHalf = Math.max(18, n.r + 9);
+            const frameArm = Math.min(9, frameHalf * 0.38);
+            const framePath = [
+              `M ${-frameHalf} ${-frameHalf + frameArm} V ${-frameHalf} H ${-frameHalf + frameArm}`,
+              `M ${frameHalf - frameArm} ${-frameHalf} H ${frameHalf} V ${-frameHalf + frameArm}`,
+              `M ${frameHalf} ${frameHalf - frameArm} V ${frameHalf} H ${frameHalf - frameArm}`,
+              `M ${-frameHalf + frameArm} ${frameHalf} H ${-frameHalf} V ${frameHalf - frameArm}`,
+            ].join(' ');
 
             return (
               <g
                 key={n.id}
                 data-node={n.id}
+                data-selection-state={isSelected ? 'selected' : isHovered ? 'hover' : 'idle'}
                 transform={`translate(${n.x.toFixed(1)}, ${n.y.toFixed(1)})`}
-                style={{ cursor: 'pointer', opacity: dim ? 0.18 : 1, transition: 'opacity 160ms ease' }}
+                role="button"
+                tabIndex={0}
+                aria-label={isAggregate ? `${label}，包含 ${n.aggregateCount} 条记忆，展开此区域` : `${label}，${n.path || ''}`}
+                aria-pressed={isSelected}
+                style={{ cursor: 'pointer', opacity: dim ? 0.24 : 1, transition: 'opacity 160ms ease' }}
                 onMouseEnter={() => setHoveredId(n.id)}
                 onMouseLeave={() => setHoveredId(null)}
-                onClick={() => n.isMarkdown && onOpenFile?.(n.path)}
+                onFocus={() => setHoveredId(n.id)}
+                onBlur={() => setHoveredId(null)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    onSelectNode?.(n.id);
+                  }
+                }}
+                onClick={() => onSelectNode?.(n.id)}
               >
-                <g className={spatial && n.tier === 'core' ? 'plm-core-bob' : undefined}>
+                <g>
+                  <title>{isAggregate ? `${label} · ${n.aggregateCount} 条记忆 · 选择展开` : `${label} · ${n.path || ''}`}</title>
+                  <circle r={Math.max(n.r, 13)} fill="transparent" pointerEvents="all" />
                   {/* 右侧时间线联动脉冲波纹 */}
                   {isCommitHit && (
                     <circle
                       r={n.r + 2}
                       fill="none"
-                      stroke="var(--plm-primary)"
+                      stroke="var(--memory-scene-accent)"
                       strokeWidth="1.5"
                       className="plm-node-ping-ring"
                     />
                   )}
 
-                  {/* 悬停或联动柔和光晕 */}
+                  {/* 悬停与联动状态使用细线环，不叠加发光色面 */}
                   {(isHovered || isCommitHit) && (
                     <circle
                       r={n.r + (isHovered ? 7 : 5)}
-                      fill={nodeAccentColor(n.tier)}
-                      opacity={isHovered ? 0.18 : 0.11}
+                      fill="none"
+                      stroke={nodeAccentColor(n.tier)}
+                      strokeWidth="1"
+                      strokeDasharray={isHovered ? undefined : '2 4'}
+                      opacity={isHovered ? 0.72 : 0.38}
                     />
                   )}
 
@@ -561,7 +349,7 @@ function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [],
                       <circle
                         r={capR}
                         fill="none"
-                        stroke="var(--plm-group-stroke)"
+                        stroke="var(--memory-scene-boundary)"
                         strokeWidth="1.4"
                         opacity="0.55"
                       />
@@ -577,24 +365,58 @@ function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [],
                     </g>
                   )}
 
-                  {/* 精密立体球体节点 */}
+                  {/* 平面节点以轮廓、轨道与尺寸区分层级 */}
+                  {isAggregate && (
+                    <circle
+                      r={n.r + 4}
+                      fill="none"
+                      stroke="var(--memory-scene-ring)"
+                      strokeWidth="1"
+                      strokeDasharray="2 3"
+                      opacity="0.82"
+                    />
+                  )}
                   <circle
                     r={n.r}
-                    fill={nodeGradId(n.tier)}
-                    stroke="var(--plm-node-ring)"
-                    strokeWidth="1.4"
+                    fill={nodeFillColor(n.tier, isAggregate)}
+                    stroke={isSelected || isSearchHit ? 'var(--memory-scene-accent)' : 'var(--memory-scene-ring)'}
+                    strokeWidth={isSelected ? 2.4 : isSearchHit ? 2 : 1.4}
                   />
+                  {isAggregate && (
+                    <text
+                      y="3.5"
+                      textAnchor="middle"
+                      fill="var(--memory-scene-fg)"
+                      fontSize="8"
+                      fontWeight="700"
+                      fontFamily="var(--plm-mono)"
+                      pointerEvents="none"
+                    >
+                      {formatAggregateCount(n.aggregateCount)}
+                    </text>
+                  )}
 
-                  <text
-                    y={n.r + (hasCap ? 17 : 14)}
-                    textAnchor="middle"
-                    fill={isHovered || isCommitHit ? 'var(--plm-fg)' : 'var(--plm-fg-2)'}
-                    fontWeight={isHovered || isCommitHit ? '600' : '400'}
-                    fontSize="10"
-                    fontFamily="var(--plm-mono)"
-                  >
-                    {shortLabel}
-                  </text>
+                  {(isHovered || isSelected) && (
+                    <path
+                      d={framePath}
+                      className="memory-graph-selection-frame-svg"
+                      vectorEffect="non-scaling-stroke"
+                      aria-hidden="true"
+                    />
+                  )}
+
+                  {showLabel && (
+                    <text
+                      y={n.r + (hasCap ? 17 : 14)}
+                      textAnchor="middle"
+                      fill={isHovered || isCommitHit || isSelected || isSearchHit ? 'var(--memory-scene-fg)' : 'var(--memory-scene-fg-muted)'}
+                      fontWeight={isHovered || isCommitHit || isSelected || isSearchHit ? '600' : '400'}
+                      fontSize="9.5"
+                      fontFamily="var(--plm-mono)"
+                    >
+                      {shortLabel}
+                    </text>
+                  )}
                 </g>
               </g>
             );
@@ -603,84 +425,298 @@ function GraphCanvas({ graph, files = [], factsCount = 0, highlightedPaths = [],
       </div>
 
       {hovered && (
-        <div className="plm-tooltip">
-          <div style={{ fontWeight: 600, fontFamily: 'var(--plm-mono)', fontSize: 12 }}>{hovered.path}</div>
-          {hovered.description && <div style={{ color: 'var(--plm-fg-2)', marginTop: 3 }}>{hovered.description}</div>}
-          <div style={{ color: 'var(--plm-fg-3)', marginTop: 5, fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
-            {hovered.tier === 'core' ? '核心常驻层 (Z+)' : hovered.tier === 'skill' ? '技能模块' : '外部知识层'}
-            {' · '}
-            {hovered.bodyChars ?? hovered.chars} 字
+        <div className="plm-tooltip memory-graph-legacy-tooltip">
+          <div style={{ fontWeight: 600, fontFamily: 'var(--plm-mono)', fontSize: 12 }}>{hovered.label || hovered.path || '记忆区域'}</div>
+          {hovered.description && <div style={{ color: 'var(--memory-scene-fg-muted)', marginTop: 3 }}>{hovered.description}</div>}
+          <div style={{ color: 'var(--memory-scene-fg-dim)', marginTop: 5, fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+            {hovered.kind === 'aggregate'
+              ? `${formatAggregateCount(hovered.aggregateCount)} 条记忆 · ${formatAggregateCount(hovered.aggregateChars)} 字`
+              : `${hovered.tier === 'core' ? '核心常驻层 (Z+)' : hovered.tier === 'skill' ? '技能模块' : '外部知识层'} · ${hovered.bodyChars ?? hovered.chars} 字`}
             {hovered.limit ? ` / ${hovered.limit} 上限 (${Math.round((hovered.limitUsageRatio || 0) * 100)}%)` : ''}
           </div>
         </div>
       )}
 
-      {/* 参考图级三列图形化毛玻璃图例卡（带真实尺寸递减圆、连线与分组框图示） */}
-      <div className="plm-legend-glass">
-        <div className="plm-legend-col">
-          <span className="plm-legend-head">节点</span>
-          <span className="plm-legend-item">
-            <svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4.5" fill="var(--plm-primary)" /><circle cx="7" cy="7" r="6.3" fill="none" stroke="var(--plm-primary)" strokeWidth="1" opacity="0.55" /></svg>
-            核心
-          </span>
-          <span className="plm-legend-item">
-            <svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4.5" fill="var(--plm-node-ext)" /></svg>
-            外部
-          </span>
-          <span className="plm-legend-item">
-            <svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4.5" fill="var(--plm-node-skill)" /></svg>
-            技能
-          </span>
-        </div>
+    </div>
+  );
+}
 
-        <div className="plm-legend-col">
-          <span className="plm-legend-head">文件长度</span>
-          <span className="plm-legend-item">
-            <svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="var(--plm-node-ext)" opacity="0.85" /></svg>
-            10k
-          </span>
-          <span className="plm-legend-item">
-            <svg width="16" height="14" viewBox="0 0 16 14"><circle cx="8" cy="7" r="5" fill="var(--plm-node-ext)" opacity="0.85" /></svg>
-            5k
-          </span>
-          <span className="plm-legend-item">
-            <svg width="16" height="12" viewBox="0 0 16 12"><circle cx="8" cy="6" r="3.2" fill="var(--plm-node-ext)" opacity="0.85" /></svg>
-            0k
-          </span>
-        </div>
+function GraphWorkspace({ bodyId, graph, files, factsCount, highlightedPaths, activityPaths, loadError, loading, onRetry, onOpenFile, onWebglFallback }) {
+  const [spaceView, setSpaceView] = useState('3d');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [groupFilter, setGroupFilter] = useState('all');
+  const [expandedPath, setExpandedPath] = useState([]);
+  const [focusedBranchId, setFocusedBranchId] = useState('');
+  const [selectedNodeId, setSelectedNodeId] = useState('');
+  const [autoRotate, setAutoRotate] = useState(false);
+  const graphControlsRef = useRef(null);
 
-        <div className="plm-legend-col">
-          <span className="plm-legend-head">地图</span>
-          <span className="plm-legend-item">
-            <svg width="18" height="10" viewBox="0 0 18 10"><path d="M1 7 Q9 1 17 7" fill="none" stroke="var(--plm-fg-2)" strokeWidth="1.2" /></svg>
-            引用
-          </span>
-          <span className="plm-legend-item">
-            <svg width="18" height="10" viewBox="0 0 18 10"><line x1="1" y1="5" x2="17" y2="5" stroke="var(--plm-fg-3)" strokeWidth="1.2" strokeDasharray="3 2.5" /></svg>
-            索引
-          </span>
-          <span className="plm-legend-item">
-            <svg width="18" height="12" viewBox="0 0 18 12"><rect x="1.5" y="1.5" width="15" height="9" fill="none" stroke="var(--plm-group-stroke)" strokeWidth="1.2" /></svg>
-            分组
-          </span>
+  const groups = useMemo(() => {
+    const names = [...new Set((graph?.nodes || []).map((node) => node.group || 'OTHER'))];
+    return names.sort((a, b) => {
+      const aIndex = GROUP_ORDER.indexOf(a);
+      const bIndex = GROUP_ORDER.indexOf(b);
+      if (aIndex >= 0 && bIndex >= 0) return aIndex - bIndex;
+      if (aIndex >= 0) return -1;
+      if (bIndex >= 0) return 1;
+      return a.localeCompare(b);
+    });
+  }, [graph]);
+
+  const visibleGraph = useMemo(() => {
+    const nodes = (graph?.nodes || []).filter((node) => groupFilter === 'all' || (node.group || 'OTHER') === groupFilter);
+    const nodeIds = new Set(nodes.map((node) => node.id));
+    const edges = (graph?.edges || []).filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target));
+    return { nodes, edges };
+  }, [graph, groupFilter]);
+
+  const hierarchy = useMemo(() => buildGraphHierarchy(visibleGraph), [visibleGraph]);
+  const sceneGraph = useMemo(
+    () => createGraphSceneView(visibleGraph, hierarchy, expandedPath),
+    [visibleGraph, hierarchy, expandedPath],
+  );
+  const sceneGraph3D = useMemo(() => {
+    if (!focusedBranchId) return sceneGraph;
+    const childIds = new Set(hierarchy.childrenById.get(focusedBranchId) || []);
+    const nodes = sceneGraph.nodes.filter((node) => childIds.has(node.id));
+    const nodeIds = new Set(nodes.map((node) => node.id));
+    return {
+      ...sceneGraph,
+      nodes,
+      edges: sceneGraph.edges.filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target)),
+      branchFocus: hierarchy.itemById.get(focusedBranchId) || null,
+    };
+  }, [focusedBranchId, hierarchy, sceneGraph]);
+  const fileMetaMap = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
+  const graphLayout = useMemo(
+    () => computeGraphLayout(sceneGraph.nodes, fileMetaMap),
+    [sceneGraph, fileMetaMap],
+  );
+
+  const query = searchQuery.trim().toLocaleLowerCase();
+  const matchingNodes = useMemo(() => {
+    if (!query) return [];
+    return visibleGraph.nodes.filter((node) => [node.label, node.path, node.description]
+      .some((value) => String(value || '').toLocaleLowerCase().includes(query)));
+  }, [query, visibleGraph]);
+  const matchingNodeIds = useMemo(() => new Set(matchingNodes.map((node) => node.id)), [matchingNodes]);
+  const selectedNode = visibleGraph.nodes.find((node) => node.id === selectedNodeId) || null;
+  const currentAggregate = sceneGraph.expandedPath.length
+    ? hierarchy.itemById.get(sceneGraph.expandedPath.at(-1))
+    : null;
+
+  useEffect(() => {
+    const normalized = sceneGraph.expandedPath;
+    if (normalized.length !== expandedPath.length || normalized.some((id, index) => id !== expandedPath[index])) {
+      setExpandedPath(normalized);
+    }
+  }, [expandedPath, sceneGraph]);
+
+  useEffect(() => {
+    if (selectedNodeId && !visibleGraph.nodes.some((node) => node.id === selectedNodeId)) {
+      setSelectedNodeId('');
+    }
+  }, [selectedNodeId, visibleGraph]);
+
+  useEffect(() => {
+    if (focusedBranchId && !hierarchy.aggregateIds.has(focusedBranchId)) setFocusedBranchId('');
+  }, [focusedBranchId, hierarchy]);
+
+  const revealNode = (node) => {
+    if (!node) return;
+    setExpandedPath(hierarchy.pathByNodeId.get(node.id)?.slice(0, -1) || []);
+    setFocusedBranchId('');
+    setSelectedNodeId(node.id);
+  };
+
+  const activateSceneNode = (nodeId) => {
+    if (hierarchy.aggregateIds.has(nodeId)) {
+      setExpandedPath([...sceneGraph.expandedPath, nodeId]);
+      setFocusedBranchId(spaceView === '3d' ? nodeId : '');
+      setSelectedNodeId('');
+      return;
+    }
+    setSelectedNodeId(nodeId);
+  };
+
+  const updateSearch = (value) => {
+    setSearchQuery(value);
+    const normalized = value.trim().toLocaleLowerCase();
+    if (!normalized) {
+      setSelectedNodeId('');
+      setExpandedPath([]);
+      setFocusedBranchId('');
+      return;
+    }
+    const firstMatch = visibleGraph.nodes.find((node) => [node.label, node.path, node.description]
+      .some((field) => String(field || '').toLocaleLowerCase().includes(normalized)));
+    if (firstMatch) revealNode(firstMatch);
+    else {
+      setSelectedNodeId('');
+      setExpandedPath([]);
+      setFocusedBranchId('');
+    }
+  };
+
+  const returnToBreadcrumb = (index) => {
+    setExpandedPath(sceneGraph.expandedPath.slice(0, index));
+    setFocusedBranchId(index > 0 ? sceneGraph.expandedPath[index - 1] || '' : '');
+    setSelectedNodeId('');
+  };
+
+  const resetScene = () => {
+    setExpandedPath([]);
+    setFocusedBranchId('');
+    setSelectedNodeId('');
+    graphControlsRef.current?.reset?.();
+  };
+
+  return (
+    <div className="plm-pane memory-graph-pane" data-visualization="graph-console">
+      <div className="memory-graph-toolbar" role="toolbar" aria-label="记忆图谱操作">
+        <div className="memory-graph-toolbar-main">
+          <label className="memory-graph-search">
+            <span className="memory-graph-visually-hidden">搜索记忆节点</span>
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(event) => updateSearch(event.target.value)}
+              placeholder="搜索记忆…"
+              aria-label="搜索记忆节点"
+            />
+          </label>
+          <select
+            className="memory-graph-filter"
+            value={groupFilter}
+            onChange={(event) => {
+              setGroupFilter(event.target.value);
+              setExpandedPath([]);
+              setFocusedBranchId('');
+              setSelectedNodeId('');
+            }}
+            aria-label="按分类筛选图谱"
+          >
+            <option value="all">全部分类</option>
+            {groups.map((group) => <option key={group} value={group}>{group}</option>)}
+          </select>
+          {spaceView === '2d' && (
+            <div className="memory-graph-view-switch" aria-label="图谱视图">
+              <button type="button" onClick={() => setSpaceView('3d')}>3D</button>
+              <button type="button" className="is-active" aria-pressed="true">2D</button>
+            </div>
+          )}
+        </div>
+        {spaceView === '2d' && (
+          <>
+            <div className="memory-graph-toolbar-actions">
+              <button type="button" className="memory-graph-icon-button" onClick={() => graphControlsRef.current?.zoomOut?.()} aria-label="缩小图谱" title="缩小">−</button>
+              <button type="button" className="memory-graph-icon-button" onClick={() => graphControlsRef.current?.zoomIn?.()} aria-label="放大图谱" title="放大">+</button>
+              <button type="button" className="memory-graph-tool-button" onClick={() => graphControlsRef.current?.fit?.()} title="显示当前层级">适配画布</button>
+              <button type="button" className="memory-graph-tool-button" onClick={resetScene} title="返回总览并清除选中">返回总览</button>
+            </div>
+            <div className="memory-graph-legend" role="list" aria-label="节点类型图例">
+              <span role="listitem"><i className="is-core" aria-hidden="true" />核心</span>
+              <span role="listitem"><i className="is-skill" aria-hidden="true" />技能</span>
+              <span role="listitem"><i className="is-external" aria-hidden="true" />外部</span>
+              <span role="listitem"><i className="is-aggregate" aria-hidden="true" />聚合星域</span>
+            </div>
+          </>
+        )}
+        <nav className={`memory-graph-breadcrumbs ${spaceView === '3d' && sceneGraph.breadcrumbs.length === 1 ? 'is-overview' : ''}`} aria-label="星图层级">
+          {sceneGraph.breadcrumbs.map((crumb, index) => (
+            <React.Fragment key={crumb.id || 'overview'}>
+              {index > 0 && <span className="memory-graph-breadcrumb-separator" aria-hidden="true">/</span>}
+              <button
+                type="button"
+                className={index === sceneGraph.breadcrumbs.length - 1 ? 'is-current' : ''}
+                aria-current={index === sceneGraph.breadcrumbs.length - 1 ? 'location' : undefined}
+                onClick={() => returnToBreadcrumb(index)}
+              >
+                {crumb.label}
+              </button>
+            </React.Fragment>
+          ))}
+        </nav>
+        <div className={`memory-graph-selection ${spaceView === '3d' && !selectedNode && !currentAggregate && !query ? 'is-quiet' : ''}`} aria-live="polite">
+          <div className="memory-graph-selection-copy">
+            {selectedNode ? (
+              <>
+                <strong>{selectedNode.label || selectedNode.path}</strong>
+                <span>{selectedNode.path} · {selectedNode.chars || 0} 字</span>
+              </>
+            ) : currentAggregate ? (
+              <>
+                <strong>{currentAggregate.label}</strong>
+                <span>{formatAggregateCount(currentAggregate.aggregateCount)} 条记忆 · 当前显示 {sceneGraph.nodes.length} 个节点 / {sceneGraph.edges.length} 条聚合关联</span>
+              </>
+            ) : query ? (
+              <span>{matchingNodes.length ? `找到 ${matchingNodes.length} 条匹配记忆` : '没有匹配的记忆'}</span>
+            ) : (
+              <span>{visibleGraph.nodes.length} 个节点 · {visibleGraph.edges.length} 条关联 · {factsCount} 条事实</span>
+            )}
+          </div>
+          {selectedNode && (
+            <div className="memory-graph-selection-actions">
+              <button type="button" className="plm-btn plm-btn-sm" onClick={() => onOpenFile(selectedNode.path)}>打开文件</button>
+              {spaceView === '3d' && selectedNode.isMarkdown && (
+                <button type="button" className="plm-btn plm-btn-sm" onClick={() => graphControlsRef.current?.focus?.(selectedNode.id)}>展开阅读</button>
+              )}
+            </div>
+          )}
+          {matchingNodes.length > 1 && (
+            <select
+              className="memory-graph-search-result"
+              value={selectedNodeId}
+              onChange={(event) => revealNode(matchingNodes.find((node) => node.id === event.target.value))}
+              aria-label="选择搜索匹配项"
+            >
+              {matchingNodes.map((node) => (
+                <option key={node.id} value={node.id}>{node.label || node.path}</option>
+              ))}
+            </select>
+          )}
         </div>
       </div>
-
-      {/* 右下角毛玻璃视角 & 缩放控制胶囊 */}
-      <div className="plm-zoom-stack">
-        {onSwitchTo3D && (
-          <button
-            type="button"
-            className="plm-zoom-btn is-mode"
-            onClick={() => onSwitchTo3D()}
-            title="切换回 3D 星辰空间视图"
-          >
-            2D
-          </button>
+      <div className="memory-graph-surface" data-visualization="view-stage">
+        {visibleGraph.nodes.length === 0 ? (
+          <div className="memory-graph-empty" role={loadError ? 'alert' : 'status'}>
+            <strong>{loading ? '正在加载记忆图谱' : loadError ? '图谱加载失败' : '还没有可展示的记忆'}</strong>
+            <span>{loading ? '正在整理节点与最近更改…' : loadError || '添加或导入记忆后，分类图谱会显示在这里。'}</span>
+            {!loading && loadError && <button type="button" className="plm-btn plm-btn-sm" onClick={onRetry}>重试</button>}
+          </div>
+        ) : spaceView === '3d' ? (
+          <MemorySpace3D
+            bodyId={bodyId}
+            graph={sceneGraph3D}
+            graphLayout={graphLayout}
+            files={files}
+            factsCount={factsCount}
+            highlightedPaths={highlightedPaths}
+            matchingNodeIds={matchingNodeIds}
+            selectedNodeId={selectedNodeId}
+            autoRotate={autoRotate}
+            graphControlsRef={graphControlsRef}
+            onSelectNode={activateSceneNode}
+            onOpenFile={onOpenFile}
+            onSwitchTo2D={() => setSpaceView('2d')}
+            onToggleAutoRotate={() => setAutoRotate((current) => !current)}
+            activityPaths={activityPaths}
+            onWebglFallback={() => {
+              setSpaceView('2d');
+              onWebglFallback?.();
+            }}
+          />
+        ) : (
+          <GraphCanvas
+            graph={sceneGraph}
+            layout={graphLayout}
+            highlightedPaths={highlightedPaths}
+            matchingNodeIds={matchingNodeIds}
+            selectedNodeId={selectedNodeId}
+            onSelectNode={activateSceneNode}
+            graphControlsRef={graphControlsRef}
+          />
         )}
-        <button className="plm-zoom-btn" onClick={() => setZoom((z) => Math.min(2.6, +(z * 1.2).toFixed(2)))} title="放大">+</button>
-        <button className="plm-zoom-btn" onClick={() => setZoom((z) => Math.max(0.45, +(z / 1.2).toFixed(2)))} title="缩小">−</button>
-        <button className="plm-zoom-btn" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); setTilt({ rx: 0, ry: 0 }); }} title="重置视野">⌖</button>
       </div>
     </div>
   );
@@ -693,6 +729,8 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
   const [expandedFiles, setExpandedFiles] = useState(() => new Set());
   const [rollingBack, setRollingBack] = useState('');
   const [copiedHash, setCopiedHash] = useState(false);
+  const [diffRequest, setDiffRequest] = useState(0);
+  const [diffState, setDiffState] = useState('idle');
 
   useEffect(() => {
     if (commits.length > 0 && (!selectedHash || !commits.some((c) => c.hash === selectedHash))) {
@@ -700,15 +738,22 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
     } else if (commits.length === 0) {
       setSelectedHash('');
       setDiff(null);
+      setDiffState('idle');
       onCommitFilesChange?.([]);
     }
   }, [commits, selectedHash]);
 
   useEffect(() => {
     if (!selectedHash) return;
+    let active = true;
+    setDiff(null);
+    setDiffState('loading');
+    onCommitFilesChange?.([]);
     palimpsestRpc('memory:commitDiff', { bodyId, hash: selectedHash })
       .then((res) => {
+        if (!active) return;
         setDiff(res);
+        setDiffState('ready');
         setCopiedHash(false);
         const changedPaths = (res?.files || []).map((f) => f.path);
         onCommitFilesChange?.(changedPaths);
@@ -717,11 +762,16 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
         setExpandedFiles(firstPath ? new Set([firstPath]) : new Set());
       })
       .catch(() => {
+        if (!active) return;
         setDiff(null);
+        setDiffState('error');
         setExpandedFiles(new Set());
         onCommitFilesChange?.([]);
       });
-  }, [bodyId, selectedHash]);
+    return () => {
+      active = false;
+    };
+  }, [bodyId, selectedHash, diffRequest]);
 
   const toggleFileExpand = (filePath) => {
     setExpandedFiles((prev) => {
@@ -767,7 +817,8 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
 
   return (
     <div className="plm-history-root">
-      <div className="plm-heatmap-section">
+      <div className="plm-heatmap-section memory-history-activity">
+        <div className="memory-history-activity-heading">活动概览</div>
         <div className="plm-stat-row">
           <div className="plm-stat-group">
             <span className="plm-stat-big">{history?.totalLast6Months ?? commits.length}</span>
@@ -809,6 +860,7 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
 
       <div className="plm-history-split">
         <div className="plm-commits">
+          <div className="memory-history-commit-heading">提交记录</div>
           {commits.length === 0 ? (
             <div style={{ fontSize: 12.5, color: 'var(--plm-fg-3)', padding: '12px 4px' }}>暂无历史记录</div>
           ) : (
@@ -828,6 +880,7 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
         </div>
 
         <div className="plm-diff-pane">
+          <div className="memory-history-diff-heading">差异详情</div>
           {diff ? (
             <>
               <div className="plm-diff-meta">
@@ -928,10 +981,15 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
                 );
               })}
             </>
-          ) : (
-            <div style={{ fontSize: 12.5, color: 'var(--plm-fg-3)', padding: '20px 0' }}>
-              选择左侧任意一条记录查看变动明细
+          ) : diffState === 'loading' ? (
+            <div className="memory-history-message" role="status">正在读取所选提交的差异…</div>
+          ) : diffState === 'error' ? (
+            <div className="memory-history-message" role="alert">
+              <span>差异读取失败。</span>
+              <button type="button" className="plm-btn plm-btn-sm" onClick={() => setDiffRequest((current) => current + 1)}>重试</button>
             </div>
+          ) : (
+            <div className="memory-history-message">选择一条提交查看文件差异。</div>
           )}
         </div>
       </div>
@@ -1140,8 +1198,10 @@ export default function MemoryCenter() {
   const [mode, setMode] = useState('graph'); // graph | files | facts | recall
   const [files, setFiles] = useState([]);
   const [graph, setGraph] = useState({ nodes: [], edges: [] });
+  const [graphLoading, setGraphLoading] = useState(true);
   const [history, setHistory] = useState({ commits: [], heatmap: { cells: [] } });
   const [facts, setFacts] = useState([]);
+  const [openLoops, setOpenLoops] = useState([]);
   const [dreams, setDreams] = useState([]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -1149,7 +1209,6 @@ export default function MemoryCenter() {
   // 页头记忆 AI 下拉切换器 & 3D 星辰空间 / 2D 蓝图切换 + 实时调用活动信号
   const switcherRef = useRef(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
-  const [spaceView, setSpaceView] = useState('3d'); // 3d | 2d
   const [activeCommitPaths, setActiveCommitPaths] = useState([]);
   const [recentActivity, setRecentActivity] = useState({ paths: [], kind: 'idle', at: 0 });
 
@@ -1168,6 +1227,7 @@ export default function MemoryCenter() {
 
   // 弹窗：import | organize | bodies
   const [modal, setModal] = useState('');
+  const modalBackdropDownRef = useRef(false);
   const [bodiesTab, setBodiesTab] = useState('list'); // list | create | mount
   const [organizeTab, setOrganizeTab] = useState('audit'); // audit | lint | history
   const [lintReport, setLintReport] = useState(null);
@@ -1213,6 +1273,7 @@ export default function MemoryCenter() {
 
   const loadAll = async (targetBodyId = activeBodyId) => {
     setError('');
+    setGraphLoading(true);
     try {
       const bid = targetBodyId || undefined;
       const st = await palimpsestRpc('status', { bodyId: bid });
@@ -1223,6 +1284,7 @@ export default function MemoryCenter() {
         setGraph({ nodes: [], edges: [] });
         setHistory({ commits: [], heatmap: { cells: [] } });
         setFacts([]);
+        setOpenLoops([]);
         setDreams([]);
         setFeedbackList([]);
         setAuditReports([]);
@@ -1237,11 +1299,12 @@ export default function MemoryCenter() {
         setActiveCenterBodyId(st.bodyId);
       }
 
-      const [fl, gr, hi, fa, dr, fb, rep] = await Promise.all([
+      const [fl, gr, hi, fa, loops, dr, fb, rep] = await Promise.all([
         palimpsestRpc('memory:list', { bodyId: st.bodyId }),
         palimpsestRpc('memory:graph', { bodyId: st.bodyId }),
         palimpsestRpc('memory:history', { bodyId: st.bodyId, limit: 80 }),
         palimpsestRpc('facts:list', { bodyId: st.bodyId, status: 'all', limit: 150 }),
+        palimpsestRpc('openLoops:list', { bodyId: st.bodyId, status: 'open', limit: 10 }).catch(() => []),
         palimpsestRpc('dream:list', { bodyId: st.bodyId }),
         palimpsestRpc('curator:listFeedback', { bodyId: st.bodyId }).catch(() => []),
         palimpsestRpc('curator:listReports', { bodyId: st.bodyId }).catch(() => []),
@@ -1250,6 +1313,7 @@ export default function MemoryCenter() {
       setGraph(gr);
       setHistory(hi);
       setFacts(fa);
+      setOpenLoops(loops || []);
       setDreams(dr);
       setFeedbackList(fb || []);
       setAuditReports(rep || []);
@@ -1262,6 +1326,8 @@ export default function MemoryCenter() {
       }
     } catch (err) {
       setError(err.message);
+    } finally {
+      setGraphLoading(false);
     }
   };
 
@@ -1455,31 +1521,22 @@ export default function MemoryCenter() {
           {/* 主工作区 */}
           <main className="plm-stage">
             {mode === 'graph' && (
-              <div className="plm-overview-grid">
-                <div className="plm-pane">
-                  {spaceView === '3d' ? (
-                    <MemorySpace3D
-                      bodyId={activeBodyId}
-                      graph={graph}
-                      files={files}
-                      factsCount={status?.factsStats?.active || 0}
-                      highlightedPaths={activeCommitPaths}
-                      activityPaths={recentActivity?.paths || []}
-                      activityKind={recentActivity?.kind || 'idle'}
-                      onOpenFile={(p) => openFile(p, true)}
-                      onSwitchTo2D={() => setSpaceView('2d')}
-                    />
-                  ) : (
-                    <GraphCanvas
-                      graph={graph}
-                      files={files}
-                      factsCount={status?.factsStats?.active || 0}
-                      highlightedPaths={activeCommitPaths}
-                      onOpenFile={(p) => openFile(p, true)}
-                      onSwitchTo3D={() => setSpaceView('3d')}
-                    />
-                  )}
-                </div>
+              <div className="plm-overview-grid" data-visualization-layout="primary">
+                <GraphWorkspace
+                  bodyId={activeBodyId}
+                  graph={graph}
+                  files={files}
+                  factsCount={status?.factsStats?.active || 0}
+                  highlightedPaths={activeCommitPaths}
+                  activityPaths={recentActivity?.paths || []}
+                  loadError={error}
+                  loading={graphLoading}
+                  onRetry={() => loadAll(activeBodyId)}
+                  onOpenFile={(p) => openFile(p, true)}
+                  onWebglFallback={() => {
+                    setNotice('当前设备无法启动 3D 渲染器，已切换到 2D 图谱。');
+                  }}
+                />
                 <div className="plm-pane">
                   <HistoryPanel
                     bodyId={activeBodyId}
@@ -1675,6 +1732,44 @@ export default function MemoryCenter() {
                   </button>
                 </div>
 
+                {openLoops.length > 0 && (
+                  <div style={{ marginBottom: 18, paddingBottom: 14, borderBottom: '1px solid var(--plm-hairline)' }}>
+                    <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8, color: 'var(--plm-fg-1)' }}>
+                      近期未完挂念（{openLoops.length}）
+                    </div>
+                    <div className="plm-rule-list">
+                      {openLoops.map((loop) => (
+                        <div key={loop.id} className="plm-rule-item" style={{ padding: '8px 0' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                            <div style={{ fontSize: 13.5, fontWeight: 500 }}>
+                              {loop.topic}
+                              {loop.tone ? <span style={{ color: 'var(--plm-fg-3)', fontWeight: 400 }}> · {loop.tone}</span> : null}
+                            </div>
+                            <button
+                              type="button"
+                              className="plm-btn plm-btn-subtle plm-btn-sm"
+                              onClick={async () => {
+                                await palimpsestRpc('openLoops:close', { bodyId: activeBodyId, id: loop.id, status: 'closed' });
+                                setNotice(`已闭环挂念：${loop.topic}`);
+                                loadAll(activeBodyId);
+                              }}
+                            >
+                              标记已结束
+                            </button>
+                          </div>
+                          <div style={{ fontSize: 12.8, color: 'var(--plm-fg-2)', lineHeight: 1.6 }}>{loop.context}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {status?.lastScribe?.deltaSummary && (
+                  <div style={{ fontSize: 12.2, color: 'var(--plm-fg-3)', marginBottom: 12 }}>
+                    最近潜意识沉淀：{status.lastScribe.deltaSummary}
+                  </div>
+                )}
+
                 {facts.length === 0 ? (
                   <div style={{ color: 'var(--plm-fg-3)', padding: '56px 0', fontSize: 13.5 }}>
                     暂无关键事实。开始对话或导入聊天记录后，重要信息会自动沉淀在这里。
@@ -1704,7 +1799,7 @@ export default function MemoryCenter() {
                             type="button"
                             className="plm-btn plm-btn-sm"
                             style={{ padding: '0 2px', color: 'var(--plm-fg-3)', fontFamily: 'var(--plm-mono)', fontSize: 11.5 }}
-                            onClick={() => openFile(f.source_path, true)}
+                            onClick={() => openFile(String(f.source_path || '').split('#')[0], true)}
                           >
                             来源：{f.source_path}
                           </button>
@@ -1807,8 +1902,24 @@ export default function MemoryCenter() {
 
       {/* 弹窗：整理记忆 / 管理记忆 AI（宽裕留白 + 顶部无框 Tab） */}
       {(modal === 'organize' || modal === 'bodies') && (
-        <div className="plm-modal-backdrop" onClick={() => setModal('')}>
-          <div className={`plm-modal ${modal === 'organize' ? 'plm-modal-wide' : ''}`} onClick={(e) => e.stopPropagation()}>
+        <div
+          className="plm-modal-backdrop"
+          onMouseDown={(e) => {
+            modalBackdropDownRef.current = e.target === e.currentTarget;
+          }}
+          onClick={(e) => {
+            if (modalBackdropDownRef.current && e.target === e.currentTarget) {
+              setModal('');
+            }
+            modalBackdropDownRef.current = false;
+          }}
+        >
+          <div
+            className={`plm-modal ${modal === 'organize' ? 'plm-modal-wide' : ''}`}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+          >
             <div className="plm-modal-head">
               <div className="plm-modal-head-row">
                 <span className="plm-modal-title">

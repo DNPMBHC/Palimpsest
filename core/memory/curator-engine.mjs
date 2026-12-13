@@ -1,3 +1,7 @@
+import { createWorkModelCaller, normalizeWorkModelError, isWorkModelServiceError } from './work-model-errors.mjs';
+import { reviewImportWindow } from './import-window-review.mjs';
+import { createImportWindowExtractor } from './import-extractor.mjs';
+import { createImportPhaseGate } from './import-progress.mjs';
 /**
  * Palimpsest 无记忆客观工作 AI 引擎（Stateless Curator & Root-Cause Auditor）
  *
@@ -11,14 +15,44 @@
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { buildOrderedSegments } from './chat-importer.mjs';
-import { serializeFrontmatter } from './fs-repo.mjs';
+import { buildOrderedSegments, estimateSegmentBudget, isTrivialSegment } from './chat-importer.mjs';
+import { MemFsRepo, parseFrontmatter, serializeFrontmatter } from './fs-repo.mjs';
+import { getWorkBudget } from './context-budget.mjs';
+import { ImportEvidenceStore, hashValue } from './import-store.mjs';
+import { isConfirmedImportFact, reconcileImport } from './import-reconciler.mjs';
+import { ImportPublisher, recoverImportPublications } from './import-publisher.mjs';
+import { buildCompleteEntityViews } from './import-views.mjs';
+
+function previousImportDraftRepo(instance, runId, publisher, reconciliation) {
+  const root = path.join(instance.stateDir, 'import-publications');
+  const prefix = `publication-${String(runId || '').slice(4)}-`;
+  if (!runId || !fs.existsSync(root)) return null;
+  const candidates = fs.readdirSync(root).filter((name) => name.startsWith(prefix) && name !== publisher.publicationId)
+    .map((name) => ({ directory: path.join(root, name), modifiedAt: fs.statSync(path.join(root, name)).mtimeMs }))
+    .sort((a, b) => b.modifiedAt - a.modifiedAt);
+  const inputs = (record) => hashValue([record.entities, record.events, record.facts]);
+  const signature = inputs(reconciliation);
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate.directory, 'journal.json'))) continue;
+    const draft = new MemFsRepo({ memoryDir: path.join(candidate.directory, 'draft'), agentName: 'memory' });
+    try {
+      const ledger = draft.readFile(`reference/imports/${runId}.md`).body;
+      const block = ledger.match(/^```json\n([\s\S]+)\n```\s*$/m);
+      if (!block || inputs(JSON.parse(block[1])) !== signature) continue;
+      const before = new MemFsRepo({ memoryDir: path.join(candidate.directory, 'before'), agentName: 'memory' });
+      if (before.listFiles({ includeAssets: false }).length !== publisher.base.size) continue;
+      if ([...publisher.base].every(([rel, raw]) => before.readFile(rel).raw === raw)) return draft;
+    } catch { /* an incomplete older draft cannot establish matching inputs */ }
+  }
+  return null;
+}
 
 /**
- * 列出 DeepSeek Harness 宿主当前所有已配置可用的模型（方案 A）
+ * 列出 DeepSeek Harness 宿主当前所有已配置可用的模型（兼容真实 async llm.listModels(providerId)）
  */
-export function listAvailableWorkModels(hostServices = {}) {
+export async function listAvailableWorkModels(hostServices = {}) {
   const { llm, agentDefaultModel } = hostServices;
   let defaultSelection = null;
   try {
@@ -57,11 +91,19 @@ export function listAvailableWorkModels(hostServices = {}) {
 
   try {
     if (llm && typeof llm.listProviders === 'function') {
-      const providers = llm.listProviders() || [];
+      const providers = (await Promise.resolve(llm.listProviders())) || [];
       for (const p of providers) {
         const pid = p?.id || p?.provider;
         if (!pid) continue;
-        const models = Array.isArray(p.models) ? p.models : [];
+        let models = Array.isArray(p.models) ? p.models : [];
+        if (models.length === 0 && typeof llm.listModels === 'function') {
+          try {
+            const listed = await llm.listModels(pid);
+            if (Array.isArray(listed)) models = listed;
+          } catch {
+            models = [];
+          }
+        }
         for (const m of models) {
           const mid = typeof m === 'string' ? m : m?.id || m?.model;
           const mLabel = typeof m === 'object' && m?.name ? `${m.name} (${pid})` : `${mid} (${pid})`;
@@ -81,69 +123,248 @@ export function listAvailableWorkModels(hostServices = {}) {
 }
 
 /**
- * 健壮提取模型输出中的 JSON 对象
+ * 健壮提取模型输出中的 JSON 对象（容忍 Markdown 围栏、尾随逗号、前后说明文字与单元素数组包裹）
  */
 export function extractJsonObject(raw = '') {
   const text = String(raw || '').trim();
-  if (!text) throw new Error('整理 AI 返回内容为空');
-
-  // 1. 尝试直接解析
-  try {
-    return JSON.parse(text);
-  } catch {
-    // continue
+  if (!text) {
+    const error = new Error('整理 AI 返回内容为空'); error.code = 'WORK_MODEL_INVALID_JSON'; throw error;
   }
 
-  // 2. 尝试提取 ```json ... ``` 代码块
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced) {
-    try {
-      return JSON.parse(fenced[1].trim());
-    } catch {
-      // continue
+  const unwrapObj = (val) => {
+    if (!val || typeof val !== 'object') return null;
+    if (Array.isArray(val)) {
+      const firstObj = val.find((item) => item && typeof item === 'object' && !Array.isArray(item));
+      return firstObj || null;
     }
+    return val;
+  };
+
+  const escapeControlCharsInJsonStrings = (src) => {
+    let out = '';
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < src.length; i += 1) {
+      const ch = src[i];
+      if (!inStr) {
+        if (ch === '"') inStr = true;
+        out += ch;
+        continue;
+      }
+      if (esc) {
+        esc = false;
+        out += ch;
+        continue;
+      }
+      if (ch === '\\') {
+        esc = true;
+        out += ch;
+        continue;
+      }
+      if (ch === '"') {
+        inStr = false;
+        out += ch;
+        continue;
+      }
+      if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  };
+
+  const tryParse = (str) => {
+    const cleaned = String(str || '').trim();
+    if (!cleaned) return null;
+    try {
+      return unwrapObj(JSON.parse(cleaned));
+    } catch {
+      try {
+        // 容忍尾随逗号与字符串内部未转义换行符（长 Markdown 写入 JSON 时极常见）
+        const fixed = escapeControlCharsInJsonStrings(cleaned.replace(/^﻿/, '')).replace(/,\s*([}\]])/g, '$1');
+        return unwrapObj(JSON.parse(fixed));
+      } catch {
+        return null;
+      }
+    }
+  };
+
+  // 1. 尝试直接解析
+  const direct = tryParse(text);
+  if (direct) return direct;
+
+  // 2. 尝试提取所有 ```json ... ``` 代码块（从最后一个或最大代码块优先）
+  const fenceMatches = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (const m of fenceMatches) {
+    const parsedFence = tryParse(m[1]);
+    if (parsedFence) return parsedFence;
   }
 
   // 3. 尝试截取最外层 { ... }
   const first = text.indexOf('{');
   const last = text.lastIndexOf('}');
   if (first !== -1 && last > first) {
-    try {
-      return JSON.parse(text.slice(first, last + 1));
-    } catch {
-      // continue
-    }
+    const sliced = tryParse(text.slice(first, last + 1));
+    if (sliced) return sliced;
   }
 
-  throw new Error('整理 AI 输出未能解析为有效 JSON，请稍后重试');
+  // 4. 逐个扫描顶层平衡大括号对象（避免正文里偶发 {占位符} 干扰首尾截取）
+  let depth = 0;
+  let inStr = false;
+  let escape = false;
+  let startIdx = -1;
+  const candidates = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inStr) {
+      if (escape) {
+        escape = false;
+      } else if (ch === '\\') {
+        escape = true;
+      } else if (ch === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+    } else if (ch === '{') {
+      if (depth === 0) startIdx = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && startIdx !== -1) {
+          candidates.push(text.slice(startIdx, i + 1));
+          startIdx = -1;
+        }
+      }
+    }
+  }
+  candidates.sort((a, b) => b.length - a.length);
+  for (const cand of candidates) {
+    const parsed = tryParse(cand);
+    if (parsed) return parsed;
+  }
+
+  const error = new Error('整理 AI 输出未能解析为有效 JSON，请稍后重试');
+  error.code = 'WORK_MODEL_INVALID_JSON';
+  throw error;
 }
 
 /**
- * 调用 DeepSeek Harness 宿主 LLM 执行一次完全无记忆、零人设的工作推理
+ * 根据偏好推理档位（默认 medium）从模型可用 efforts 中选择最匹配档位
+ */
+function pickReasoningEffort(effortIds = [], preferred = 'medium') {
+  if (!Array.isArray(effortIds) || effortIds.length === 0) return undefined;
+  const pref = String(preferred || 'medium').toLowerCase();
+  const fallbackMap = {
+    medium: ['medium', 'low', 'high', 'minimal', 'none', 'off'],
+    low: ['low', 'minimal', 'none', 'off', 'medium'],
+    high: ['high', 'medium', 'low'],
+    none: ['none', 'off', 'minimal', 'low', 'medium'],
+    off: ['off', 'none', 'minimal', 'low', 'medium'],
+  };
+  const order = fallbackMap[pref] || [pref, 'medium', 'low', 'high', 'minimal'];
+  for (const candidate of order) {
+    if (effortIds.includes(candidate)) return candidate;
+  }
+  return effortIds[0];
+}
+
+/**
+ * 轻量探测工作模型元数据（用于读取 contextWindow / maxInputTokens，零额外 Token 消耗）
+ */
+async function resolveWorkModelInfo(hostServices = {}, modelOverride = null) {
+  const { llm, agentDefaultModel } = hostServices || {};
+  let route = modelOverride?.provider && modelOverride?.model ? modelOverride : agentDefaultModel?.currentSelection?.();
+  if (!route || !llm) return null;
+  try {
+    if (typeof llm.listModels === 'function') {
+      const models = await llm.listModels(route.provider);
+      const found = Array.isArray(models) && models.find((m) => typeof m === 'object' && (m.id === route.model || m.model === route.model));
+      if (found) return found;
+    }
+    if (typeof llm.listProviders === 'function') {
+      const providers = await llm.listProviders();
+      const provider = providers?.find((p) => (p.id || p.provider) === route.provider);
+      return provider?.models?.find((m) => typeof m === 'object' && (m.id === route.model || m.model === route.model)) || null;
+    }
+  } catch { /* Unknown limits use a conservative fallback. */ }
+  return null;
+}
+
+/**
+ * 调用 DeepSeek Harness 宿主 LLM 执行一次完全无记忆、零人设的工作推理（默认中等推理强度 medium）
  */
 export async function callStatelessWorkModel(
   hostServices,
-  { systemPrompt, userPrompt, modelOverride = null, maxTokens = 4096, temperature = 0.2, signal } = {}
+  { systemPrompt, userPrompt, modelOverride = null, maxTokens = 4096, temperature, reasoningEffort = 'medium', signal, idleTimeoutMs = 180000, callTimeoutMs = 1200000, onActivity = () => {} } = {}
 ) {
   const { llm, agentDefaultModel } = hostServices || {};
   if (!llm) {
     throw new Error('当前环境未检测到可用模型服务，请先在 DeepSeek Harness 中配置模型');
   }
 
+  const externalSignal = signal;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  externalSignal?.addEventListener('abort', abort, { once: true });
+  if (externalSignal?.aborted) abort();
+  signal = controller.signal;
+  const startedAt = Date.now();
+  let lastContentAt = startedAt;
+  let iterator = null;
+  let lastActivity = 0;
+  const activity = (receivedChars = 0, force = false) => {
+    const now = Date.now();
+    if (force || now - lastActivity >= 800) {
+      lastActivity = now;
+      onActivity({ receivedChars, startedAt, updatedAt: now });
+    }
+  };
+  const waitFor = (promise) => new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancelled);
+      fn(value);
+    };
+    const cancelled = () => finish(reject, new Error('整理任务已取消'));
+    signal.addEventListener('abort', cancelled, { once: true });
+    const remaining = Number(callTimeoutMs) - (Date.now() - startedAt);
+    const idleRemaining = (Number(idleTimeoutMs) || 180000) - (Date.now() - lastContentAt);
+    const timeout = Math.max(1, Math.min(idleRemaining, remaining));
+    timer = setTimeout(() => {
+      const err = new Error('模型响应超时，已保留完成的分析成果，可继续重试');
+      err.code = 'WORK_MODEL_TIMEOUT';
+      finish(reject, err);
+      controller.abort();
+    }, timeout);
+    Promise.resolve(promise).then((value) => finish(resolve, value), (err) => finish(reject, err));
+    if (signal.aborted) cancelled();
+  });
+  try {
+  if (signal.aborted) throw new Error('整理任务已取消');
+  activity(0, true);
   let route = modelOverride?.provider && modelOverride?.model ? modelOverride : null;
   if (!route && agentDefaultModel && typeof agentDefaultModel.currentSelection === 'function') {
     const sel = agentDefaultModel.currentSelection();
     if (sel?.provider && sel?.model) route = sel;
   }
-  if (!route && typeof llm.listProviders === 'function') {
-    const list = llm.listProviders() || [];
-    for (const p of list) {
-      const m = Array.isArray(p?.models) ? p.models[0] : null;
-      const mid = typeof m === 'string' ? m : m?.id;
-      if (p?.id && mid) {
-        route = { provider: p.id, model: mid };
-        break;
-      }
+  if (!route) {
+    const avail = await waitFor(listAvailableWorkModels(hostServices));
+    if (avail.options?.[0]) {
+      route = { provider: avail.options[0].provider, model: avail.options[0].model };
     }
   }
   if (!route) {
@@ -159,33 +380,64 @@ export async function callStatelessWorkModel(
     },
   ];
 
+  // 为结构化 JSON 整理预留充足输出上限，避免中等推理在思考阶段耗尽 maxTokens 导致正文为空
+  const effectiveMaxTokens = Math.max(256, Number(maxTokens) || 4096);
+  const inputText = `${systemPrompt || ''}\n${userPrompt || ''}`;
+  const constrainOutput = (model) => {
+    const budget = getWorkBudget(model, effectiveMaxTokens, inputText);
+    if (budget.outputTokens < 256) {
+      const err = new Error('任务证据超出工作模型上下文预算，需要进一步分页'); err.code = 'WORK_MODEL_CONTEXT'; throw err;
+    }
+    return budget.outputTokens;
+  };
+  let capturedModelInfo = null;
+
   let streamIterable;
   if (typeof llm.prepareCall === 'function') {
-    const prepared = await llm.prepareCall(
-      {
-        provider: route.provider,
-        model: route.model,
-        ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
-        maxTokens,
-      },
-      signal
-    );
+    // 遵循 DSH dsh-session-title-llm 规范：不向 prepareCall 强行传入 temperature（推理模型会拒绝），
+    // 通过 configure(controls, model) 默认选择中等推理强度（medium）并严格透传 prepared.config
+    const callConfig = {
+      provider: route.provider,
+      model: route.model,
+      maxTokens: effectiveMaxTokens,
+    };
+    const configure = (controls, model) => {
+      capturedModelInfo = model || null;
+      const next = { ...controls };
+      next.maxTokens = constrainOutput(model);
+      // 对齐真实 DSH modelInfo.reasoning.efforts（元素为 { id } 对象），同时兼容字符串数组
+      const rawEfforts = Array.isArray(model?.reasoning?.efforts)
+        ? model.reasoning.efforts
+        : Array.isArray(model?.reasoningEfforts)
+          ? model.reasoningEfforts
+          : Array.isArray(model?.capabilities?.reasoningEfforts)
+            ? model.capabilities.reasoningEfforts
+            : [];
+      const effortIds = rawEfforts.map((e) => (typeof e === 'string' ? e : e?.id)).filter(Boolean);
+      if (effortIds.length > 0) {
+        const chosen = pickReasoningEffort(effortIds, route.reasoningEffort || reasoningEffort || 'medium');
+        if (chosen) next.reasoningEffort = chosen;
+      }
+      return next;
+    };
+    const prepared = await waitFor(llm.prepareCall(callConfig, signal, configure));
+    if (signal.aborted) throw new Error('整理任务已取消');
     streamIterable = prepared.stream({
       ...prepared.config,
       messages,
       system: systemPrompt,
-      temperature,
       signal,
     });
   } else if (typeof llm.stream === 'function') {
+    capturedModelInfo = await waitFor(resolveWorkModelInfo(hostServices, route));
     streamIterable = llm.stream({
       provider: route.provider,
       model: route.model,
-      ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
+      reasoningEffort: route.reasoningEffort || reasoningEffort || 'medium',
       messages,
       system: systemPrompt,
-      maxTokens,
-      temperature,
+      maxTokens: constrainOutput(capturedModelInfo),
+      ...(temperature !== undefined ? { temperature } : {}),
       signal,
     });
   } else {
@@ -193,56 +445,155 @@ export async function callStatelessWorkModel(
   }
 
   let text = '';
-  for await (const chunk of streamIterable) {
+  let reasoningText = '';
+  let finishReason = null;
+
+  iterator = streamIterable[Symbol.asyncIterator]();
+  while (true) {
+    if (signal.aborted) throw new Error('整理任务已取消');
+    const next = await waitFor(iterator.next());
+    if (next.done) break;
+    const chunk = next.value;
     if (signal?.aborted) throw new Error('整理任务已取消');
-    if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') {
+    const previousChars = text.length + reasoningText.length;
+    if (chunk?.type === 'text-delta') {
+      const piece = typeof chunk.text === 'string' ? chunk.text : typeof chunk.delta === 'string' ? chunk.delta : '';
+      if (piece) text += piece;
+    } else if (chunk?.type === 'text' && typeof chunk.text === 'string') {
       text += chunk.text;
+    } else if (chunk?.type === 'reasoning-delta') {
+      const rpiece = typeof chunk.text === 'string' ? chunk.text : typeof chunk.delta === 'string' ? chunk.delta : '';
+      if (rpiece) reasoningText += rpiece;
     } else if (chunk?.type === 'block-end' && chunk.block?.type === 'text' && !text) {
       text += chunk.block.text || '';
+    } else if (chunk?.type === 'finish') {
+      finishReason = chunk.reason || null;
+    }
+    if (text.length + reasoningText.length > previousChars) {
+      lastContentAt = Date.now();
+      activity(text.length + reasoningText.length);
     }
   }
-  return { text, route };
+  activity(text.length + reasoningText.length, true);
+
+  if (finishReason && typeof finishReason === 'object') {
+    if (finishReason.kind === 'error' || finishReason.kind === 'aborted') {
+      const detail = finishReason.failure?.message || finishReason.error?.message || finishReason.kind;
+      const failure = Object.assign(new Error(`整理模型调用失败：${detail}`), finishReason.failure || finishReason.error || {});
+      if (finishReason.kind === 'aborted') failure.code = 'WORK_MODEL_CANCELLED';
+      throw normalizeWorkModelError(failure);
+    }
+  }
+  const finishKind = typeof finishReason === 'object' ? finishReason?.kind : finishReason;
+  if (!text.trim() && reasoningText.trim()) {
+    const err = new Error('模型仅生成了思考过程，未返回正文；请检查输出上限或切换模型后继续');
+    err.code = 'WORK_MODEL_REASONING_ONLY'; throw err;
+  }
+  if (['max-tokens', 'length', 'max_tokens'].includes(finishKind)) {
+    const err = new Error('整理输出已截断，需要细分原文或证据页重试'); err.code = 'WORK_MODEL_TRUNCATED'; throw err;
+  }
+
+  return { text, route, modelInfo: capturedModelInfo };
+  } catch (error) {
+    throw normalizeWorkModelError(error);
+  } finally {
+    externalSignal?.removeEventListener('abort', abort);
+    controller.abort();
+    try { if (iterator?.return) Promise.resolve(iterator.return()).catch(() => {}); } catch { /* retain the original result */ }
+  }
 }
 
-const MAP_EXTRACT_SYSTEM_PROMPT = `你是一个客观、克制、零情绪包袱的「记忆提取工作 AI」。
-你的任务是阅读一段带时间戳的历史聊天记录片段，将其中的长期价值严格拆分为「信息核心」和「情感与相处核心」，过滤一次性寒暄、临时代码报错刷屏和无长期意义的废话。
+const MAP_EXTRACT_SYSTEM_PROMPT = `你是一个客观、细致、零情绪包袱的「记忆提取工作 AI」。
+这些对话是用户**主动选择导入**的珍贵历史聊天记录。你的任务是把本段带时间戳的聊天记录精准拆分为记忆系统必备的模块，充分保留事实依据、关键观点、项目探索、思维方式与相处特征——**切勿把技术讨论、创意构思、学习探讨、生活倾诉或深度问答轻易当作“寒暄/废话”过滤掉**！只有在整段仅包含一两句纯打招呼或测试（如“你好”“在吗”“测试”）时，才可将数组留空。
 
 严格规则：
-1. 必须仅输出一个合法的 JSON 对象，不要附加任何解释或 Markdown 前后缀。
-2. 信息核心（informationCore）只收有明确事实依据的内容，所有事件与事实必须尽量标注具体日期（YYYY-MM-DD）。
-3. 情感与相处核心（emotionalCore）只记录具体情境下的真实共鸣、难忘的共同经历、自然形成的称呼与沟通节奏。严禁提炼刻板性格标签，严禁把一次性的情绪吐槽写死成绝对规则！
-4. 如果用户在对话中明确表达了对 AI 说话方式的不舒服或纠正，将其原样记入 frictionHints，供后续根因分析使用。
+0. 原文标有主分析与仅语境范围，只提取主范围；未确定指代和未具名人物必须保留。subject 未明确时留空，禁止默认归给用户。标注 contextKind（reported / fictional / hypothetical / suggestion / denied）；助手建议不是用户经历。事件和事实都返回逐字 quote、messageId 与 entityIds / subjectId / objectId；身份对照由后续阶段完成。
+1. 必须仅输出一个合法的 JSON 对象，严格使用下方规定的英文驼峰字段名（informationCore / emotionalCore / styleAndEra），不要附加任何解释或 Markdown 前后缀。
+2. 信息核心（informationCore）：
+   - events：凡是值得以后回溯的讨论主题、生活经历、项目进展、架构决策、创作构思、问题攻关或重要结论，都应记录为带日期（YYYY-MM-DD）、完整主语、具体经过（detail）与简短原文依据（quote）的事件；标注 salience(low|medium|high)、tone、sensitive(仅私密脆弱/创伤往事为 true) 与 entities。
+   - profileNotes：提炼这段对话体现出的用户兴趣领域、专业方向、审美偏好、价值观念、思维习惯或长期关注点。
+   - facts：提炼明确的属性/状态/关系/工具偏好/项目定位（subject + predicate + object + valid_from）。
+   - entities：识别值得独立建档检索的人物（person）、项目/作品（project）或持续关注主题（topic），给简短 slug、定位与要点。
+   - openLoops：尚未完结、带时间预期或待推进的计划/挂念（最多 2 条）。
+3. 情感与相处核心（emotionalCore）：记录具体情境下的真实共鸣、深度交流瞬间、幽默默契或情绪波动；如用户表达对 AI 说话方式的不舒服或纠正，记入 frictionHints。严禁把一次性吐槽写死成刻板禁令！
+4. 沟通阶段与初期性格线索（styleAndEra）：只要本段有 2 轮及以上实质对话，就请客观记录该时期用户的聊天习惯、表达特征、思考节奏以及最自然融洽的 AI 互动方式（及相对更早期的变化趋势），方便构建“早期对话特征与演进记忆”。
 
-输出 JSON 结构：
+输出 JSON 结构（严格保持字段名）：
 {
   "informationCore": {
-    "events": [{ "date": "YYYY-MM-DD", "topic": "主题分类如 projects/life/study", "title": "简短标题", "detail": "发生了什么与结果" }],
-    "profileNotes": ["关于用户的长期稳定背景、职业、关系或偏好"],
-    "facts": [{ "subject": "主体", "predicate": "属性", "object": "具体值", "valid_from": "YYYY-MM-DD", "quote": "简短原文依据" }]
+    "events": [{ "date": "YYYY-MM-DD", "topic": "projects|life|people|study|creative", "title": "简短标题", "detail": "带主语的客观经过与结论", "quote": "简短原文依据", "salience": "medium", "tone": "情绪底色", "sensitive": false, "entities": ["人物或项目"] }],
+    "profileNotes": ["关于用户的背景、兴趣、偏好、专业方向或思考方式"],
+    "facts": [{ "subject": "主体", "predicate": "属性", "object": "具体值", "valid_from": "YYYY-MM-DD", "quote": "简短原文依据" }],
+    "openLoops": [{ "topic": "未完挂念简短主题", "context": "带主语的简述", "tone": "担忧或期待", "check_after": "YYYY-MM-DD" }],
+    "entities": [{ "type": "person|project|topic", "name": "名称", "slug": "简短文件名", "role": "身份/定位", "notes": "关键事实与关系要点" }]
   },
   "emotionalCore": {
-    "moments": [{ "date": "YYYY-MM-DD", "summary": "值得记住的共同瞬间或情感转折", "feeling": "当时的氛围与感受" }],
+    "moments": [{ "date": "YYYY-MM-DD", "summary": "值得记住的共同瞬间或深度交流", "feeling": "当时的氛围与感受" }],
     "resonance": ["在什么具体语境下双方相处融洽、用户感到被理解"],
     "frictionHints": [{ "issue": "用户觉得不舒服的点", "context": "当时对话语境简述" }]
+  },
+  "styleAndEra": {
+    "period": "YYYY-MM",
+    "userStyle": "该时期用户聊天与表达特征",
+    "aiInteractionStyle": "该时期自然融洽的 AI 互动方式",
+    "relationshipDynamic": "双方相处关系阶段与氛围",
+    "shiftFromPrevious": "相对更早期的变化（无则空字符串）"
   }
 }`;
 
-const REDUCE_MERGE_SYSTEM_PROMPT = `你是一个客观冷静的「记忆架构整理 AI」。
-你刚刚收到了一批按真实时间顺序提取的「信息核心」与「情感核心」卡片，以及目标记忆 AI 当前已有的核心记忆文件。
-你的任务是将这些新记忆有条理、去重、按时间线演进地融入记忆库中。
+const REDUCE_MERGE_SYSTEM_PROMPT = `你是一个客观冷静的「核心记忆与关系整理 AI」。
+你刚刚收到了一批按真实时间顺序提取的「用户画像笔记」「事件时间轴摘要（已分配 \`reference/episodes/YYYY-MM.md#evt-...\` 锚点）」和「情感与共鸣核心」，以及目标记忆 AI 当前已有的核心文件。
+你的任务是将这些新记忆去重、按时间线演进地融入核心总结层：
+- \`human.md\`（长期稳定背景、偏好与核心时间轴里程碑，严格控制在 5000 字以内，切忌流水账）
+- \`relationship/moments.md\`（按时间顺序记录共同经历的重要瞬间，尽量用相对链接挂接事实锚点如 \`[2026-09-10 标题](../reference/episodes/2026-09.md#evt-...)\`）
+- \`relationship/resonance.md\`（双方相处融洽的语境与沟通默契，保持自然温暖，**绝对不要修改 \`persona.md\`**）
 
-核心设计原则（非常重要）：
-1. **信息与情感分层存放**：
-   - 长期稳定的个人背景与偏好 → 精炼更新到 \`human.md\`（保持简洁，切忌流水账，严格控制在 5000 字以内）。
-   - 共同经历的珍贵瞬间与情感共鸣 → 写入 \`relationship/moments.md\` 与 \`relationship/resonance.md\`，保持自然、温暖、有语境，**绝对不要修改 \`persona.md\`，绝不把情感体验变成死板人设规则**。
-   - 按时间线演进的具体经历与项目 → 写入 \`timeline/events.md\` 或 \`projects/<slug>.md\` 或 \`reference/<slug>.md\`。
-2. **保留原有宝贵记忆**：在已有文件内容基础上融合与更新（去重、修正过时表述），绝不能粗暴清空用户原有记忆！
-3. **每个更新的 Markdown 文件必须带简洁 YAML frontmatter**（name、description，核心文件保留 limit），且正文清晰分段。
-4. 仅输出一个合法的 JSON 对象：
+核心原则：
+1. 在已有文件内容基础上融合与更新（去重、修正过时表述），绝不粗暴清空用户原有记忆！
+2. 每个更新的 Markdown 文件必须带简洁 YAML frontmatter（name、description，\`human.md\` 保留 \`limit: 6000\`）。
+3. 仅输出一个合法的 JSON 对象：
 {
   "summary": "用 2-3 句通俗中文总结本次导入提取了哪些核心信息与情感记忆",
   "fileUpdates": [
     { "path": "human.md", "content": "完整的新 Markdown 文件内容（含 frontmatter）" }
+  ]
+}`;
+
+const ENTITY_CLASSIFY_SYSTEM_PROMPT = `你是一个严谨的「记忆分类归档与检索优化 AI」。
+你会收到一组从历史对话中识别出的具体实体（人物 / 项目 / 兴趣主题）及其按时间排列的客观事实锚点（\`reference/episodes/YYYY-MM.md#evt-...\`）与双时态属性。
+你的任务是为这些实体整理结构清晰、利于混合检索（FTS5 + 语义 + 图谱）的独立记忆文件：
+- 人物 → \`reference/people/<slug>.md\`（引用事件锚点时用相对路径 \`../episodes/YYYY-MM.md#evt-...\`）
+- 项目 → \`projects/<slug>.md\`（引用事件锚点时用相对路径 \`../reference/episodes/YYYY-MM.md#evt-...\`）
+- 兴趣/长期主题 → \`reference/topics/<slug>.md\`（引用事件锚点时用相对路径 \`../episodes/YYYY-MM.md#evt-...\`）
+
+硬性规范：
+1. 若对应文件已有旧内容，在保留原有记忆的基础上融合演进（记忆再巩固），绝不丢失旧细节！
+2. 每篇文件必须包含规范 YAML frontmatter（\`name\`、\`description\`、\`tags\`），正文按时间线或维度清晰分段，并显式挂接对应的事实锚点链接。
+3. 严禁写入 \`persona.md\`、\`human.md\` 或 \`MEMORY.md\`。
+4. 仅输出一个合法的 JSON 对象：
+{
+  "fileUpdates": [
+    { "path": "reference/people/example.md", "content": "完整 Markdown 文件内容（含 frontmatter）" }
+  ]
+}`;
+
+const EVOLUTION_ARCHIVE_SYSTEM_PROMPT = `你是一个敏锐、克制的「沟通风格演进与初期人设归档 AI」。
+你会收到按真实时间顺序排列的多个时期沟通特征观察（从最早的聊天记录到近期对话），以及现有的演进档案。
+你的任务有两个：
+1. **将历史沟通方式与阶段演进整理为可检索记忆（\`archive/evolution/communication-eras.md\`）**：
+   - 清晰记录用户最早聊天时是什么样子、当时对话方式与情绪节奏有什么特征；
+   - 按时间轴梳理后续用户与双方互动方式如何慢慢发生变化，保留具体时期（\`YYYY-MM\`）与锚点引用（\`../../reference/episodes/YYYY-MM.md#evt-...\`）；
+   - 带规范 YAML frontmatter（\`name: communication-eras\`、\`description\`、\`tags: ["演进", "早期对话特征", "人设历史", "相处变化"]\`），让未来当用户问起“我以前最早和你聊天是什么样的”时能被精准检索召回！
+2. **初期性格模块（仅当输入明确声明 \`allowStarterPersona: true\` 时才可输出 \`persona.md\`）**：
+   - 当记忆体尚无用户自定义人设（空白骨架）时，基于最近期的自然相处基调，起草一份简短、轻盈、有呼吸感的初期 \`persona.md\`（保留 \`limit: 6000\`，严禁堆砌“不要做 XX / 禁止 XX”的僵硬禁令）；
+   - 如果早期风格与近期风格已有明显变化，把**早期相处风格**留在 \`archive/evolution/communication-eras.md\` 作为可检索记忆，把**当前最舒适的相处基调**写入 \`persona.md\`；
+   - 若 \`allowStarterPersona: false\`，**严禁在 \`fileUpdates\` 中包含 \`persona.md\`**！
+
+仅输出一个合法的 JSON 对象：
+{
+  "evolutionNote": "一句话总结用户从早期到近期的沟通与相处演进",
+  "fileUpdates": [
+    { "path": "archive/evolution/communication-eras.md", "content": "完整 Markdown 文件内容（含 frontmatter）" }
   ]
 }`;
 
@@ -304,177 +655,1792 @@ function ensureMarkdownValid(relPath, content) {
 }
 
 /**
- * 流水线 1：对选中的多条（可能超长的）对话执行时间锚定 → 智能分段 → 双核提取 → 全局归并入库
+ * 根据分段数量自适应计算并发 Worker 数（静默并发调用 DSH 内核 ctx.llm）
  */
-export async function extractMemoriesFromConversations({
-  hostServices,
-  bodyInstance,
-  conversations,
-  modelOverride = null,
-  onProgress = () => {},
-  addFeedback = null,
-  signal,
-}) {
-  const { orderedConversations, segments } = buildOrderedSegments(conversations);
-  if (segments.length === 0) {
-    throw new Error('所选对话中没有可提取的有效内容');
-  }
+export function chooseWorkerConcurrency(segmentCount = 1) {
+  const n = Math.max(1, Number(segmentCount) || 1);
+  if (n <= 1) return 1;
+  if (n === 2) return 2;
+  if (n <= 8) return 3;
+  return 4;
+}
 
-  const totalSteps = segments.length + 2; // N segments + 1 reduce + 1 commit
-  onProgress({
-    stage: 'segmenting',
-    current: 0,
-    total: totalSteps,
-    message: `已完成时间排序与智能分段：${orderedConversations.length} 条对话共切分为 ${segments.length} 个语义段`,
+/**
+ * 有界并发执行池：严格按原始索引顺序返回结果；支持分段边界暂停（当前处理中的分段完成后才挂起）与 AbortSignal 中止
+ */
+async function runConcurrentPool(items, concurrency, workerFn, signal, pauseController = null) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  let activeWorkers = 0;
+  let failure = null;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  if (signal?.aborted) abort();
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    try {
+      while (!failure) {
+        if (controller.signal.aborted) throw new Error('整理任务已取消');
+        if (pauseController?.isPaused?.()) {
+          if (activeWorkers === 0) pauseController.onFullyPaused?.();
+          await pauseController.waitUntilResumed(controller.signal);
+          if (controller.signal.aborted) throw new Error('整理任务已取消');
+        }
+        if (failure) break;
+        const idx = cursor++;
+        if (idx >= items.length) break;
+        activeWorkers += 1;
+        try {
+          results[idx] = await workerFn(items[idx], idx);
+          await new Promise((resolve) => setImmediate(resolve));
+        } finally {
+          activeWorkers -= 1;
+          if (pauseController?.isPaused?.() && activeWorkers === 0) pauseController.onFullyPaused?.();
+        }
+      }
+    } catch (err) {
+      failure ||= err;
+      controller.abort();
+    }
   });
 
-  const allEvents = [];
-  const allProfileNotes = [];
-  const allFacts = [];
-  const allMoments = [];
-  const allResonance = [];
-  const allFriction = [];
-  let usedRoute = null;
+  try {
+    await Promise.allSettled(workers);
+    if (failure) throw failure;
+    return results;
+  } finally {
+    signal?.removeEventListener('abort', abort);
+  }
+}
 
-  // Map 阶段：逐段提取信息核心 + 情感核心
-  for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i];
-    onProgress({
-      stage: 'extracting',
-      current: i + 1,
-      total: totalSteps,
-      message: `正在分析第 ${i + 1}/${segments.length} 段：《${seg.title}》（${seg.segmentIndex}/${seg.totalSegments}）`,
-    });
+/**
+ * 展开并规范化用户指定的实时存档目录路径
+ */
+export function resolveArchiveDirPath(rawDir = '') {
+  const trimmed = String(rawDir || '').trim();
+  if (!trimmed) return '';
+  const expanded = trimmed.startsWith('~') ? path.join(os.homedir(), trimmed.slice(1)) : trimmed;
+  return path.resolve(expanded);
+}
 
-    const userPrompt = [
-      `对话标题：${seg.title}`,
-      `时间跨度：${seg.startTime || '未知'} ~ ${seg.endTime || '未知'}`,
-      `分段位置：第 ${seg.segmentIndex} / ${seg.totalSegments} 段`,
+/**
+ * 将刚完成分析的分段结果实时追加写入可读 Markdown 日志（live-analysis.md），便于用户随时查看
+ */
+function appendLiveArchiveMarkdown(archiveDir, seg, norm) {
+  if (!archiveDir || !norm) return;
+  const mdFile = path.join(archiveDir, 'live-analysis.md');
+  fs.mkdirSync(archiveDir, { recursive: true });
+  const isNew = !fs.existsSync(mdFile);
+  const lines = [];
+  if (isNew) {
+    lines.push('# Palimpsest 历史对话实时分析存档', '', '> 每完成一个分段即实时追加写入，防止中途失败或中断导致分析成果丢失。', '');
+  }
+  const timeSpan = `${seg.startTime ? String(seg.startTime).slice(0, 16).replace('T', ' ') : '未知'} ~ ${seg.endTime ? String(seg.endTime).slice(0, 16).replace('T', ' ') : '未知'}`;
+  lines.push(`## 《${seg.title || '未命名对话'}》 第 ${seg.segmentIndex || 1}/${seg.totalSegments || 1} 段（${timeSpan}）`, '');
+  if (norm.events.length > 0) {
+    lines.push('### 客观事件');
+    for (const ev of norm.events) {
+      lines.push(`- **${ev.date}** [${ev.topic || 'general'}] ${ev.title}：${ev.detail}${ev.quote ? `（原文：“${ev.quote.slice(0, 100)}”）` : ''}`);
+    }
+    lines.push('');
+  }
+  if (norm.facts.length > 0) {
+    lines.push('### 结构化事实');
+    for (const f of norm.facts) {
+      lines.push(`- ${f.subject} · ${f.predicate} = ${f.object}（${f.valid_from || ''}）`);
+    }
+    lines.push('');
+  }
+  if (norm.profileNotes.length > 0) {
+    lines.push('### 用户画像要点');
+    for (const n of norm.profileNotes) lines.push(`- ${n}`);
+    lines.push('');
+  }
+  if (norm.entities.length > 0) {
+    lines.push(`### 分类检索实体：${norm.entities.map((e) => `${e.name}(${e.type})`).join('、')}`, '');
+  }
+  if (norm.moments.length > 0 || norm.resonance.length > 0) {
+    lines.push('### 情感与相处默契');
+    for (const m of norm.moments) lines.push(`- [${m.date}] ${m.summary}${m.feeling ? `（${m.feeling}）` : ''}`);
+    for (const r of norm.resonance) lines.push(`- 共鸣：${r}`);
+    lines.push('');
+  }
+  if (norm.styleEras.length > 0) {
+    lines.push('### 时期沟通特征');
+    for (const se of norm.styleEras) {
+      lines.push(`- [${se.period}] 用户风格：${se.userStyle || '—'}；互动方式：${se.aiInteractionStyle || '—'}${se.shiftFromPrevious ? `；变化：${se.shiftFromPrevious}` : ''}`);
+    }
+    lines.push('');
+  }
+  if (lines.length <= 2) {
+    lines.push('- （本段无显著新增记忆要点）', '');
+  }
+  fs.appendFileSync(mdFile, `${lines.join('\n')}\n`, 'utf8');
+}
+
+/**
+ * 扫描并检视用户的实时分析存档目录，返回已完成分段数量与元信息
+ */
+export function inspectArchiveFolder(rawDir = '') {
+  const archiveDir = resolveArchiveDirPath(rawDir);
+  if (!archiveDir || !fs.existsSync(archiveDir)) {
+    return {
+      exists: false,
+      archiveDir,
+      completedSegments: 0,
+      totalSegments: 0,
+      conversationsCount: 0,
+      conversations: [],
+      updatedAt: '',
+      status: 'empty',
+      hasLiveLog: false,
+    };
+  }
+  const segDir = path.join(archiveDir, 'segments');
+  const manifest = readJsonFile(path.join(archiveDir, 'manifest.json'), null);
+  let validCount = 0;
+  const convMap = new Map();
+  if (fs.existsSync(segDir)) {
+    for (const name of fs.readdirSync(segDir)) {
+      if (!/^seg-.*\.json$/i.test(name)) continue;
+      const item = readJsonFile(path.join(segDir, name), null);
+      if (item && typeof item.card === 'object' && item.card !== null) {
+        validCount += 1;
+        const cid = String(item.conversationId || item.title || name);
+        if (!convMap.has(cid)) {
+          convMap.set(cid, {
+            id: cid,
+            title: item.title || '未命名对话',
+            startTime: item.startTime || '',
+            segments: 0,
+          });
+        }
+        convMap.get(cid).segments += 1;
+      }
+    }
+  }
+  return {
+    exists: true,
+    archiveDir,
+    completedSegments: validCount,
+    totalSegments: Number(manifest?.totalSegments || validCount),
+    conversationsCount: convMap.size || (Array.isArray(manifest?.conversations) ? manifest.conversations.length : 0),
+    conversations: [...convMap.values()],
+    updatedAt: manifest?.updatedAt || '',
+    status: manifest?.status || (validCount > 0 ? 'partial' : 'empty'),
+    hasLiveLog: fs.existsSync(path.join(archiveDir, 'live-analysis.md')),
+  };
+}
+
+function slugifySafe(raw = '', fallback = 'item') {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\\/:*?"<>|#\s]+/g, '-')
+    .replace(/[^a-z0-9一-龥_-]/g, '')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 48);
+  return cleaned || fallback;
+}
+
+function normalizeEntityTargetPath(entity) {
+  const type = String(entity?.type || '').toLowerCase();
+  const slug = slugifySafe(entity?.slug || entity?.name || '', 'untitled');
+  if (type === 'person' || type === 'people') return `reference/people/${slug}.md`;
+  if (type === 'project' || type === 'projects') return `projects/${slug}.md`;
+  return `reference/topics/${slug}.md`;
+}
+
+/**
+ * 判断 persona.md 是否仍为空白初始骨架（尚未包含用户自定义人设）
+ */
+export function isStarterPersona(raw = '') {
+  if (!raw || !String(raw).trim()) return true;
+  const { body } = parseFrontmatter(raw);
+  const withoutTitle = String(body || '')
+    .replace(/^#\s+[^\n]*\n*/m, '')
+    .replace(/[\s\p{P}\p{S}]+/gu, '');
+  return withoutTitle.length < 24;
+}
+
+/**
+ * 将演变前的旧人设或旧核心记忆自动归档至 archive/，使其转化为可混合检索的长期记忆
+ */
+export function archiveCoreSnapshot(repo, relPath, existingRaw, { reason = '', period = '' } = {}) {
+  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const lower = norm.toLowerCase();
+  if (!existingRaw || !String(existingRaw).trim()) return null;
+
+  const { meta, body } = parseFrontmatter(existingRaw);
+  const bodyClean = String(body || '').trim();
+  const minChars = lower === 'persona.md' ? 40 : 220;
+  if (bodyClean.length < minChars) return null;
+
+  const today = new Date().toISOString().slice(0, 10);
+  const shortHash = crypto.createHash('sha1').update(existingRaw).digest('hex').slice(0, 6);
+  const isPersona = lower === 'persona.md';
+  const stem = path.posix.basename(norm, '.md');
+  const archivePath = isPersona
+    ? `archive/persona-history/persona-${today}-${shortHash}.md`
+    : `archive/core-history/${stem}-${today}-${shortHash}.md`;
+
+  const label = isPersona ? '历史人设归档' : '历史核心记忆归档';
+  const tags = isPersona
+    ? ['归档', '历史人设', '早期性格', '演变快照']
+    : ['归档', '早期核心记忆', '用户画像历史', '演变快照'];
+
+  const archiveContent = serializeFrontmatter(
+    {
+      name: `${stem}-snapshot-${today}`,
+      description: `${label}（${period || today}）${reason ? `：${reason}` : ''}`,
+      archived_from: norm,
+      archived_at: today,
+      ...(period ? { period } : {}),
+      tags,
+    },
+    [
+      `# ${label}（原 \`${norm}\` · ${today}）`,
       '',
-      '=== 对话原文 ===',
-      seg.text,
-    ].join('\n');
+      reason ? `> 归档说明：${reason}` : '> 归档说明：随着对话与认知演进，将旧版核心内容沉淀为可检索的历史记忆。',
+      meta?.description ? `> 原描述：${meta.description}` : '',
+      '',
+      bodyClean,
+      '',
+    ]
+      .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+      .join('\n')
+  );
 
-    const { text, route } = await callStatelessWorkModel(hostServices, {
-      systemPrompt: MAP_EXTRACT_SYSTEM_PROMPT,
-      userPrompt,
-      modelOverride,
-      maxTokens: 3072,
-      temperature: 0.15,
-      signal,
-    });
-    usedRoute = route;
+  repo.writeFile(archivePath, archiveContent, { autoCommit: false });
+  return archivePath;
+}
 
-    const card = extractJsonObject(text);
-    const info = card?.informationCore || {};
-    const emo = card?.emotionalCore || {};
+/**
+ * 确定性无损构建/合并全局时间轴索引（timeline/events.md），每条事件显式挂接图层 A 锚点
+ */
+function buildMasterTimelineContent(existingRaw = '', allEvents = []) {
+  const existingLines = [];
+  const seenAnchors = new Set();
+  if (existingRaw && existingRaw.trim()) {
+    const { body } = parseFrontmatter(existingRaw);
+    for (const line of String(body || '').split('\n')) {
+      const m = line.match(/#(evt-[a-z0-9-]+)/i);
+      if (m) seenAnchors.add(m[1]);
+      if (/^-\s+\*\*\d{4}-\d{2}-\d{2}\*\*/.test(line.trim())) {
+        existingLines.push(line.trim());
+      }
+    }
+  }
 
-    if (Array.isArray(info.events)) allEvents.push(...info.events);
-    if (Array.isArray(info.profileNotes)) allProfileNotes.push(...info.profileNotes);
-    if (Array.isArray(info.facts)) {
-      for (const f of info.facts) {
-        if (f?.subject && f?.predicate && f?.object) {
-          allFacts.push({
-            ...f,
-            sourceTitle: seg.title,
-            valid_from: f.valid_from || (seg.startTime ? seg.startTime.slice(0, 10) : ''),
+  const newEntries = [];
+  for (const ev of allEvents) {
+    if (!ev?.anchor || seenAnchors.has(ev.anchor)) continue;
+    seenAnchors.add(ev.anchor);
+    const title = String(ev.title || '').trim().slice(0, 80);
+    const detail = String(ev.detail || '').trim().slice(0, 140);
+    if (!title) continue;
+    const topicTag = ev.topic ? `\`${String(ev.topic).slice(0, 24)}\` ` : '';
+    const salienceBadge = ev.salience === 'high' ? '★ ' : '';
+    const relLink = `../${ev.episodeFile}#${ev.anchor}`;
+    newEntries.push(
+      `- **${ev.date}** ${salienceBadge}${topicTag}[${title}](${relLink})${detail ? ` — ${detail}` : ''}`
+    );
+  }
+
+  const merged = [...existingLines, ...newEntries].sort((a, b) => {
+    const da = a.match(/\*\*(\d{4}-\d{2}-\d{2})\*\*/)?.[1] || '';
+    const db = b.match(/\*\*(\d{4}-\d{2}-\d{2})\*\*/)?.[1] || '';
+    return da.localeCompare(db);
+  });
+
+  if (merged.length === 0) return '';
+
+  const byMonth = new Map();
+  for (const line of merged) {
+    const month = line.match(/\*\*(\d{4}-\d{2})-\d{2}\*\*/)?.[1] || '其他时期';
+    if (!byMonth.has(month)) byMonth.set(month, []);
+    byMonth.get(month).push(line);
+  }
+
+  const sections = ['# 完整记忆时间轴', '', '按真实时间先后串联所有关键客观事件，点击条目可直达对应月份情景事实账本：', ''];
+  for (const [month, lines] of byMonth.entries()) {
+    sections.push(`## ${month}`, '', ...lines, '');
+  }
+
+  return serializeFrontmatter(
+    {
+      name: 'timeline-events',
+      description: '完整按月串联的记忆时间轴总览（直连图层 A 客观事实锚点）',
+      tags: ['时间轴', '事件总览', '历史脉络'],
+    },
+    sections.join('\n')
+  );
+}
+
+/**
+ * 健壮归一化模型返回的 Map 卡片（同时兼容 camelCase / snake_case / 扁平结构 / 包装对象，避免字段名微差导致静默丢失）
+ */
+export function normalizeExtractedCard(rawCard, seg = {}) {
+  if (!rawCard || typeof rawCard !== 'object') return null;
+  let card = rawCard;
+  const knownKeys = [
+    'informationCore', 'information_core', 'emotionalCore', 'emotional_core',
+    'events', 'facts', 'profileNotes', 'profile_notes', 'moments', 'styleAndEra', 'style_and_era',
+  ];
+  if (!knownKeys.some((k) => k in card)) {
+    const inner = card.data || card.result || card.output || card.memory || card.extracted;
+    if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+      card = inner;
+    }
+  }
+
+  const info = card.informationCore || card.information_core || card.infoCore || card.info || card;
+  const emo = card.emotionalCore || card.emotional_core || card.emotionCore || card.emotion || card;
+  const fallbackDate = seg.startTime ? String(seg.startTime).slice(0, 10) : '';
+
+  const asText = (v) => {
+    if (typeof v === 'string') return v.trim();
+    if (v && typeof v === 'object') {
+      return String(v.text || v.content || v.note || v.summary || v.description || v.value || '').trim();
+    }
+    return '';
+  };
+
+  const rawEvents = info.events || info.episodes || card.events || card.episodes || [];
+  const events = [];
+  if (Array.isArray(rawEvents)) {
+    for (const ev of rawEvents) {
+      if (typeof ev === 'string') {
+        const s = ev.trim();
+        if (s) events.push({ date: fallbackDate, topic: 'general', title: s.slice(0, 48), detail: s, quote: '', salience: 'medium', tone: '', sensitive: false, entities: [] });
+        continue;
+      }
+      if (!ev || typeof ev !== 'object') continue;
+      const title = String(ev.title || ev.name || ev.heading || ev.event || ev.topic || '').trim();
+      const detail = String(ev.detail || ev.summary || ev.description || ev.content || ev.what || title).trim();
+      if (!title && !detail) continue;
+      const rawDate = String(ev.date || ev.time || ev.timestamp || '').slice(0, 10);
+      const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : fallbackDate;
+      events.push({
+        ...ev,
+        date: dateStr,
+        title: title || detail.slice(0, 48),
+        detail: detail || title,
+        topic: String(ev.topic || ev.category || 'general').trim(),
+        quote: String(ev.quote || ev.evidence || ev.excerpt || '').trim(),
+        salience: String(ev.salience || ev.importance || 'medium').toLowerCase(),
+        tone: String(ev.tone || ev.emotion || ev.mood || '').trim(),
+        sensitive: Boolean(ev.sensitive),
+        entities: Array.isArray(ev.entities) ? ev.entities : [],
+      });
+    }
+  }
+
+  const rawNotes = info.profileNotes || info.profile_notes || info.profile || card.profileNotes || card.profile_notes || [];
+  const profileNotes = Array.isArray(rawNotes) ? rawNotes.map(asText).filter(Boolean) : [];
+
+  const rawFacts = info.facts || card.facts || [];
+  const facts = [];
+  if (Array.isArray(rawFacts)) {
+    for (const f of rawFacts) {
+      if (!f || typeof f !== 'object') continue;
+      const subject = String(f.subject || f.entity || f.who || '').trim();
+      const predicate = String(f.predicate || f.key || f.attribute || f.relation || f.field || '').trim();
+      const object = String(f.object || f.value || f.content || '').trim();
+      if (predicate && object) {
+        facts.push({
+          ...f,
+          subject,
+          resolution: subject || f.subjectId ? 'reported' : 'unresolved',
+          predicate,
+          object,
+          valid_from: String(f.valid_from || f.validFrom || f.date || fallbackDate).slice(0, 10),
+          quote: String(f.quote || f.evidence || '').trim(),
+        });
+      }
+    }
+  }
+
+  const rawLoops = info.openLoops || info.open_loops || card.openLoops || card.open_loops || [];
+  const openLoops = [];
+  if (Array.isArray(rawLoops)) {
+    for (const lp of rawLoops) {
+      if (!lp || typeof lp !== 'object') continue;
+      const topic = String(lp.topic || lp.title || lp.subject || '').trim();
+      const context = String(lp.context || lp.detail || lp.description || lp.summary || '').trim();
+      if (topic && context) {
+        openLoops.push({
+          ...lp,
+          topic,
+          context,
+          tone: String(lp.tone || '').trim(),
+          check_after: String(lp.check_after || lp.checkAfter || '').slice(0, 10),
+        });
+      }
+    }
+  }
+
+  const rawEntities = info.entities || card.entities || [];
+  const entities = [];
+  if (Array.isArray(rawEntities)) {
+    for (const ent of rawEntities) {
+      if (!ent || typeof ent !== 'object') continue;
+      const name = String(ent.name || ent.title || '').trim();
+      const mention = String(ent.mention || ent.label || ent.role || ent.description || '').trim();
+      if (name || mention || ent.entityId || ent.mentionId) {
+        entities.push({
+          ...ent,
+          type: String(ent.type || ent.category || ent.kind || 'topic').toLowerCase(),
+          name, mention,
+          aliases: Array.isArray(ent.aliases) ? ent.aliases : [],
+          slug: String(ent.slug || '').trim(),
+          role: String(ent.role || ent.description || '').trim(),
+          notes: String(ent.notes || ent.summary || ent.detail || '').trim(),
+          resolution: name ? 'distinct' : 'unresolved',
+        });
+      }
+    }
+  }
+
+  const rawMoments = emo.moments || card.moments || [];
+  const moments = [];
+  if (Array.isArray(rawMoments)) {
+    for (const m of rawMoments) {
+      if (typeof m === 'string') {
+        const s = m.trim();
+        if (s) moments.push({ date: fallbackDate, summary: s, feeling: '' });
+      } else if (m && typeof m === 'object') {
+        const summary = String(m.summary || m.description || m.detail || m.content || m.title || '').trim();
+        if (summary) {
+          moments.push({
+            date: String(m.date || fallbackDate).slice(0, 10),
+            summary,
+            feeling: String(m.feeling || m.tone || m.mood || '').trim(),
           });
         }
       }
     }
-    if (Array.isArray(emo.moments)) allMoments.push(...emo.moments);
-    if (Array.isArray(emo.resonance)) allResonance.push(...emo.resonance);
-    if (Array.isArray(emo.frictionHints)) allFriction.push(...emo.frictionHints);
   }
 
-  // Reduce 阶段：按时间线全局归并并结合现有记忆文件生成落盘方案
-  onProgress({
-    stage: 'merging',
-    current: segments.length + 1,
-    total: totalSteps,
-    message: '正在按时间轴归并信息核心与情感核心，并融入已有记忆…',
-  });
+  const rawResonance = emo.resonance || card.resonance || [];
+  const resonance = Array.isArray(rawResonance) ? rawResonance.map(asText).filter(Boolean) : [];
 
-  const existingFiles = bodyInstance.repo.listFiles({ includeAssets: false }).filter((f) => f.isMarkdown);
-  const readIfExists = (rel) => {
+  const rawFriction = emo.frictionHints || emo.friction_hints || card.frictionHints || card.friction_hints || [];
+  const frictionHints = [];
+  if (Array.isArray(rawFriction)) {
+    for (const fh of rawFriction) {
+      if (typeof fh === 'string' && fh.trim()) {
+        frictionHints.push({ issue: fh.trim(), context: '' });
+      } else if (fh && typeof fh === 'object' && (fh.issue || fh.content || fh.problem)) {
+        frictionHints.push({
+          issue: String(fh.issue || fh.content || fh.problem).trim(),
+          context: String(fh.context || fh.detail || '').trim(),
+        });
+      }
+    }
+  }
+
+  const rawEra = card.styleAndEra || card.style_and_era || card.styleEra || card.style || null;
+  const styleEras = [];
+  const flattenBrief = (val, maxLen = 220) => {
+    if (typeof val === 'string') return val.trim().slice(0, maxLen);
+    if (Array.isArray(val)) {
+      return val
+        .map((x) => (typeof x === 'string' ? x.trim() : asText(x)))
+        .filter(Boolean)
+        .join('；')
+        .slice(0, maxLen);
+    }
+    if (val && typeof val === 'object') {
+      const direct = asText(val);
+      if (direct) return direct.slice(0, maxLen);
+      return Object.entries(val)
+        .map(([k, v]) => {
+          const s = typeof v === 'string' ? v.trim() : Array.isArray(v) ? v.map(asText).filter(Boolean).join('、') : '';
+          return s ? `${k}: ${s}` : '';
+        })
+        .filter(Boolean)
+        .join('；')
+        .slice(0, maxLen);
+    }
+    return '';
+  };
+
+  // 无损兼容模型输出的自由子字段结构（如 mainEvents / mainTopics / keyPoints / userPosition / userState / dominantEmotions 等）
+  const rawInfo = card.informationCore ?? card.information_core ?? card.infoCore ?? card.info;
+  if (events.length === 0 && facts.length === 0 && profileNotes.length === 0 && rawInfo !== undefined && rawInfo !== card) {
+    if (typeof rawInfo === 'string' && rawInfo.trim().length >= 8) {
+      const s = rawInfo.trim();
+      events.push({
+        date: fallbackDate,
+        topic: 'general',
+        title: s.split(/[。！？\n]/)[0].trim().slice(0, 48) || s.slice(0, 48),
+        detail: s.slice(0, 500),
+        quote: '',
+        salience: 'medium',
+        tone: '',
+        sensitive: false,
+        entities: [],
+      });
+    } else if (Array.isArray(rawInfo)) {
+      for (const item of rawInfo.slice(0, 6)) {
+        const s = flattenBrief(item, 400);
+        if (s.length >= 6) {
+          events.push({
+            date: fallbackDate,
+            topic: 'general',
+            title: s.split(/[。！？\n]/)[0].trim().slice(0, 48) || s.slice(0, 48),
+            detail: s,
+            quote: '',
+            salience: 'medium',
+            tone: '',
+            sensitive: false,
+            entities: [],
+          });
+        }
+      }
+    } else if (rawInfo && typeof rawInfo === 'object') {
+      const skipMetaKeys = new Set(['timespan', 'timerange', 'segment', 'date', 'time', 'timestamp', 'period', 'conversationid']);
+      const profileKeyRe = /(position|preference|habit|boundary|profile|trait|personality|attitude|view|stance|background|identity|value)/i;
+      const topTopic = typeof rawInfo.topic === 'string' ? rawInfo.topic.trim().slice(0, 48) : '';
+      const collectedSummaryParts = [];
+      for (const [k, v] of Object.entries(rawInfo)) {
+        if (skipMetaKeys.has(k.toLowerCase()) || v === null || v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v.slice(0, 6)) {
+            const text = flattenBrief(item, 360);
+            if (!text || text.length < 4) continue;
+            if (profileKeyRe.test(k)) {
+              profileNotes.push(text);
+            } else {
+              events.push({
+                date: fallbackDate,
+                topic: topTopic || k.slice(0, 24),
+                title: text.split(/[。！？；\n]/)[0].trim().slice(0, 48) || text.slice(0, 48),
+                detail: text,
+                quote: '',
+                salience: /main|key|core|event|decision|turning/i.test(k) ? 'high' : 'medium',
+                tone: '',
+                sensitive: false,
+                entities: [],
+              });
+            }
+          }
+        } else {
+          const text = flattenBrief(v, 360);
+          if (!text || text.length < 4) continue;
+          if (profileKeyRe.test(k)) {
+            profileNotes.push(text);
+          } else if (k.toLowerCase() !== 'topic') {
+            collectedSummaryParts.push(text);
+          }
+        }
+      }
+      if (collectedSummaryParts.length > 0 && events.length < 4) {
+        const mergedDetail = collectedSummaryParts.join('；').slice(0, 500);
+        events.push({
+          date: fallbackDate,
+          topic: topTopic || 'general',
+          title: topTopic || mergedDetail.split(/[。！？；\n]/)[0].trim().slice(0, 48) || mergedDetail.slice(0, 48),
+          detail: mergedDetail,
+          quote: '',
+          salience: 'medium',
+          tone: '',
+          sensitive: false,
+          entities: [],
+        });
+      } else if (events.length === 0 && topTopic && topTopic.length >= 4) {
+        events.push({
+          date: fallbackDate,
+          topic: topTopic,
+          title: topTopic,
+          detail: topTopic,
+          quote: '',
+          salience: 'medium',
+          tone: '',
+          sensitive: false,
+          entities: [],
+        });
+      }
+    }
+  }
+
+  const rawEmo = card.emotionalCore ?? card.emotional_core ?? card.emotionCore ?? card.emotion;
+  if (moments.length === 0 && resonance.length === 0 && rawEmo !== undefined && rawEmo !== card) {
+    if (typeof rawEmo === 'string' && rawEmo.trim().length >= 6) {
+      moments.push({ date: fallbackDate, summary: rawEmo.trim().slice(0, 260), feeling: '' });
+    } else if (rawEmo && typeof rawEmo === 'object' && !Array.isArray(rawEmo)) {
+      const feelingText = flattenBrief(
+        rawEmo.dominantEmotions || rawEmo.primaryEmotions || rawEmo.userEmotions || rawEmo.userEmotion || rawEmo.tone || '',
+        60
+      );
+      const parts = [];
+      for (const [k, v] of Object.entries(rawEmo)) {
+        const text = flattenBrief(v, 200);
+        if (!text || text.length < 3) continue;
+        if (/need|resonance|trust|comfort|dynamic|bond/i.test(k)) {
+          resonance.push(text);
+        } else {
+          parts.push(text);
+        }
+      }
+      if (parts.length > 0) {
+        moments.push({
+          date: fallbackDate,
+          summary: parts.join('；').slice(0, 280),
+          feeling: feelingText,
+        });
+      }
+    }
+  }
+
+  const pushEra = (se) => {
+    if (!se) return;
+    if (typeof se === 'string' && se.trim()) {
+      styleEras.push({
+        period: fallbackDate.slice(0, 7),
+        date: fallbackDate,
+        userStyle: se.trim(),
+        aiInteractionStyle: '',
+        relationshipDynamic: '',
+        shiftFromPrevious: '',
+      });
+      return;
+    }
+    if (typeof se === 'object') {
+      const userStyle = flattenBrief(
+        se.userStyle || se.user_style || se.style || se.communicationHabits || se.communication_habits ||
+        se.conversationStyle || se.languageStyle || se.communicationStyle || se.tone || se.language || '',
+        220
+      );
+      const aiInteractionStyle = flattenBrief(
+        se.aiInteractionStyle || se.ai_interaction_style || se.aiStyle || se.assistantStyle || se.aiResponsePattern || '',
+        220
+      );
+      const relationshipDynamic = flattenBrief(
+        se.relationshipDynamic || se.relationship_dynamic || se.dynamic || se.eraCharacteristics || se.eraContext || se.culturalContext || se.era || '',
+        220
+      );
+      const shiftFromPrevious = flattenBrief(se.shiftFromPrevious || se.shift_from_previous || se.shift || '', 220);
+      if (userStyle || aiInteractionStyle || relationshipDynamic || shiftFromPrevious) {
+        styleEras.push({
+          period: String(se.period || fallbackDate.slice(0, 7)).slice(0, 16),
+          date: fallbackDate,
+          userStyle,
+          aiInteractionStyle,
+          relationshipDynamic,
+          shiftFromPrevious,
+        });
+      }
+    }
+  };
+  if (Array.isArray(rawEra)) rawEra.forEach(pushEra);
+  else pushEra(rawEra);
+
+  return { events, profileNotes, facts, openLoops, entities, moments, resonance, frictionHints, styleEras };
+}
+
+/**
+ * 生成紧凑且全时间轴均匀覆盖的事件摘要（优先保留高显著性与首尾/各月关键节点，绝不截断后期里程碑）
+ */
+function buildCompactEventDigest(events = [], maxChars = 11000) {
+  if (!Array.isArray(events) || events.length === 0) return '';
+  const formatLine = (ev, full = true) =>
+    full
+      ? `[${ev.date}] (${ev.salience || 'medium'}/${ev.topic || 'general'}) ${ev.title} | 锚点: ${ev.anchorRef} | ${String(ev.detail || '').slice(0, 130)}`
+      : `[${ev.date}] ${ev.title} (${ev.anchorRef})`;
+
+  const fullAll = events.map((ev) => formatLine(ev, true));
+  const totalLen = fullAll.reduce((s, l) => s + l.length + 1, 0);
+  if (totalLen <= maxChars) return fullAll.join('\n');
+
+  // 超大批量时均匀跨全周期抽样 + 必保 high 显著性事件，严格维持时间先后顺序
+  const selectedIdx = new Set();
+  events.forEach((ev, idx) => {
+    if (ev.salience === 'high' || idx < 6 || idx >= events.length - 6) selectedIdx.add(idx);
+  });
+  const step = Math.max(1, Math.floor(events.length / 60));
+  for (let i = 0; i < events.length; i += step) selectedIdx.add(i);
+
+  const orderedIdx = [...selectedIdx].sort((a, b) => a - b);
+  const lines = [];
+  let used = 0;
+  for (const idx of orderedIdx) {
+    const line = formatLine(events[idx], used < maxChars * 0.8);
+    if (used + line.length + 1 > maxChars + 1200) break;
+    lines.push(line);
+    used += line.length + 1;
+  }
+  return lines.join('\n');
+}
+
+function sampleStyleErasEvenly(eras = [], maxItems = 24) {
+  if (eras.length <= maxItems) return eras;
+  const picked = [];
+  const step = (eras.length - 1) / (maxItems - 1);
+  for (let i = 0; i < maxItems; i += 1) {
+    picked.push(eras[Math.round(i * step)]);
+  }
+  return picked;
+}
+
+/**
+ * 流水线 1：多阶段自适应并发工作流（上下文安全分段 → 并行事实拆分 → 无损时间轴 + 分模块并发整理 + 演进归档）
+ */
+export async function extractMemoriesFromConversations({
+  hostServices,
+  bodyInstance,
+  conversations = [],
+  modelOverride = null,
+  checkpointDir = '',
+  archiveDir = '',
+  pauseController = null,
+  preloadedSegments = null,
+  preloadedWindows = null,
+  resumeRunId = '',
+  analysisGeneration = '',
+  onProgress = () => {},
+  addFeedback = null,
+  onDelta = null,
+  signal,
+}) {
+  const phaseGate = createImportPhaseGate(pauseController, signal);
+  const callWorkModel = createWorkModelCaller((options) => callStatelessWorkModel(hostServices, { ...options, modelOverride, signal }), {
+    signal, onRetry: (retry) => onProgress({ modelRetry: retry,
+      message: `模型服务暂时不可用，${Math.ceil(retry.delayMs / 1000)} 秒后进行第 ${retry.attempt}/${retry.maxAttempts} 次重试；已完成成果保留` }),
+  });
+  await phaseGate.checkpoint();
+  onProgress({ stage: 'recovering', current: 0, total: 1, message: '正在检查并恢复上次未完成的发布…' });
+  await bodyInstance.repo.withWriteLock(() => recoverImportPublications(bodyInstance));
+  onProgress({ stage: 'preparing', current: 0, total: 1, message: '正在准备模型与原文窗口…' });
+  const defaultRoute = hostServices?.agentDefaultModel?.currentSelection?.() || null;
+  if (!modelOverride?.provider || !modelOverride?.model) {
+    const fallback = defaultRoute || (await listAvailableWorkModels(hostServices)).options?.[0];
+    if (fallback) modelOverride = { provider: fallback.provider, model: fallback.model, ...(fallback.reasoningEffort ? { reasoningEffort: fallback.reasoningEffort } : {}) };
+  }
+  const modelInfo = await resolveWorkModelInfo(hostServices, modelOverride);
+  const importConfig = { version: 3, promptVersion: 'evidence-import-3', route: modelOverride || defaultRoute, modelInfo,
+    ...(analysisGeneration ? { analysisGeneration } : {}) };
+  const evidenceStore = new ImportEvidenceStore(bodyInstance.index.db);
+  let resumeRun = null;
+  if (resumeRunId) {
+    const row = evidenceStore.db.prepare('SELECT payload FROM import_runs WHERE id = ?').get(resumeRunId);
+    try { resumeRun = row ? JSON.parse(row.payload) : null; } catch { /* invalid recovery metadata */ }
+    if (resumeRun?.config?.version !== importConfig.version || resumeRun?.config?.promptVersion !== importConfig.promptVersion) resumeRun = null;
+  }
+  const isFromArchive = Array.isArray(preloadedSegments) && preloadedSegments.length > 0;
+  let sourceSegments = [];
+  let orderedConversations = [];
+  let segments = [];
+  let trivialSegmentsSkipped = 0;
+
+  if (Array.isArray(preloadedWindows) && preloadedWindows.length > 0) {
+    sourceSegments = preloadedWindows;
+    const active = sourceSegments.filter((window) => !isTrivialSegment(window));
+    segments = active.length ? active : sourceSegments;
+    const grouped = new Map();
+    for (const window of sourceSegments) {
+      if (!grouped.has(window.conversationId)) grouped.set(window.conversationId, { id: window.conversationId, title: window.title,
+        createdAt: window.startTime || '', updatedAt: window.endTime || '', messages: [] });
+      grouped.get(window.conversationId).messages.push(...(window.messages || []).filter((message) => message.ownership !== 'context'));
+    }
+    orderedConversations = [...grouped.values()];
+  } else if (isFromArchive) {
+    const convMap = new Map();
+    for (const item of preloadedSegments) {
+      const s = item.seg || {};
+      const cid = String(s.conversationId || s.title || 'archive');
+      if (!convMap.has(cid)) {
+        convMap.set(cid, {
+          id: cid,
+          title: s.title || '存档对话',
+          createdAt: s.startTime || '',
+          updatedAt: s.endTime || s.startTime || '',
+          messages: [],
+        });
+      }
+    }
+    orderedConversations = [...convMap.values()].sort((a, b) =>
+      String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+    );
+    segments = preloadedSegments.map((item) => item.seg);
+  } else {
+    // 0. 轻量探测模型上下文窗口，按小上下文安全预算切分（确保不截断丢失细节）
+    const segBudget = estimateSegmentBudget(modelInfo);
+    const built = buildOrderedSegments(conversations, segBudget);
+    orderedConversations = built.orderedConversations;
+    const rawSegments = built.segments;
+    sourceSegments = rawSegments;
+    if (rawSegments.length === 0) {
+      throw new Error('所选对话中没有可提取的有效内容');
+    }
+    // 零成本预过滤纯寒暄段（若全部较短则保留至少 1 段交给模型判定）
+    const activeSegments = rawSegments.filter((seg) => !isTrivialSegment(seg));
+    segments = activeSegments.length > 0 ? activeSegments : rawSegments;
+    trivialSegmentsSkipped = rawSegments.length - segments.length;
+  }
+
+  if (!sourceSegments.length) sourceSegments = segments;
+  for (const seg of sourceSegments) {
+    seg.sourceQuality ||= seg.text ? 'raw' : 'legacy';
+    seg.inputHash ||= hashValue(seg);
+    seg.windowId ||= `window-${seg.inputHash.slice(0, 24)}`;
+  }
+  const runId = evidenceStore.registerRun(sourceSegments, importConfig);
+  onProgress({ stage: 'preparing', importRunId: runId, sourceConversationCount: orderedConversations.length, sourceWindowCount: sourceSegments.length, sourceName: orderedConversations[0]?.title || '聊天记录分析', message: '原文窗口已保存，正在恢复已有分析成果…' });
+  let syncManifest = () => {};
+  try {
+  for (const seg of sourceSegments) evidenceStore.setTask(`range-${runId}-${seg.windowId}`, runId, 'range', seg.primaryRanges || seg.windowId, isFromArchive || !segments.includes(seg) ? 'complete' : 'queued', isFromArchive ? { sourceQuality: seg.sourceQuality } : null);
+  for (const seg of sourceSegments.filter((s) => !segments.includes(s))) evidenceStore.setTask(`coverage-${runId}-${seg.windowId}`, runId, 'coverage', seg.primaryRanges, 'complete', { disposition: 'no-long-term-value' });
+  const concurrency = chooseWorkerConcurrency(segments.length);
+  const mappedSteps = isFromArchive ? 0 : segments.length;
+  const totalSteps = isFromArchive ? 3 : segments.length + 3; // N map + 1 parallel synthesis + 1 archive/timeline + 1 commit
+
+  const resolvedArchiveDir = resolveArchiveDirPath(archiveDir || checkpointDir);
+  const isUserArchive = Boolean(archiveDir && String(archiveDir).trim());
+  const segmentsArchiveDir = resolvedArchiveDir ? path.join(resolvedArchiveDir, 'segments') : '';
+  if (segmentsArchiveDir) {
+    fs.mkdirSync(segmentsArchiveDir, { recursive: true });
+  }
+  const existingManifest = resolvedArchiveDir ? readJsonFile(path.join(resolvedArchiveDir, 'manifest.json'), null) : null;
+  const segmentConfigHash = isFromArchive
+    ? (preloadedSegments.find((item) => item?.configHash)?.configHash || existingManifest?.segmentConfigHash || existingManifest?.configHash || '')
+    : hashValue(importConfig);
+
+  const checkpointFilesUsed = [];
+  const getCheckpointFile = (seg, config = importConfig) => {
+    if (!segmentsArchiveDir) return '';
+    const key = hashValue([seg.inputHash || seg, config]).slice(0, 24);
+    return path.join(segmentsArchiveDir, `seg-${key}.json`);
+  };
+
+  let usedRoute = null;
+  let skippedSegments = 0;
+  let resumedSegments = isFromArchive ? preloadedSegments.length : 0;
+  let archivedSegmentsCount = isFromArchive ? preloadedSegments.length : 0;
+  const segmentErrors = [];
+  let completedMapCount = isFromArchive ? preloadedSegments.length : 0;
+
+  syncManifest = (status = 'running') => {
+    if (!resolvedArchiveDir) return;
     try {
-      return bodyInstance.repo.readFile(rel).raw;
+      writeJsonFile(path.join(resolvedArchiveDir, 'manifest.json'), {
+        version: 3,
+        runId, configHash: hashValue(importConfig), segmentConfigHash,
+        status,
+        bodyId: bodyInstance?.meta?.id || '',
+        bodyName: bodyInstance?.meta?.name || '',
+        updatedAt: new Date().toISOString(),
+        totalSegments: segments.length,
+        completedSegments: completedMapCount,
+        archivedSegments: archivedSegmentsCount,
+        resumedSegments,
+        skippedSegments,
+        conversations: orderedConversations.map((c) => ({
+          id: c.id,
+          title: c.title || '未命名对话',
+          createdAt: c.createdAt || '',
+          updatedAt: c.updatedAt || '',
+        })),
+      });
     } catch {
-      return '（尚未创建）';
+      // ignore manifest write failure
     }
   };
 
-  const reducePrompt = [
-    `目标记忆 AI 名称：${bodyInstance.meta.name}`,
-    `现有记忆文件目录：${existingFiles.map((f) => f.path).join(', ')}`,
-    '',
-    '=== 当前 human.md ===',
-    readIfExists('human.md').slice(0, 4500),
-    '',
-    '=== 当前 relationship/moments.md ===',
-    readIfExists('relationship/moments.md').slice(0, 3000),
-    '',
-    '=== 当前 relationship/resonance.md ===',
-    readIfExists('relationship/resonance.md').slice(0, 2500),
-    '',
-    '=== 本次提取的全部信息核心（按时间顺序） ===',
-    JSON.stringify({ profileNotes: allProfileNotes, events: allEvents }, null, 2).slice(0, 14000),
-    '',
-    '=== 本次提取的全部情感与默契核心 ===',
-    JSON.stringify({ moments: allMoments, resonance: allResonance }, null, 2).slice(0, 8000),
-  ].join('\n');
+  if (!isFromArchive) {
+    syncManifest('running');
+    onProgress({
+      stage: 'segmenting',
+      current: 0,
+      total: totalSteps,
+      archivedSegments: 0,
+      archiveDir: resolvedArchiveDir,
+      message: `已完成时间排序与上下文安全分段：${orderedConversations.length} 条对话切分为 ${segments.length} 段（静默并发 ×${concurrency}${trivialSegmentsSkipped > 0 ? `，已跳过 ${trivialSegmentsSkipped} 段纯寒暄` : ''}）`,
+    });
+  } else {
+    onProgress({
+      stage: 'segmenting',
+      current: 1,
+      total: totalSteps,
+      archivedSegments: archivedSegmentsCount,
+      archiveDir: resolvedArchiveDir,
+      message: `已从实时存档目录加载 ${preloadedSegments.length} 个已完成分段，准备直接归并入库…`,
+    });
+  }
 
-  const { text: reduceRaw } = await callStatelessWorkModel(hostServices, {
-    systemPrompt: REDUCE_MERGE_SYSTEM_PROMPT,
-    userPrompt: reducePrompt,
-    modelOverride,
-    maxTokens: 6144,
-    temperature: 0.2,
-    signal,
+  const rawArchived = new Set();
+  const persistExtractedWindow = async (result, seg) => {
+    const cpFile = getCheckpointFile(seg);
+    if (!cpFile || rawArchived.has(seg.windowId)) return;
+    const card = result.parts.length === 1 ? result.parts[0].card : {
+      informationCore: { events: [], facts: [], entities: [], profileNotes: [], openLoops: [] }, emotionalCore: { moments: [], resonance: [], frictionHints: [] }, styleAndEra: []
+    };
+    if (result.parts.length > 1) for (const part of result.parts) {
+      const norm = normalizeExtractedCard(part.card, part.seg);
+      for (const kind of Object.keys(card.informationCore)) card.informationCore[kind].push(...norm[kind]);
+      for (const kind of Object.keys(card.emotionalCore)) card.emotionalCore[kind].push(...norm[kind]);
+      card.styleAndEra.push(...norm.styleEras);
+    }
+    writeJsonFile(cpFile, { version: 3, configHash: hashValue(importConfig), seg, parts: result.parts, card,
+      reviewStatus: 'pending', savedAt: new Date().toISOString(), conversationId: seg.conversationId || '', title: seg.title,
+      segmentIndex: seg.segmentIndex, totalSegments: seg.totalSegments, startTime: seg.startTime || '', endTime: seg.endTime || '', chars: seg.chars || 0 });
+    appendLiveArchiveMarkdown(resolvedArchiveDir, seg, normalizeExtractedCard(card, seg));
+    rawArchived.add(seg.windowId); checkpointFilesUsed.push(cpFile); archivedSegmentsCount += 1;
+    syncManifest(pauseController?.isPaused?.() ? 'paused' : 'running');
+    onProgress({ stage: 'extracting', current: completedMapCount, total: totalSteps, archivedSegments: archivedSegmentsCount,
+      sourceDocuments: [seg], documentState: 'waiting', message: '窗口提取已保存，接下来进行人物分类与原文初审' });
+  };
+
+  const reviewWindow = (item) => reviewImportWindow({ item, normalize: normalizeExtractedCard, store: evidenceStore, runId, config: importConfig, modelInfo,
+    callJson: async (opts) => { const response = await phaseGate.run(() => callWorkModel({ ...opts, modelOverride, signal })); usedRoute = response.route; return extractJsonObject(response.text); },
+    checkpoint: phaseGate.checkpoint, onProgress: (p) => onProgress({ ...p, current: completedMapCount, total: totalSteps, archivedSegments: archivedSegmentsCount }) });
+
+  const extractWindow = createImportWindowExtractor({ store: evidenceStore, runId, config: importConfig, normalize: normalizeExtractedCard,
+    signal, checkpoint: phaseGate.checkpoint, reviewWindow, onExtracted: persistExtractedWindow,
+    onProgress: (progress) => onProgress({ current: completedMapCount, total: totalSteps, phaseCurrent: completedMapCount, phaseTotal: segments.length, ...progress }),
+    callModel: async (window, controls) => {
+      const response = await phaseGate.run(() => callWorkModel({ systemPrompt: MAP_EXTRACT_SYSTEM_PROMPT,
+        userPrompt: `对话标题：${window.title}\n窗口身份：${window.windowId}\n时间跨度：${window.startTime || '未知'} ~ ${window.endTime || '未知'}\n=== 对话原文 ===\n${window.text}`,
+        modelOverride, maxTokens: Number(modelInfo?.contextWindow || modelInfo?.maxInputTokens || 32768) > 32768 ? 16384 : 8192, signal, ...controls }), { deferPause: true });
+      usedRoute = response.route;
+      return extractJsonObject(response.text);
+    },
   });
 
-  const plan = extractJsonObject(reduceRaw);
-  const updates = Array.isArray(plan?.fileUpdates) ? plan.fileUpdates : [];
+  // 阶段 1（Map 并行池）：多线程提取事实依据、分类实体、情感瞬间与时期沟通风格，支持分段边界暂停与实时存档
+  const segmentCards = isFromArchive
+    ? preloadedSegments
+    : await runConcurrentPool(
+    segments,
+    concurrency,
+    async (seg, idx) => {
+      if (signal?.aborted) throw new Error('整理任务已取消');
 
-  // 落盘阶段：受串行写锁保护，禁止导入阶段修改 persona.md，自动提交并刷新索引
+      const cpFile = getCheckpointFile(seg);
+      let cachedWindow = null, recoveredConfig = null;
+      const configs = [importConfig];
+      if (resumeRun?.windows?.includes(seg.windowId) && hashValue(resumeRun.config) !== hashValue(importConfig)) configs.push(resumeRun.config);
+      for (const config of configs) {
+        const file = getCheckpointFile(seg, config);
+        if (!file || !fs.existsSync(file)) continue;
+        try {
+          const cached = JSON.parse(fs.readFileSync(file, 'utf8'));
+          if (cached?.version === 3 && cached.configHash === hashValue(config) && cached.seg?.inputHash === seg.inputHash
+              && typeof cached.card === 'object' && cached.card !== null) { cachedWindow = cached; recoveredConfig = config; break; }
+        } catch { /* invalid cached results are extracted again */ }
+      }
+
+      if (cachedWindow) {
+        const parts = [];
+        for (const part of cachedWindow.parts?.length ? cachedWindow.parts : [{ seg, card: cachedWindow.card }]) {
+          parts.push({ ...part, reviewed: await reviewWindow(part) });
+        }
+        if (hashValue(recoveredConfig) !== hashValue(importConfig)) {
+          writeJsonFile(cpFile, { ...cachedWindow, parts, reviewStatus: 'complete', configHash: hashValue(importConfig),
+            sourceConfigHash: cachedWindow.sourceConfigHash || cachedWindow.configHash, savedAt: new Date().toISOString() });
+        }
+        checkpointFilesUsed.push(cpFile); rawArchived.add(seg.windowId); resumedSegments += 1; archivedSegmentsCount += 1; completedMapCount += 1;
+        syncManifest(pauseController?.isPaused?.() ? 'paused' : 'running');
+        onProgress({ stage: 'extracting', current: completedMapCount, total: totalSteps, archivedSegments: archivedSegmentsCount,
+          sourceDocuments: [seg], documentState: 'complete', phaseCurrent: completedMapCount, phaseTotal: segments.length,
+          message: `已恢复提取与初审成果：${completedMapCount}/${segments.length} 个窗口` });
+        evidenceStore.setTask(`range-${runId}-${seg.windowId}`, runId, 'range', seg.primaryRanges, 'complete', { cached: true });
+        return { seg, card: cachedWindow.card, parts };
+      }
+
+      let card = null, parts = [], lastErr = null;
+      try {
+        const result = await extractWindow(seg);
+        parts = result.parts;
+        card = parts.length === 1 ? parts[0].card : {
+          informationCore: { events: [], facts: [], entities: [], profileNotes: [], openLoops: [] }, emotionalCore: { moments: [], resonance: [], frictionHints: [] }, styleAndEra: []
+        };
+        if (parts.length > 1) for (const part of parts) {
+          const norm = normalizeExtractedCard(part.card, part.seg);
+          for (const kind of ['events', 'facts', 'entities', 'profileNotes', 'openLoops']) card.informationCore[kind].push(...norm[kind]);
+          for (const kind of ['moments', 'resonance', 'frictionHints']) card.emotionalCore[kind].push(...norm[kind]);
+          card.styleAndEra.push(...norm.styleEras);
+        }
+      } catch (err) { lastErr = err; }
+
+      if (card && cpFile) {
+        try {
+          const normPreview = normalizeExtractedCard(card, seg);
+          writeJsonFile(cpFile, {
+            version: 3,
+            configHash: hashValue(importConfig),
+            seg, parts, reviewStatus: 'complete',
+            savedAt: new Date().toISOString(),
+            conversationId: seg.conversationId || '',
+            title: seg.title,
+            segmentIndex: seg.segmentIndex,
+            totalSegments: seg.totalSegments,
+            startTime: seg.startTime || '',
+            endTime: seg.endTime || '',
+            chars: seg.chars || 0,
+            card,
+          });
+          if (!rawArchived.has(seg.windowId)) {
+            appendLiveArchiveMarkdown(resolvedArchiveDir, seg, normPreview);
+            checkpointFilesUsed.push(cpFile); rawArchived.add(seg.windowId); archivedSegmentsCount += 1;
+          }
+        } catch {
+          if (isUserArchive) {
+            evidenceStore.setTask(`range-${runId}-${seg.windowId}`, runId, 'range', seg.primaryRanges, 'failed', null, '指定分析存档写入失败');
+            throw new Error('指定分析存档写入失败；有效窗口成果已保留，修复目录后可继续');
+          }
+        }
+      }
+
+      if (card) completedMapCount += 1;
+      syncManifest(pauseController?.isPaused?.() ? 'paused' : 'running');
+      onProgress({
+        stage: 'extracting',
+        current: completedMapCount + skippedSegments,
+        total: totalSteps,
+        archivedSegments: archivedSegmentsCount,
+        archiveDir: resolvedArchiveDir,
+        sourceDocuments: [seg], documentState: card ? 'complete' : 'failed', extraction: null, phaseCurrent: completedMapCount + skippedSegments, phaseTotal: segments.length,
+        message: `${pauseController?.isPaused?.() ? '即将暂停，已完成当前分段' : `并发分析中（×${concurrency}）`}：已处理 ${completedMapCount + skippedSegments}/${segments.length} 段（成功 ${completedMapCount}，待重试 ${skippedSegments}，实时存档 ${archivedSegmentsCount}）· 《${seg.title}》`,
+      });
+
+      if (!card) {
+        evidenceStore.setTask(`range-${runId}-${seg.windowId}`, runId, 'range', seg.primaryRanges, 'failed', null, lastErr?.message || '提取失败');
+        const errMsg = lastErr?.message || '整理 AI 输出未能解析为有效 JSON';
+        if (signal?.aborted || (isWorkModelServiceError(lastErr) && !lastErr.retryable)) throw lastErr || new Error(errMsg);
+        skippedSegments += 1;
+        if (segmentErrors.length < 5) segmentErrors.push({ message: errMsg, code: lastErr?.code || '', retryable: Boolean(lastErr?.retryable) });
+        return null;
+      }
+      evidenceStore.setTask(`range-${runId}-${seg.windowId}`, runId, 'range', seg.primaryRanges, 'complete', { childWindows: parts.map((p) => p.seg.windowId) });
+      return { seg, card, parts };
+    },
+    signal,
+    pauseController
+  ).catch((err) => { syncManifest(signal?.aborted ? 'cancelled' : 'incomplete'); evidenceStore.finishRun(runId, signal?.aborted ? 'cancelled' : 'incomplete'); throw err; });
+
+  if (signal?.aborted) {
+    syncManifest('cancelled');
+    throw new Error('整理任务已取消');
+  }
+  if (pauseController?.isPaused?.()) {
+    syncManifest('paused');
+    pauseController.onFullyPaused?.();
+    await pauseController.waitUntilResumed(signal);
+    if (signal?.aborted) {
+      syncManifest('cancelled');
+      throw new Error('整理任务已取消');
+    }
+    syncManifest('running');
+  }
+
+  if (skippedSegments || segmentCards.some((item) => !item?.card)) {
+    syncManifest('incomplete'); evidenceStore.finishRun(runId, 'incomplete');
+    const firstFailure = segmentErrors[0];
+    const error = new Error(`存在 ${skippedSegments} 个失败分段，已保留其他窗口成果；点击“继续处理”会复用成功窗口并重试失败窗口${firstFailure?.message ? `（原因示例：${firstFailure.message}）` : ''}`);
+    error.code = firstFailure?.code || 'IMPORT_WINDOWS_INCOMPLETE';
+    error.retryable = Boolean(firstFailure?.retryable);
+    error.failedWindowCount = skippedSegments;
+    throw error;
+  }
+  const preparedItems = segmentCards.flatMap((item) => item.parts?.length ? item.parts : [item]);
+  onProgress({ stage: 'preparing-views', current: mappedSteps, total: totalSteps, message: '窗口初审成果已就绪，正在准备跨窗口身份与事件归并…' });
+  const publisher = new ImportPublisher(bodyInstance, evidenceStore, runId);
+  const publishRepo = publisher.repo;
+  const legacyEntities = [];
+  const knownObjects = evidenceStore.listObjects();
+  for (const file of publishRepo.listFiles({ includeAssets: false }).filter((f) => /^reference\/people\/[^/]+\.md$/i.test(f.path) && !/MEMORY\.md$/i.test(f.path))) {
+    if (knownObjects.some((o) => o.targetPath === file.path)) continue;
+    const read = publishRepo.readFile(file.path), inputHash = hashValue([file.path, read.raw]);
+    const windowId = `legacy-${inputHash.slice(0, 24)}`, messageId = `document-${inputHash.slice(0, 24)}`;
+    const window = { windowId, inputHash, conversationId: file.path, namespace: 'legacy', sourceQuality: 'legacy', text: read.raw,
+      messages: [{ messageId, text: read.raw, rangeStart: 0, rangeEnd: read.raw.length, ownership: 'primary', role: 'legacy' }], primaryRanges: [{ messageId, start: 0, end: read.raw.length }] };
+    evidenceStore.saveWindow(window);
+    const observation = evidenceStore.saveObservation('entities', { name: read.meta.name || file.name, type: 'person', role: read.meta.description || '', notes: read.body, aliases: read.meta.aliases || [] }, window);
+    const entityId = read.meta.entity_id || `legacy-entity-${hashValue(file.path).slice(0, 24)}`;
+    legacyEntities.push({ ...observation, entityId, observations: [observation], memberIds: [entityId], targetPath: file.path, resolution: 'legacy' });
+  }
+  let reconciliation = await reconcileImport({ items: preparedItems, legacyEntities, normalize: normalizeExtractedCard, store: evidenceStore, runId, importConfig, config: importConfig, modelInfo,
+    callJson: async (opts) => { const response = await phaseGate.run(() => callWorkModel({ ...opts, modelOverride, signal })); usedRoute = response.route; return extractJsonObject(response.text); },
+    checkpoint: phaseGate.checkpoint, onProgress: (p) => onProgress({ ...p, current: mappedSteps, total: totalSteps, archivedSegments: archivedSegmentsCount }) });
+  const allEvents = [];
+  const allProfileNotes = [];
+  const allFacts = [];
+  const allOpenLoops = [];
+  const allEntities = [];
+  const allMoments = [];
+  const allResonance = [];
+  const allFriction = [];
+  const allStyleEras = [];
+
+  const absorbNormalized = (norm, seg) => {
+    if (!norm) return;
+    const rawSegDate = seg?.startTime ? String(seg.startTime).slice(0, 10) : '';
+    const fallbackDate = /^\d{4}-\d{2}-\d{2}$/.test(rawSegDate) ? rawSegDate : '';
+    for (const ev of norm.events) {
+      const dateStr = /^\d{4}-\d{2}-\d{2}$/.test(String(ev.date || '')) ? String(ev.date) : fallbackDate;
+      const anchor = `evt-${dateStr.replace(/-/g, '') || 'undated'}-${String(ev.eventId || ev.observationId || hashValue(ev)).slice(-16)}`;
+      const episodeFile = `reference/episodes/${dateStr.slice(0, 7) || 'undated'}.md`;
+      allEvents.push({
+        ...ev,
+        date: dateStr,
+        anchor,
+        episodeFile,
+        anchorRef: `${episodeFile}#${anchor}`,
+        sourceTitle: ev.sourceTitle || seg.title || '历史对话',
+      });
+    }
+    for (const note of norm.profileNotes) {
+      if (note && !allProfileNotes.includes(note)) allProfileNotes.push(note);
+    }
+    for (const f of norm.facts) {
+      allFacts.push({ ...f, sourceTitle: seg.title || '历史对话', valid_from: f.valid_from || fallbackDate });
+    }
+    for (const lp of norm.openLoops) {
+      allOpenLoops.push({ ...lp, sourceTitle: seg.title || '历史对话' });
+    }
+    for (const ent of norm.entities) {
+      allEntities.push({ ...ent, date: fallbackDate, sourceTitle: seg.title || '历史对话' });
+    }
+    allMoments.push(...norm.moments);
+    for (const r of norm.resonance) {
+      if (r && !allResonance.includes(r)) allResonance.push(r);
+    }
+    allFriction.push(...norm.frictionHints);
+    for (const se of norm.styleEras) {
+      allStyleEras.push({ ...se, sourceTitle: seg.title || '历史对话' });
+    }
+  };
+
+  absorbNormalized(reconciliation, { title: '跨窗口整合', startTime: '' });
+
+  // 全局事件与风格阶段严格按时间排序，确保时间轴无错位
+  allEvents.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  allStyleEras.sort((a, b) => String(a.date || a.period).localeCompare(String(b.date || b.period)));
+
+  const countSignals = () =>
+    allEvents.length +
+    allProfileNotes.length +
+    allFacts.length +
+    allOpenLoops.length +
+    allEntities.length +
+    allMoments.length +
+    allResonance.length +
+    allStyleEras.length;
+
+  // 若大量分段实际执行失败，绝不伪装成“全是寒暄”，直接向用户透出真实错误
+  if (skippedSegments > 0 && (countSignals() === 0 || skippedSegments > Math.floor(segments.length / 2))) {
+    const sampleErr = segmentErrors[0]?.message || '模型输出异常或请求受限';
+    throw new Error(
+      `共有 ${skippedSegments}/${segments.length} 个分段分析失败，未能完整提取记忆（原因示例：${sampleErr}）。建议分批勾选少量会话或切换模型后重试。`
+    );
+  }
+
+  // 保底兜底通道：用户主动勾选的实质性长对话若首轮提取偏保守导致 0 命中，则自动执行 1 次高召回综述提炼，避免误判为“全是寒暄”
+  const totalUserChars = orderedConversations.reduce(
+    (sum, c) => sum + (c.messages || []).filter((m) => m.role === 'user').reduce((s, m) => s + (m.text?.length || 0), 0),
+    0
+  );
+  if (countSignals() === 0 && totalUserChars >= 40) {
+    onProgress({
+      stage: 'extracting',
+      current: segments.length,
+      total: totalSteps,
+      message: '首轮提取偏保守，正在对选定对话执行保底深度梳理…',
+    });
+    const rescued = [];
+    for (const item of preparedItems) {
+      await phaseGate.checkpoint();
+      if (!item.seg.text) continue;
+      onProgress({ stage: 'extracting', sourceDocuments: [item.seg], replaceDocuments: true, documentState: 'reading', message: '正在回读原文并补充长期信息…' });
+      const input = { windowId: item.seg.windowId, text: item.seg.text };
+      try {
+        const card = await evidenceStore.task(runId, 'rescue', input, importConfig, async () => {
+          const response = await phaseGate.run(() => callWorkModel({ systemPrompt: MAP_EXTRACT_SYSTEM_PROMPT,
+            onActivity: (activity) => onProgress({ stage: 'extracting', sourceDocuments: [item.seg], documentState: 'reading', activity }),
+            userPrompt: `【保底深度提炼模式】请回读全部主范围，保留有原文依据的主题、人物与环境；没有长期信息可留空。\n${item.seg.text}`,
+            modelOverride, maxTokens: 8192, signal }));
+          return extractJsonObject(response.text);
+        });
+        rescued.push({ seg: item.seg, card });
+      } catch (err) { if (signal?.aborted || isWorkModelServiceError(err)) throw err; }
+    }
+    if (rescued.length) {
+      reconciliation = await reconcileImport({ items: rescued, normalize: normalizeExtractedCard, store: evidenceStore, runId, config: importConfig, modelInfo,
+        checkpoint: phaseGate.checkpoint, onProgress: (p) => onProgress({ ...p, current: mappedSteps, total: totalSteps, archivedSegments: archivedSegmentsCount }),
+        callJson: async (opts) => extractJsonObject((await phaseGate.run(() => callWorkModel({ ...opts, modelOverride, signal }))).text) });
+      absorbNormalized(reconciliation, { title: '原文补充核对', startTime: '' });
+      allEvents.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    }
+  }
+
+  const hasAnySignal = countSignals() > 0;
+
+  if (!hasAnySignal) {
+    if (typeof addFeedback === 'function' && allFriction.length > 0) {
+      for (const hint of allFriction.slice(0, 10)) {
+        if (hint?.issue) {
+          addFeedback({
+            issue: hint.issue,
+            context: hint.context || '从历史对话导入中发现',
+            source: 'import',
+          });
+        }
+      }
+    }
+    syncManifest('analyzed');
+    fs.rmSync(publisher.root, { recursive: true, force: true });
+    evidenceStore.finishRun(runId, 'no-long-term-value');
+    return {
+      conversationsCount: orderedConversations.length,
+      segmentsCount: segments.length,
+      concurrencyUsed: concurrency,
+      trivialSegmentsSkipped,
+      skippedSegments,
+      writtenFiles: [],
+      classifiedFilesWritten: 0,
+      archivedSnapshots: [],
+      initialPersonaWritten: false,
+      timelineUpdated: false,
+      episodesWritten: 0,
+      factsWritten: 0,
+      openLoopsWritten: 0,
+      momentsExtracted: 0,
+      eventsExtracted: 0,
+      frictionHintsFound: allFriction.length,
+      modelUsed: usedRoute ? `${usedRoute.provider}/${usedRoute.model}` : '',
+      summary: `已分析 ${orderedConversations.length} 条对话，主要为一次性问答或寒暄，未发现需要沉淀到长期记忆的新增信息。`,
+    };
+  }
+
+  // 阶段 2（多模块并发归并整理）：拆分为小上下文安全通道（核心画像关系 / 分类实体检索 / 初期性格与演进归档）
+  const stage2Current = isFromArchive ? 2 : segments.length + 1;
+  onProgress({
+    stage: 'merging',
+    current: stage2Current,
+    total: totalSteps,
+    archivedSegments: archivedSegmentsCount,
+    archiveDir: resolvedArchiveDir,
+    message: '正在并发整理核心画像、分类检索文件、完整时间轴与沟通演进档案…',
+  });
+
+  const stage2CompletedLanes = [];
+  const stage2FallbackReasons = [];
+  const markStage2Lane = (label, fallbackErr = null) => {
+    stage2CompletedLanes.push(label);
+    if (fallbackErr) {
+      stage2FallbackReasons.push(`${label}：${fallbackErr?.message || String(fallbackErr)}`);
+    }
+    onProgress({
+      stage: 'merging',
+      current: stage2Current,
+      total: totalSteps,
+      archivedSegments: archivedSegmentsCount,
+      archiveDir: resolvedArchiveDir,
+      phaseCurrent: stage2CompletedLanes.length, phaseTotal: 4,
+      message: `最终归并整理中（已完成：${stage2CompletedLanes.join('、')}）…`,
+    });
+  };
+
+  const existingFiles = publishRepo.listFiles({ includeAssets: false }).filter((f) => f.isMarkdown);
+  const readIfExists = (rel, fallback = '（尚未创建）') => {
+    try {
+      return publishRepo.readFile(rel).raw;
+    } catch {
+      return fallback;
+    }
+  };
+
+  const existingHumanRaw = readIfExists('human.md', '');
+  const existingPersonaRaw = readIfExists('persona.md', '');
+  const allowStarterPersona = isStarterPersona(existingPersonaRaw);
+
+  const callJsonWithRetry = async (opts, maxAttempts = 2) => {
+    let lastErr = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (signal?.aborted) throw new Error('整理任务已取消');
+      try {
+        const { text, route } = await phaseGate.run(() => callWorkModel({
+          ...opts,
+          userPrompt:
+            attempt === 0
+              ? opts.userPrompt
+              : `${opts.userPrompt}\n\n【重要】请严格仅输出单个合法 JSON 对象，字符串内的换行符请使用 \\n 转义，勿包含额外解释文字。`,
+          signal, onActivity: (activity) => onProgress({ stage: 'merging', activity }),
+        }));
+        if (route) usedRoute = route;
+        return extractJsonObject(text);
+      } catch (err) {
+        lastErr = err;
+        if (signal?.aborted) throw new Error('整理任务已取消');
+        if (isWorkModelServiceError(err)) throw err;
+        if (attempt < maxAttempts - 1) {
+          await new Promise((r) => setTimeout(r, 900));
+        }
+      }
+    }
+    throw lastErr || new Error('整理阶段 JSON 解析失败');
+  };
+
+  const buildFallbackHumanUpdate = () => {
+    const { body: oldBody } = parseFrontmatter(existingHumanRaw || '');
+    const baseText = String(oldBody || '').trim();
+    const notesBlock = allProfileNotes.slice(0, 40).map((n) => `- ${n}`).join('\n');
+    const milestones = allEvents
+      .filter((ev) => ev.salience === 'high')
+      .slice(0, 20)
+      .map((ev) => `- **${ev.date}** [${ev.title}](${ev.episodeFile}#${ev.anchor})：${String(ev.detail || '').slice(0, 100)}`)
+      .join('\n');
+    const body = [
+      baseText && baseText.length > 20 ? baseText : '# 关于用户',
+      '',
+      notesBlock ? `## 从历史对话提炼的长期特征\n\n${notesBlock}` : '',
+      milestones ? `## 关键时间轴里程碑\n\n${milestones}` : '',
+      '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 5600);
+    return {
+      path: 'human.md',
+      content: serializeFrontmatter({ name: 'human', description: '关于用户的长期画像、偏好与核心里程碑', limit: 6000 }, `${body}\n`),
+    };
+  };
+
+  const buildFallbackRelationshipUpdates = () => {
+    const out = [];
+    if (allMoments.length > 0) {
+      const existingM = readIfExists('relationship/moments.md', '');
+      const { body: oldM } = parseFrontmatter(existingM);
+      const lines = allMoments.slice(0, 50).map((m) => `- **${m.date || '未知日期'}** ${m.summary}${m.feeling ? `（${m.feeling}）` : ''}`);
+      out.push({
+        path: 'relationship/moments.md',
+        content: serializeFrontmatter(
+          { name: 'relationship-moments', description: '共同经历的珍贵瞬间与情感转折' },
+          `${String(oldM || '# 共同瞬间').trim()}\n\n${lines.join('\n')}\n`
+        ),
+      });
+    }
+    if (allResonance.length > 0) {
+      const existingR = readIfExists('relationship/resonance.md', '');
+      const { body: oldR } = parseFrontmatter(existingR);
+      const lines = allResonance.slice(0, 40).map((r) => `- ${r}`);
+      out.push({
+        path: 'relationship/resonance.md',
+        content: serializeFrontmatter(
+          { name: 'relationship-resonance', description: '双方相处融洽的语境与沟通默契' },
+          `${String(oldR || '# 相处默契与共鸣').trim()}\n\n${lines.join('\n')}\n`
+        ),
+      });
+    }
+    return out;
+  };
+
+  const buildFallbackEvolutionUpdate = () => {
+    const sampled = sampleStyleErasEvenly(allStyleEras, 36);
+    const byPeriod = new Map();
+    for (const se of sampled) {
+      const p = se.period || '早期';
+      if (!byPeriod.has(p)) byPeriod.set(p, []);
+      byPeriod.get(p).push(se);
+    }
+    const sections = ['# 沟通风格与相处演进档案', '', '按时间顺序记录从早期到近期的对话特征与互动方式演变（可供混合检索随时召回）：', ''];
+    for (const [period, list] of byPeriod.entries()) {
+      sections.push(`## ${period}`, '');
+      for (const se of list.slice(0, 4)) {
+        const parts = [];
+        if (se.userStyle) parts.push(`用户表达特征：${se.userStyle}`);
+        if (se.aiInteractionStyle) parts.push(`自然互动方式：${se.aiInteractionStyle}`);
+        if (se.relationshipDynamic) parts.push(`相处阶段：${se.relationshipDynamic}`);
+        if (se.shiftFromPrevious) parts.push(`演变变化：${se.shiftFromPrevious}`);
+        if (parts.length > 0) sections.push(`- ${parts.join('；')}`);
+      }
+      sections.push('');
+    }
+    return {
+      path: 'archive/evolution/communication-eras.md',
+      content: serializeFrontmatter(
+        {
+          name: 'communication-eras',
+          description: '用户从早期到近期的聊天方式特征与相处演进档案（可检索历史记忆）',
+          tags: ['演进', '早期对话特征', '人设历史', '相处变化'],
+        },
+        sections.join('\n')
+      ),
+    };
+  };
+
+  const isLargeBatch =
+    allEvents.length > 25 || allProfileNotes.length > 20 || allMoments.length + allResonance.length > 15;
+
+  // 通道 A1：核心画像（大规模批量时仅输出 human.md，小批量时一并输出 relationship/*，避免单次 JSON 过大截断）
+  const laneACorePromise = (async () => {
+    const promptLines = [
+      `目标记忆 AI 名称：${bodyInstance.meta.name}`,
+      `现有记忆文件目录：${existingFiles.map((f) => f.path).join(', ')}`,
+      isLargeBatch ? '【大批量模式】本次只需精炼输出 `human.md`（控制在 4500 字以内），`relationship/*` 将由独立通道并发整理。' : '',
+      '',
+      '=== 当前 human.md ===',
+      (existingHumanRaw || '（尚未创建）').slice(0, 4000),
+      '',
+      ...(!isLargeBatch
+        ? [
+            '=== 当前 relationship/moments.md ===',
+            readIfExists('relationship/moments.md').slice(0, 2500),
+            '',
+            '=== 当前 relationship/resonance.md ===',
+            readIfExists('relationship/resonance.md').slice(0, 2000),
+            '',
+          ]
+        : []),
+      '=== 本次提取的用户画像要点 ===',
+      JSON.stringify(allProfileNotes.slice(0, 80), null, 2).slice(0, 4500),
+      '',
+      '=== 本次提取的完整事件时间轴摘要（含图层 A 锚点） ===',
+      buildCompactEventDigest(allEvents, isLargeBatch ? 6500 : 8500) || '（无）',
+      ...(!isLargeBatch
+        ? [
+            '',
+            '=== 本次提取的情感与默契核心 ===',
+            JSON.stringify({ moments: allMoments.slice(0, 40), resonance: allResonance.slice(0, 40) }, null, 2).slice(0, 5000),
+          ]
+        : []),
+    ];
+
+    try {
+      const res = await callJsonWithRetry(
+        {
+          systemPrompt: REDUCE_MERGE_SYSTEM_PROMPT,
+          userPrompt: promptLines.filter((l) => l !== null).join('\n'),
+          modelOverride,
+          maxTokens: 6144,
+          reasoningEffort: 'medium',
+        },
+        2
+      );
+      markStage2Lane('核心画像');
+      return res;
+    } catch (err) {
+      if (isWorkModelServiceError(err)) throw err;
+      markStage2Lane('核心画像(兜底)', err);
+      return {
+        summary: `已完成 ${orderedConversations.length} 条对话的客观情景、完整时间轴与核心记忆入库（核心画像采用确定性兜底融合）。`,
+        fileUpdates: [buildFallbackHumanUpdate(), ...(!isLargeBatch ? buildFallbackRelationshipUpdates() : [])],
+      };
+    }
+  })();
+
+  // 通道 A2：大批量时独立并发整理情感与默契（relationship/moments.md + relationship/resonance.md）
+  const laneARelationshipPromise = (async () => {
+    if (!isLargeBatch || (allMoments.length === 0 && allResonance.length === 0)) return [];
+    const relPrompt = [
+      `目标记忆 AI 名称：${bodyInstance.meta.name}`,
+      '【专职关系整理】本次仅输出 `relationship/moments.md` 与 `relationship/resonance.md`（每篇严格控制在 3500 字以内，切忌修改 `persona.md` 或 `human.md`）。',
+      '',
+      '=== 当前 relationship/moments.md ===',
+      readIfExists('relationship/moments.md').slice(0, 2500),
+      '',
+      '=== 当前 relationship/resonance.md ===',
+      readIfExists('relationship/resonance.md').slice(0, 2000),
+      '',
+      '=== 本次提取的共同瞬间（均匀抽样） ===',
+      JSON.stringify(sampleStyleErasEvenly(allMoments, 45), null, 2).slice(0, 5000),
+      '',
+      '=== 本次提取的相处默契与共鸣 ===',
+      JSON.stringify(allResonance.slice(0, 50), null, 2).slice(0, 3500),
+      '',
+      '=== 可挂接的事件锚点参考 ===',
+      buildCompactEventDigest(allEvents, 3000) || '（无）',
+    ].join('\n');
+
+    try {
+      const parsed = await callJsonWithRetry(
+        {
+          systemPrompt: REDUCE_MERGE_SYSTEM_PROMPT,
+          userPrompt: relPrompt,
+          modelOverride,
+          maxTokens: 5120,
+          reasoningEffort: 'medium',
+        },
+        2
+      );
+      const list = parsed?.fileUpdates || parsed?.file_updates || parsed?.files;
+      markStage2Lane('情感与默契');
+      return Array.isArray(list) ? list.filter((u) => /^relationship\//i.test(String(u?.path || ''))) : buildFallbackRelationshipUpdates();
+    } catch (err) {
+      if (isWorkModelServiceError(err)) throw err;
+      markStage2Lane('情感与默契(兜底)', err);
+      return buildFallbackRelationshipUpdates();
+    }
+  })();
+
+  // All entities and evidence pages receive independent views, including unnamed objects.
+  const laneBEntitiesPromise = (async () => {
+    const updates = await buildCompleteEntityViews({ entities: allEntities, events: allEvents, facts: allFacts,
+      repo: publishRepo, targetPath: normalizeEntityTargetPath, systemPrompt: ENTITY_CLASSIFY_SYSTEM_PROMPT,
+      reuseRepo: previousImportDraftRepo(bodyInstance, runId, publisher, reconciliation), trustedLegacy: true, cacheConfig: importConfig, modelInfo, callJson: callJsonWithRetry, checkpoint: phaseGate.checkpoint, onProgress,
+      onFallback: (reason) => stage2FallbackReasons.push(`分类证据保留：${reason}`) });
+    markStage2Lane(`分类检索(${updates.length}项)`); return updates;
+  })();
+
+  // 通道 C：初期性格模块与沟通风格演进档案（archive/evolution/communication-eras.md + 空白骨架初期 persona.md）
+  const laneCEvolutionPromise = (async () => {
+    if (allStyleEras.length === 0) return { fileUpdates: [], evolutionNote: '' };
+    const existingErasRaw = readIfExists('archive/evolution/communication-eras.md', '');
+    const sampledEras = sampleStyleErasEvenly(allStyleEras, 24);
+    const prompt = [
+      `目标记忆 AI 名称：${bodyInstance.meta.name}`,
+      `allowStarterPersona: ${allowStarterPersona ? 'true（当前 persona.md 为空白初始骨架，可基于近期自然相处起草轻量初期性格模块）' : 'false（当前 persona.md 已有用户人设，严禁修改 persona.md，仅归档演进记忆）'}`,
+      '',
+      '=== 现有 archive/evolution/communication-eras.md ===',
+      (existingErasRaw || '（尚未创建）').slice(0, 2500),
+      '',
+      '=== 按时间顺序提取的各时期沟通风格与相处特征（从最早到近期） ===',
+      JSON.stringify(sampledEras, null, 2).slice(0, 7500),
+      '',
+      '=== 可引用的关键事件锚点 ===',
+      buildCompactEventDigest(allEvents, 3000) || '（无）',
+    ].join('\n');
+
+    try {
+      const parsed = await callJsonWithRetry(
+        {
+          systemPrompt: EVOLUTION_ARCHIVE_SYSTEM_PROMPT,
+          userPrompt: prompt,
+          modelOverride,
+          maxTokens: 4096,
+          reasoningEffort: 'medium',
+        },
+        2
+      );
+      const list = parsed?.fileUpdates || parsed?.file_updates || parsed?.files;
+      markStage2Lane('沟通演进与初期性格');
+      return {
+        evolutionNote: String(parsed?.evolutionNote || parsed?.evolution_note || ''),
+        fileUpdates: Array.isArray(list) && list.length > 0 ? list : [buildFallbackEvolutionUpdate()],
+      };
+    } catch (err) {
+      if (isWorkModelServiceError(err)) throw err;
+      markStage2Lane('沟通演进(兜底)', err);
+      return {
+        evolutionNote: '已通过确定性归档保留各时期沟通风格演进记录。',
+        fileUpdates: [buildFallbackEvolutionUpdate()],
+      };
+    }
+  })();
+
+  const [corePlan, relUpdates, classifiedUpdates, evolutionPlan] = await Promise.all([
+    laneACorePromise,
+    laneARelationshipPromise,
+    laneBEntitiesPromise,
+    laneCEvolutionPromise,
+  ]);
+
+  await phaseGate.checkpoint();
+
+  const rawCoreUpdates = corePlan?.fileUpdates || corePlan?.file_updates || corePlan?.files;
+  const coreUpdates = [...(Array.isArray(rawCoreUpdates) ? rawCoreUpdates : []), ...(Array.isArray(relUpdates) ? relUpdates : [])];
+  const evolutionUpdates = Array.isArray(evolutionPlan?.fileUpdates) ? evolutionPlan.fileUpdates : [];
+
+  // 阶段 3（无损落盘 + 旧核心归档 + 目录索引补齐 + 原子 Git 提交 + 检索索引刷新）
   onProgress({
     stage: 'committing',
     current: totalSteps,
     total: totalSteps,
-    message: '正在写入记忆文件、更新关键事实并刷新检索索引…',
+    message: '正在写入双层记忆、完整时间轴、分类检索文件与演进归档并刷新索引…',
   });
 
   const writtenFiles = [];
-  let factsWritten = 0;
-
-  await bodyInstance.repo.withWriteLock(async () => {
-    for (const u of updates) {
-      const rel = String(u?.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
-      if (!rel || !rel.endsWith('.md')) continue;
-      // 架构保护：导入阶段绝不直接改写 persona.md，防止把历史碎片变成人设枷锁
-      if (rel.toLowerCase() === 'persona.md') continue;
-      const body = ensureMarkdownValid(rel, u.content);
-      if (!body) continue;
-      bodyInstance.repo.writeFile(rel, body, { commit: false });
+  const writtenSet = new Set();
+  const markWritten = (rel) => {
+    if (!writtenSet.has(rel)) {
+      writtenSet.add(rel);
       writtenFiles.push(rel);
     }
+  };
+  const archivedSnapshots = [];
+  let factsWritten = 0;
+  let episodesWritten = 0;
+  let episodesUpdated = 0;
+  let openLoopsWritten = 0;
+  let classifiedFilesWritten = 0;
+  let initialPersonaWritten = false;
+  let timelineUpdated = false;
 
-    if (writtenFiles.length > 0) {
-      // 自动补齐缺失子目录的 MEMORY.md 索引
-      bodyInstance.repo.autoFixLint();
-      bodyInstance.repo.commitAll(`memory(import): 从 ${orderedConversations.length} 条历史对话提取信息与情感记忆`);
-      await bodyInstance.index.syncFromRepo(bodyInstance.repo);
+  const periodSpan =
+    allEvents.length > 0
+      ? `${allEvents[0].date.slice(0, 7)} ~ ${allEvents[allEvents.length - 1].date.slice(0, 7)}`
+      : '';
+
+  await bodyInstance.repo.withWriteLock(async () => {
+    if (signal?.aborted) throw new Error('整理任务已取消');
+    // 1. 写入图层 A：按月归档的客观情景事实账本（reference/episodes/YYYY-MM.md，只追加不覆盖历史，100% 无损）
+    if (allEvents.length > 0) {
+      const byMonth = new Map();
+      for (const ev of allEvents) {
+        const rawM = String(ev.date || '').slice(0, 7);
+        const month = /^\d{4}-\d{2}$/.test(rawM) ? rawM : 'undated';
+        if (!byMonth.has(month)) byMonth.set(month, []);
+        byMonth.get(month).push(ev);
+      }
+
+      for (const [month, evList] of byMonth.entries()) {
+        const epPath = `reference/episodes/${month}.md`;
+        let existingRaw = '';
+        try {
+          existingRaw = publishRepo.readFile(epPath).raw;
+        } catch {
+          existingRaw = serializeFrontmatter(
+            {
+              name: `episodes-${month}`,
+              description: `${month} 客观情景事实账本（只追加，带锚点与情绪元数据）`,
+            },
+            `# ${month} 情景事实账本\n`
+          );
+        }
+
+        const blocks = [];
+        let monthUpdated = false;
+        for (const ev of evList) {
+          const title = String(ev.title || '').trim().slice(0, 80);
+          const detail = String(ev.detail || '').trim();
+          if (!title || !detail) continue;
+          const salience = /^(low|medium|high)$/i.test(String(ev.salience || '')) ? String(ev.salience).toLowerCase() : 'medium';
+          const tone = String(ev.tone || '').trim().slice(0, 30);
+          const sensitive = Boolean(ev.sensitive);
+          const entities = Array.isArray(ev.entities) ? ev.entities.map((x) => String(x).trim()).filter(Boolean) : [];
+          const quote = String(ev.quote || '').trim();
+
+          const lines = [
+            `<a id="${ev.anchor}"></a>`,
+            `### [${ev.anchor}] ${ev.date} · ${title}`,
+            `<!-- meta: salience=${salience}; tone=${tone}; sensitive=${sensitive}; entities=${entities.join(',')} -->`,
+            `- **客观经过**：${detail}`,
+            `- **来源对话**：《${ev.sourceTitle || '历史导入'}》`,
+          ];
+          if (ev.windowId && ev.sourceQuality !== 'legacy') lines.push(`- **原始语境**：[来源](../sources/${ev.windowId}.md)；${ev.contextKind || 'reported'}`);
+          if (ev.sourceQuality === 'legacy') lines.push('- **来源完整性**：旧分析存档缺少原始聊天，保留待核对。');
+          if (quote) lines.push(`- **原文依据**：“${quote}”`);
+          const block = lines.join('\n');
+          const at = existingRaw.indexOf(`### [${ev.anchor}]`);
+          if (at >= 0) {
+            const next = existingRaw.indexOf('\n### [', at + 1);
+            const end = next < 0 ? existingRaw.length : next;
+            if (existingRaw.slice(at, end).trim() !== block.trim()) {
+              existingRaw = existingRaw.slice(0, at) + block + '\n\n' + existingRaw.slice(end);
+              episodesUpdated += 1; monthUpdated = true;
+            }
+          } else { blocks.push(block); episodesWritten += 1; }
+        }
+
+        if (blocks.length > 0 || monthUpdated) {
+          const nextContent = `${existingRaw.trimEnd()}\n\n${blocks.join('\n\n')}\n`;
+          publishRepo.writeFile(epPath, nextContent, { autoCommit: false });
+          markWritten(epPath);
+        }
+      }
+
+      // 1b. 确定性无损更新完整时间轴总览（timeline/events.md）
+      const existingTimeline = readIfExists('timeline/events.md', '');
+      const nextTimeline = buildMasterTimelineContent(existingTimeline, allEvents);
+      if (nextTimeline) {
+        publishRepo.writeFile('timeline/events.md', nextTimeline, { autoCommit: false });
+        markWritten('timeline/events.md');
+        timelineUpdated = true;
+      }
     }
 
-    // 写入按时间演化的 L3 双时态事实
-    for (const f of allFacts) {
+    // 2. 写入图层 B：核心画像与关系总结（更新已有实质内容的 human.md 前先自动归档旧快照至可检索档案）
+    for (const u of coreUpdates) {
+      const rel = String(u?.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!rel || !rel.endsWith('.md') || rel.includes('..') || rel.includes('\0')) continue;
+      if (rel.toLowerCase() === 'persona.md' || rel.toLowerCase() === 'memory.md') continue;
+      const body = ensureMarkdownValid(rel, u.content);
+      if (!body) continue;
       try {
-        bodyInstance.facts.upsertFact({
-          subject: String(f.subject).slice(0, 80),
-          predicate: String(f.predicate).slice(0, 80),
-          object: String(f.object).slice(0, 300),
-          validFrom: f.valid_from || undefined,
-          sourcePath: writtenFiles[0] || 'human.md',
+        if (rel.toLowerCase() === 'human.md' && existingHumanRaw && body.trim() !== existingHumanRaw.trim()) {
+          const snapPath = archiveCoreSnapshot(publishRepo, 'human.md', existingHumanRaw, {
+            reason: `导入 ${orderedConversations.length} 条历史对话后核心画像更新，保留旧版供检索`,
+            period: periodSpan,
+          });
+          if (snapPath) {
+            archivedSnapshots.push(snapPath);
+            markWritten(snapPath);
+          }
+        }
+        publishRepo.writeFile(rel, body, { autoCommit: false });
+        markWritten(rel);
+      } catch {
+        // 单个模型生成路径不合法时跳过，绝不中断整批提交
+      }
+    }
+
+    // 3. 写入分类检索文件（reference/people/*、projects/*、reference/topics/*）
+    for (const u of classifiedUpdates) {
+      const rel = String(u?.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!rel || !rel.endsWith('.md') || rel.includes('..') || rel.includes('\0')) continue;
+      const lower = rel.toLowerCase();
+      if (lower === 'persona.md' || lower === 'human.md' || lower === 'memory.md') continue;
+      if (!/^(reference\/(people|topics)\/|projects\/)/i.test(rel)) continue;
+      const body = ensureMarkdownValid(rel, u.content);
+      if (!body) continue;
+      try {
+        publishRepo.writeFile(rel, body, { autoCommit: false });
+        markWritten(rel);
+        classifiedFilesWritten += 1;
+      } catch { throw new Error('人物与事物档案写入失败，已保留观察与草稿'); }
+    }
+
+    // 4. 写入沟通演进可检索记忆（archive/evolution/*）与空白骨架初期性格模块（仅 allowStarterPersona=true）
+    for (const u of evolutionUpdates) {
+      const rel = String(u?.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!rel || !rel.endsWith('.md') || rel.includes('..') || rel.includes('\0')) continue;
+      const lower = rel.toLowerCase();
+      if (lower === 'memory.md') continue;
+      if (lower === 'persona.md') {
+        if (!allowStarterPersona) continue;
+        const body = ensureMarkdownValid(rel, u.content);
+        if (!body) continue;
+        try {
+          publishRepo.writeFile('persona.md', body, { autoCommit: false });
+          markWritten('persona.md');
+          initialPersonaWritten = true;
+        } catch {
+          // skip
+        }
+        continue;
+      }
+      if (!lower.startsWith('archive/')) continue;
+      const body = ensureMarkdownValid(rel, u.content);
+      if (!body) continue;
+      try {
+        publishRepo.writeFile(rel, body, { autoCommit: false });
+        markWritten(rel);
+      } catch {
+        // skip
+      }
+    }
+
+
+    // 5. 写入按时间演化的 L3 双时态事实（优先关联同来源对话的事实层锚点）
+    for (const f of allFacts) {
+      if (!isConfirmedImportFact(f)) continue;
+      try {
+        const matchedEv = allEvents.find((ev) => ev.sourceTitle === f.sourceTitle && ev.date === f.valid_from)
+          || allEvents.find((ev) => ev.sourceTitle === f.sourceTitle);
+        publisher.factOps.push({
+          subject: String(f.subject),
+          predicate: String(f.predicate),
+          object: String(f.object),
+          validFrom: f.valid_from || undefined, validTo: f.valid_to || f.validTo || null,
+          sourcePath: matchedEv?.anchorRef || (f.windowId ? `reference/sources/${f.windowId}.md` : writtenFiles[0] || 'human.md'),
+          sourceMessagePath: f.windowId ? `reference/sources/${f.windowId}.md` : '',
+          confidence: f.provenanceStatus === 'quoted' ? 'high' : 'medium',
+          sourceId: f.observationId || '', subjectId: f.subjectId || '', objectId: f.objectId || '', cardinality: f.cardinality || null,
           sourceQuote: f.quote ? `[${f.sourceTitle}] ${String(f.quote).slice(0, 180)}` : `导入自《${f.sourceTitle}》`,
         });
         factsWritten += 1;
@@ -482,6 +2448,44 @@ export async function extractMemoriesFromConversations({
         // skip malformed fact
       }
     }
+
+    // 6. 写入未完挂念（Open Loops，最多取最近 5 条）
+    if (allOpenLoops.length > 0 && typeof bodyInstance.facts.upsertOpenLoop === 'function') {
+      for (const lp of allOpenLoops.slice(-5)) {
+        try {
+          const matchedEv = allEvents.find((ev) => ev.sourceTitle === lp.sourceTitle);
+          publisher.loopOps.push({
+            topic: String(lp.topic).slice(0, 80),
+            context: String(lp.context).slice(0, 300),
+            tone: String(lp.tone || '').slice(0, 40),
+            checkAfter: /^\d{4}-\d{2}-\d{2}$/.test(String(lp.check_after || '')) ? String(lp.check_after) : '',
+            sourceAnchor: matchedEv?.anchorRef || '',
+          });
+          openLoopsWritten += 1;
+        } catch {
+          // skip malformed open loop
+        }
+      }
+    }
+    for (const window of sourceSegments.concat(preparedItems.map((i) => i.seg))) {
+      if (!window.text) continue;
+      const rel = `reference/sources/${window.windowId}.md`;
+      publishRepo.writeFile(rel, serializeFrontmatter({ name: window.windowId, description: '可回读的历史聊天原始语境', source_quality: window.sourceQuality }, `# 原始聊天语境\n\n${window.text}\n`), { autoCommit: false });
+      markWritten(rel);
+    }
+    const ledgerPath = `reference/imports/${runId}.md`;
+    publishRepo.writeFile(ledgerPath, serializeFrontmatter({ name: runId, description: '完整观察、身份决定与存疑记录' }, `# 导入证据与成果账本\n\n\`\`\`json\n${JSON.stringify(reconciliation, null, 2)}\n\`\`\`\n`), { autoCommit: false });
+    markWritten(ledgerPath);
+    for (const entity of allEntities) {
+      if (!entity.targetPath || !writtenSet.has(entity.targetPath)) throw new Error('存在尚未生成档案的实体，保留草稿等待重试');
+      const actual = publishRepo.readFile(entity.targetPath);
+      if (actual.meta.entity_id !== entity.entityId) throw new Error('档案身份与归并结果不一致，发布已停止');
+    }
+    publisher.objects = [...allEntities, ...reconciliation.redirects, ...allEvents.map((e) => ({ ...e, entityId: e.eventId, type: 'event' }))];
+    publisher.prepareIndexes();
+    await publisher.reviewDocuments({ facts: allFacts, checkpoint: phaseGate.checkpoint, onProgress });
+    if (signal?.aborted) throw new Error('整理任务已取消');
+    await publisher.publish();
   });
 
   // 把对话中发现的风格摩擦线索送入反馈队列，留待根因诊疗
@@ -497,17 +2501,149 @@ export async function extractMemoriesFromConversations({
     }
   }
 
+  if (typeof onDelta === 'function' && (writtenFiles.length > 0 || factsWritten > 0 || openLoopsWritten > 0)) {
+    try {
+      onDelta({
+        summary: `从 ${orderedConversations.length} 条历史对话导入记忆（${episodesWritten} 条情景事实、${factsWritten} 条双时态事实、${writtenFiles.length} 篇记忆文件）`,
+        paths: writtenFiles,
+      });
+    } catch {
+      // ignore delta callback errors
+    }
+  }
+
+  const baseSummary = String(
+    corePlan?.summary ||
+      `已完成 ${orderedConversations.length} 条对话记忆提取，更新 ${writtenFiles.length} 篇记忆文件与 ${factsWritten} 条关键事实。`
+  );
+  const fullSummary = evolutionPlan?.evolutionNote
+    ? `${baseSummary} ${evolutionPlan.evolutionNote}`
+    : baseSummary;
+
+  // 用户指定的实时存档文件夹永久保留成果（仅更新 manifest 状态）；内部临时缓存则在入库后清理
+  if (writtenFiles.length > 0 || factsWritten > 0 || episodesWritten > 0 || openLoopsWritten > 0) {
+    syncManifest('committed');
+    if (!isUserArchive) {
+      for (const cpFile of checkpointFilesUsed) {
+        try {
+          if (cpFile && fs.existsSync(cpFile)) fs.unlinkSync(cpFile);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   return {
     conversationsCount: orderedConversations.length,
     segmentsCount: segments.length,
+    concurrencyUsed: concurrency,
+    resumedSegments,
+    archivedSegmentsCount,
+    archiveDir: resolvedArchiveDir,
+    trivialSegmentsSkipped,
+    skippedSegments,
     writtenFiles,
+    classifiedFilesWritten,
+    archivedSnapshots,
+    initialPersonaWritten,
+    timelineUpdated,
+    episodesWritten,
+    episodesUpdated,
     factsWritten,
+    openLoopsWritten,
     momentsExtracted: allMoments.length,
     eventsExtracted: allEvents.length,
     frictionHintsFound: allFriction.length,
     modelUsed: usedRoute ? `${usedRoute.provider}/${usedRoute.model}` : '',
-    summary: String(plan?.summary || `已完成 ${orderedConversations.length} 条对话记忆提取，更新 ${writtenFiles.length} 篇记忆文件与 ${factsWritten} 条关键事实。`),
+    auditedWindows: reconciliation.auditedWindows,
+    identityStats: reconciliation.identityStats,
+    documentReview: publisher.documentReview,
+    legacyWindows: reconciliation.legacyWindows,
+    unresolvedCount: reconciliation.unresolvedCount,
+    publicationId: publisher.publicationId,
+    importRunId: runId,
+    summary: `${fullSummary} 已核对 ${reconciliation.auditedWindows} 个原文窗口${reconciliation.unresolvedCount ? `，保留 ${reconciliation.unresolvedCount} 项待确认` : ''}${reconciliation.legacyWindows ? `，${reconciliation.legacyWindows} 个旧存档缺少原文` : ''}。`,
   };
+  } catch (err) {
+    const status = signal?.aborted ? 'cancelled' : 'incomplete';
+    syncManifest(status);
+    evidenceStore.finishRun(runId, status);
+    throw err;
+  }
+}
+
+/**
+ * 直接从用户的实时存档文件夹恢复并归并导入记忆（无需重跑已完成的 Map 分段）
+ */
+export async function importFromArchiveFolder({
+  hostServices,
+  bodyInstance,
+  archiveDir,
+  modelOverride = null,
+  pauseController = null,
+  onProgress = () => {},
+  addFeedback = null,
+  onDelta = null,
+  signal,
+}) {
+  const resolved = resolveArchiveDirPath(archiveDir);
+  if (!resolved || !fs.existsSync(resolved)) {
+    throw new Error(`存档文件夹不存在：${archiveDir}`);
+  }
+  const segDir = path.join(resolved, 'segments');
+  if (!fs.existsSync(segDir)) {
+    throw new Error(`该目录中未找到已存档的分段分析数据（缺少 segments/ 目录）：${resolved}`);
+  }
+  const manifest = readJsonFile(path.join(resolved, 'manifest.json'), null);
+  const loaded = [];
+  for (const name of fs.readdirSync(segDir)) {
+    if (!/^seg-.*\.json$/i.test(name)) continue;
+    const item = readJsonFile(path.join(segDir, name), null);
+    const expectedSegmentConfig = manifest?.segmentConfigHash || manifest?.configHash;
+    if (expectedSegmentConfig && item?.configHash !== expectedSegmentConfig) continue;
+    if (item && typeof item.card === 'object' && item.card !== null) {
+      loaded.push({
+        parts: item.parts,
+        configHash: item.configHash || '',
+        seg: item.seg || {
+          sourceQuality: 'legacy',
+          conversationId: item.conversationId || item.title || name,
+          title: item.title || '存档对话',
+          segmentIndex: Number(item.segmentIndex || 1),
+          totalSegments: Number(item.totalSegments || 1),
+          startTime: item.startTime || '',
+          endTime: item.endTime || item.startTime || '',
+          chars: Number(item.chars || 0),
+          text: '',
+        },
+        card: item.card,
+      });
+    }
+  }
+  if (loaded.length === 0) {
+    throw new Error(`该存档目录中没有有效的已完成分段记录：${resolved}`);
+  }
+  loaded.sort((a, b) => {
+    const tCmp = String(a.seg.startTime || '').localeCompare(String(b.seg.startTime || ''));
+    if (tCmp !== 0) return tCmp;
+    const cCmp = String(a.seg.conversationId || '').localeCompare(String(b.seg.conversationId || ''));
+    if (cCmp !== 0) return cCmp;
+    return (a.seg.segmentIndex || 0) - (b.seg.segmentIndex || 0);
+  });
+
+  return extractMemoriesFromConversations({
+    hostServices,
+    bodyInstance,
+    preloadedSegments: loaded,
+    pauseController,
+    archiveDir: resolved,
+    modelOverride,
+    onProgress,
+    addFeedback,
+    onDelta,
+    signal,
+  });
 }
 
 /**
@@ -583,6 +2719,7 @@ export async function runRootCausePersonaAudit({
   const diagnosis = extractJsonObject(text);
   const updates = Array.isArray(diagnosis?.fileUpdates) ? diagnosis.fileUpdates : [];
   const writtenFiles = [];
+  const archivedSnapshots = [];
 
   await bodyInstance.repo.withWriteLock(async () => {
     for (const u of updates) {
@@ -590,10 +2727,25 @@ export async function runRootCausePersonaAudit({
       if (!rel || !rel.endsWith('.md')) continue;
       const body = ensureMarkdownValid(rel, u.content);
       if (!body) continue;
-      bodyInstance.repo.writeFile(rel, body, { commit: false });
+      const lower = rel.toLowerCase();
+      // 演进旧人设或旧核心记忆前自动归档到 archive/，转化为可检索的历史记忆
+      if (lower === 'persona.md' || lower === 'human.md') {
+        const prevRaw = readIfExists(rel);
+        if (prevRaw && prevRaw.trim() !== body.trim()) {
+          const snapPath = archiveCoreSnapshot(bodyInstance.repo, rel, prevRaw, {
+            reason: String(diagnosis?.summary || '根因诊疗与人设松绑演进').slice(0, 140),
+          });
+          if (snapPath) {
+            archivedSnapshots.push(snapPath);
+            writtenFiles.push(snapPath);
+          }
+        }
+      }
+      bodyInstance.repo.writeFile(rel, body, { autoCommit: false });
       writtenFiles.push(rel);
     }
     if (writtenFiles.length > 0) {
+      bodyInstance.repo.autoFixLint();
       bodyInstance.repo.commitAll(`memory(audit): 无记忆工作 AI 根因诊断与人设松绑 (${writtenFiles.join(', ')})`);
       await bodyInstance.index.syncFromRepo(bodyInstance.repo);
     }
@@ -611,6 +2763,7 @@ export async function runRootCausePersonaAudit({
     rootCauses: Array.isArray(diagnosis?.rootCauses) ? diagnosis.rootCauses : [],
     changes: Array.isArray(diagnosis?.changes) ? diagnosis.changes : [],
     writtenFiles,
+    archivedSnapshots,
   };
 
   if (reportsFile) {

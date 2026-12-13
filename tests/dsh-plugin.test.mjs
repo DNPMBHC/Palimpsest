@@ -20,7 +20,7 @@ function createMockHostContext() {
   const toolOptions = new Map();
   const listeners = new Map();
   let rpcInterceptor = null;
-  let fetchRoute = null;
+  const fetchRoutes = new Map();
 
   const ctx = {
     logger: { warn() {}, info() {} },
@@ -36,6 +36,16 @@ function createMockHostContext() {
     },
     emit(event, ...args) {
       for (const h of listeners.get(event) || []) h(...args);
+    },
+    async waterfall(event, payload, fallback) {
+      const hs = listeners.get(event) || [];
+      let idx = 0;
+      const run = async () => {
+        if (idx >= hs.length) return fallback();
+        const h = hs[idx++];
+        return h(payload, run);
+      };
+      return run();
     },
     inject(_services, cb) {
       cb(ctx);
@@ -73,9 +83,9 @@ function createMockHostContext() {
       },
       fetch: {
         register(route) {
-          fetchRoute = route;
+          fetchRoutes.set(route.path, route);
           return async () => {
-            fetchRoute = null;
+            fetchRoutes.delete(route.path);
           };
         },
       },
@@ -89,7 +99,8 @@ function createMockHostContext() {
     tools,
     toolOptions,
     getRpcInterceptor: () => rpcInterceptor,
-    getFetchRoute: () => fetchRoute,
+    getFetchRoute: (p = '/api/palimpsest/rpc') => fetchRoutes.get(p) || null,
+    getFetchRoutes: () => fetchRoutes,
     disposeAll: () => {
       for (const fn of cleanups) fn();
     },
@@ -261,6 +272,405 @@ test('DSH Host 产物 (lib/index.js): 多记忆体隔离、无记忆模式 0 注
   }
 });
 
+test('DSH 真实契约回归: agent.session.id 隔离、agent/pre-step 当轮实时预取、系统消息过滤与多记忆体冷启动', async () => {
+  const dir = makeTempDir();
+  const prevState = process.env.PALIMPSEST_STATE_DIR;
+  process.env.PALIMPSEST_STATE_DIR = dir;
+
+  try {
+    const hostMod = await import(`../lib/index.js?v=real-${Date.now()}`);
+    const harness = createMockHostContext();
+    hostMod.apply(harness.ctx, { memoryDir: path.join(dir, 'memory') });
+    const route = harness.getFetchRoute();
+
+    // 创建第二个非默认记忆体，并写入专属记忆
+    const created = await callFetchRpc(route, 'bodies:create', {
+      name: '小书童',
+      personaPrompt: '你是温和的读书伙伴。',
+    });
+    assert.equal(created.ok, true);
+    const secondBodyId = created.result.bodyId;
+
+    // 模拟真实 DSH ReactLoopAgent 结构：只有 agent.session.id，没有 agent.sessionId，且 scope 是对象
+    const makeRealCtx = (sid) => {
+      const agent = { id: 'lead', session: { id: sid } };
+      return { agent, scope: agent };
+    };
+
+    // 1) 无记忆会话使用真实 agent.session.id：核心记忆为空、全部工具隐藏
+    await callFetchRpc(route, 'session:setState', { sessionId: 'real-stateless', mode: 'stateless' });
+    assert.equal(harness.sections[0].text(makeRealCtx('real-stateless')), '');
+    for (const [toolName, opt] of harness.toolOptions.entries()) {
+      assert.equal(opt.when(makeRealCtx('real-stateless')), false, `真实 agent.session.id 下无记忆模式必须隐藏 ${toolName}`);
+    }
+
+    // 2) 非默认记忆体使用真实 agent.session.id：核心记忆、工具路由严格隔离且提示词工具名正确
+    await callFetchRpc(route, 'session:setState', { sessionId: 'real-book', mode: 'body', bodyId: secondBodyId });
+    const bookPrefix = harness.sections[0].text(makeRealCtx('real-book'));
+    assert.ok(bookPrefix.includes('小书童'), '应渲染非默认记忆体核心记忆');
+    assert.ok(bookPrefix.includes('palimpsest_memory_search'), '核心记忆提示词应使用精确工具名');
+
+    const writeTool = harness.tools.get('palimpsest_memory_write');
+    await writeTool.execute(
+      {
+        path: 'reference/reading.md',
+        content: '---\ndescription: 阅读笔记\n---\n\n# 阅读笔记\n\n用户最喜欢的书是《卡拉马佐夫兄弟》。\n',
+      },
+      makeRealCtx('real-book')
+    );
+
+    // 3) 系统消息（user-approval / time-context）不应误锁会话，也不应覆盖预取结果
+    harness.ctx.emit(
+      'session/event',
+      { id: 'real-book' },
+      {
+        type: 'user/message',
+        data: {
+          id: 'sys-approval-1',
+          source: { kind: 'user-approval' },
+          content: [{ type: 'text', text: 'The user changed the approval policy.' }],
+        },
+      }
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    const beforeRealMsg = await callFetchRpc(route, 'session:getState', { sessionId: 'real-book' });
+    assert.equal(beforeRealMsg.result.locked, false, 'approval 变更消息不得提前锁死会话');
+
+    // 4) agent/pre-step 当轮实时预取（无慢一拍问题）
+    const userMsg = {
+      id: 'user-msg-1',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '我最喜欢的书是什么？' }],
+    };
+    const preDecision = await harness.ctx.waterfall(
+      'agent/pre-step',
+      {
+        ...makeRealCtx('real-book'),
+        messages: [userMsg],
+        signal: { aborted: false },
+      },
+      async () => ({ kind: 'enter', messages: [userMsg] })
+    );
+    assert.equal(preDecision.kind, 'enter');
+    assert.equal(preDecision.messages.length, 2, 'agent/pre-step 应在当轮直接追加关联记忆上下文');
+    assert.equal(preDecision.messages[1].source.kind, 'palimpsest-active-recall');
+    assert.ok(preDecision.messages[1].content[0].text.includes('卡拉马佐夫兄弟'));
+
+    // 随后的 time-context 消息不得覆盖上一条真实用户的 lastRecall
+    harness.ctx.emit(
+      'session/event',
+      { id: 'real-book' },
+      {
+        type: 'user/message',
+        data: {
+          id: 'sys-time-1',
+          source: { kind: 'time-context', form: 'snapshot' },
+          content: [{ type: 'text', text: 'Time sampled while preparing turn 1, step 1: 2026-12-09' }],
+        },
+      }
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    const afterTimeMsg = await callFetchRpc(route, 'session:getState', { sessionId: 'real-book' });
+    assert.equal(afterTimeMsg.result.locked, true);
+    assert.equal(afterTimeMsg.result.lastRecall.query, '我最喜欢的书是什么？', 'time-context 不得覆盖真实用户预取结果');
+
+    harness.disposeAll();
+
+    // 5) 模拟重启 DSH 冷启动：历史会话绑定的非默认记忆体应立即可渲染核心记忆
+    const harness2 = createMockHostContext();
+    hostMod.apply(harness2.ctx, { memoryDir: path.join(dir, 'memory') });
+    await callFetchRpc(harness2.getFetchRoute(), 'overview', {});
+    const coldPrefix = harness2.sections[0].text(makeRealCtx('real-book'));
+    assert.ok(coldPrefix.includes('小书童'), '重启 DSH 后历史会话的非默认记忆体核心记忆不得为空');
+    harness2.disposeAll();
+  } finally {
+    if (prevState === undefined) delete process.env.PALIMPSEST_STATE_DIR;
+    else process.env.PALIMPSEST_STATE_DIR = prevState;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v2 架构全链路: 读端4道防线、双层强关联成对召回、潜意识微沉淀、Open Loops、Prefix冻结与人设硬保护', async () => {
+  const dir = makeTempDir();
+  const prevState = process.env.PALIMPSEST_STATE_DIR;
+  process.env.PALIMPSEST_STATE_DIR = dir;
+
+  try {
+    const hostMod = await import(`../lib/index.js?v=v2-${Date.now()}`);
+    const harness = createMockHostContext();
+
+    // 严格模拟真实 DSH @deepseek-ai/dsh-llm 契约：
+    // 1) listProviders() 仅返回 { id, name }（无 .models）
+    // 2) async listModels(providerId) 异步返回模型列表
+    // 3) prepareCall(config) 严格执行 callConfigEquals（包括 temperature / maxTokens），防止 INVALID_PREPARED_CALL
+    let llmCallCount = 0;
+    const rawStream = async function* ({ system }) {
+      llmCallCount += 1;
+      if (system.includes('潜意识记忆捕手')) {
+        const payload = {
+          has_signal: true,
+          episodes: [
+            {
+              temp_id: '$e1',
+              title: '与阿凯（大学同学）搬家后喝咖啡',
+              summary: '阿凯帮忙搬家后，用户请他喝冰美式表示感谢。',
+              quote: '搬家全靠阿凯搭把手，请他喝了杯冰美式。',
+              salience: 'low',
+              tone: '轻松互助',
+              sensitive: false,
+              entities: ['阿凯'],
+            },
+            {
+              temp_id: '$e2',
+              title: '与小A（恋人）雨天喝咖啡',
+              summary: '下雨天用户特意绕路给小A买热燕麦拿铁暖手。',
+              quote: '下雨有点冷，绕路给她买了杯热燕麦拿铁。',
+              salience: 'high',
+              tone: '温暖偏爱',
+              sensitive: false,
+              entities: ['小A'],
+            },
+            {
+              temp_id: '$e3',
+              title: '旧日职场创伤往事',
+              summary: '去年年底遭遇团队裁员曾连续失眠。',
+              quote: '去年裁员那阵子天天失眠。',
+              salience: 'high',
+              tone: '脆弱创伤',
+              sensitive: true,
+              entities: ['职场'],
+            },
+          ],
+          summary_updates: [
+            {
+              path: 'reference/people/akai.md',
+              mode: 'append',
+              title: '阿凯（大学同学）',
+              description: '大学同学阿凯，互助铁哥们关系',
+              content: '阿凯是用户的大学室友兼铁哥们，两人轻松互助（参见：{{$e1}}）。',
+            },
+            {
+              path: 'reference/people/xiao-a.md',
+              mode: 'append',
+              title: '小A（恋人）',
+              description: '恋人小A的关系脉络与相处仪式',
+              content: '用户对小A非常体贴，习惯借雨天买热燕麦拿铁表达偏爱（参见：{{$e2}}）。',
+            },
+            {
+              path: 'persona.md',
+              mode: 'append',
+              content: '越权测试：绝不应该写入 persona.md',
+            },
+          ],
+          facts: [
+            {
+              subject: '小A',
+              predicate: '饮品偏好',
+              object: '热燕麦拿铁',
+              valid_from: '2026-12-09',
+              source_temp_id: '$e2',
+            },
+          ],
+          open_loops: [
+            {
+              action: 'open',
+              topic: '下周二医院胃镜复查',
+              context: '用户提到下周二要去医院复查胃镜，有些紧张。',
+              tone: '担忧',
+              check_after: '2026-12-16',
+              source_temp_id: '$e2',
+            },
+          ],
+          feedbacks: [],
+        };
+        yield { type: 'text-delta', text: JSON.stringify(payload) };
+        return;
+      }
+      // DreamEngine 宿主 LLM 响应
+      yield {
+        type: 'text-delta',
+        text: JSON.stringify({ done: true, summary: '深层梦境核验完成，记忆结构健康。', tool_calls: [] }),
+      };
+    };
+
+    const mockLlm = {
+      listProviders: () => [{ id: 'mock', name: 'Mock Provider' }],
+      async listModels(providerId) {
+        if (providerId !== 'mock') return [];
+        return [
+          { provider: 'mock', id: 'heavy-pro', name: 'Heavy Pro' },
+          { provider: 'mock', id: 'deepseek-flash', name: 'DeepSeek Flash' },
+        ];
+      },
+      async prepareCall(config) {
+        const resolvedConfig = Object.freeze({ ...config });
+        return {
+          config: resolvedConfig,
+          stream(options) {
+            if (
+              options.provider !== resolvedConfig.provider ||
+              options.model !== resolvedConfig.model ||
+              options.reasoningEffort !== resolvedConfig.reasoningEffort ||
+              options.temperature !== resolvedConfig.temperature ||
+              options.maxTokens !== resolvedConfig.maxTokens
+            ) {
+              throw new Error('INVALID_PREPARED_CALL: prepared LLM call config changed before adapter dispatch');
+            }
+            return rawStream(options);
+          },
+        };
+      },
+    };
+    harness.ctx.llm = mockLlm;
+    harness.ctx.agentDefaultModel = {
+      currentSelection: () => ({ provider: 'mock', model: 'heavy-pro' }),
+    };
+
+    hostMod.apply(harness.ctx, { memoryDir: path.join(dir, 'memory') });
+    const route = harness.getFetchRoute();
+    await callFetchRpc(route, 'overview', {});
+
+    // 校验异步 listModels 能正确发现所有模型
+    const modelList = await callFetchRpc(route, 'curator:listModels', {});
+    assert.equal(modelList.ok, true);
+    assert.ok(modelList.result.options.some((m) => m.model === 'deepseek-flash'), '应通过 async listModels 发现 Flash 模型');
+    const makeRealCtx = (sid) => {
+      const agent = { id: 'lead', session: { id: sid } };
+      return { agent, scope: agent };
+    };
+
+    // 1) 冻结 System Prefix
+    const prefixBefore = harness.sections[0].text(makeRealCtx('sess-v2-a'));
+    assert.ok(prefixBefore.includes('写记忆松绑'), '提示词应包含主模型写记忆松绑原则');
+    assert.ok(prefixBefore.includes('Silent Grounding'), '提示词应包含情感分寸感准则');
+
+    // 2) 模拟日常对话（未说“记住”）+ 助手回复 → 触发潜意识微沉淀
+    const msg1 = {
+      id: 'm-1',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '今天搬家全靠阿凯搭把手请他喝了冰美式；下雨有点冷还绕路给小A买了热燕麦拿铁。对了下周二要去复查胃镜。' }],
+    };
+    await harness.ctx.waterfall(
+      'agent/pre-step',
+      { ...makeRealCtx('sess-v2-a'), messages: [msg1], signal: { aborted: false } },
+      async () => ({ kind: 'enter', messages: [msg1] })
+    );
+    harness.ctx.emit(
+      'session/event',
+      { id: 'sess-v2-a' },
+      {
+        type: 'assistant/message',
+        data: {
+          message: {
+            id: 'a-1',
+            role: 'assistant',
+            content: [{ type: 'text', text: '搬家辛苦啦！下周二复查别太紧张。' }],
+          },
+        },
+      }
+    );
+
+    const scribeRes = await callFetchRpc(route, 'scribe:run', { sessionId: 'sess-v2-a' });
+    assert.equal(scribeRes.ok, true);
+    assert.equal(scribeRes.result.skipped, false);
+    assert.equal(scribeRes.result.modelUsed, 'deepseek-flash', '潜意识微沉淀应通过 async listModels 自动优先选择 Flash 模型');
+    assert.equal(scribeRes.result.episodesCount, 3);
+    assert.ok(scribeRes.result.writtenPaths.includes('reference/people/akai.md'));
+    assert.ok(scribeRes.result.writtenPaths.includes('reference/people/xiao-a.md'));
+    assert.equal(scribeRes.result.writtenPaths.includes('persona.md'), false, 'persona.md 必须受到硬保护');
+
+    // 校验 persona.md 未被污染
+    const personaFile = await callFetchRpc(route, 'memory:read', { path: 'persona.md' });
+    assert.ok(!personaFile.result.raw.includes('越权测试'), 'persona.md 不得被后台微沉淀改写');
+
+    // 校验同会话 System Prefix 依然字节冻结不变，而新变更通过 <memory_delta> 下发
+    const prefixAfter = harness.sections[0].text(makeRealCtx('sess-v2-a'));
+    assert.equal(prefixBefore, prefixAfter, '同会话中途写入记忆后，System Prefix 必须保持字节级冻结');
+
+    // 3) 寒暄门控：发“嗯嗯好的”时 0 检索噪声，但仍可带出待投递的 <memory_delta>
+    const trivialMsg = {
+      id: 'm-2',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '嗯嗯好的' }],
+    };
+    const trivialDec = await harness.ctx.waterfall(
+      'agent/pre-step',
+      { ...makeRealCtx('sess-v2-a'), messages: [trivialMsg], signal: { aborted: false } },
+      async () => ({ kind: 'enter', messages: [trivialMsg] })
+    );
+    assert.equal(trivialDec.messages.length, 2, '应仅投递待同步的 <memory_delta>');
+    assert.ok(trivialDec.messages[1].content[0].text.includes('<memory_delta>'));
+    assert.ok(!trivialDec.messages[1].content[0].text.includes('相关历史记忆'), '寒暄不得触发历史记忆检索');
+
+    // 再发一次纯寒暄（delta 已消费完毕）→ 彻底 0 注入
+    const trivialMsg2 = {
+      id: 'm-3',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '谢谢！' }],
+    };
+    const trivialDec2 = await harness.ctx.waterfall(
+      'agent/pre-step',
+      { ...makeRealCtx('sess-v2-a'), messages: [trivialMsg2], signal: { aborted: false } },
+      async () => ({ kind: 'enter', messages: [trivialMsg2] })
+    );
+    assert.equal(trivialDec2.messages.length, 1, '纯寒暄且无 delta 时必须 0 注入');
+
+    // 4) 新会话召回验证：Open Loops 自动浮现 + 强关联成对展开（问小A时自动带出关系总结与对应事实锚点）+ 核心文件不重复注入 + 4 轮冷却去重
+    const newSessMsg1 = {
+      id: 'n-1',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '小A平时喜欢喝什么咖啡？' }],
+    };
+    const newDec1 = await harness.ctx.waterfall(
+      'agent/pre-step',
+      { ...makeRealCtx('sess-v2-b'), messages: [newSessMsg1], signal: { aborted: false } },
+      async () => ({ kind: 'enter', messages: [newSessMsg1] })
+    );
+    const recalledText1 = newDec1.messages[1]?.content?.[0]?.text || '';
+    assert.ok(recalledText1.includes('<open_loops>') && recalledText1.includes('胃镜复查'), '新会话首轮应附带活跃 Open Loops');
+    assert.ok(recalledText1.includes('热燕麦拿铁'), '应召回小A的饮品事实与记忆');
+    assert.ok(recalledText1.includes('reference/people/xiao-a.md'), '应命中 AI 总结层');
+    assert.ok(recalledText1.includes('reference/episodes/'), '应通过强关联锚点成对带出客观事实层');
+    assert.ok(!recalledText1.includes('persona.md') && !recalledText1.includes('human.md'), '自动预取必须隔离核心记忆文件');
+    assert.ok(!recalledText1.includes('裁员'), '轻松咖啡话题绝不突兀召回敏感创伤记忆');
+
+    // 同会话紧接着第 2 轮重复问同样问题 → 4 轮冷却去重生效，不重复刷屏相同内容
+    const newSessMsg2 = {
+      id: 'n-2',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '小A平时喜欢喝什么咖啡？' }],
+    };
+    const newDec2 = await harness.ctx.waterfall(
+      'agent/pre-step',
+      { ...makeRealCtx('sess-v2-b'), messages: [newSessMsg2], signal: { aborted: false } },
+      async () => ({ kind: 'enter', messages: [newSessMsg2] })
+    );
+    assert.equal(newDec2.messages.length, 1, '4 轮冷却期内不得重复刷屏已注入的相同记忆');
+
+    // 5) Open Loops 手动闭环 RPC + DreamEngine 真实宿主 LLM 调用验证
+    const loops = await callFetchRpc(route, 'openLoops:list', {});
+    assert.equal(loops.result.length, 1);
+    const closed = await callFetchRpc(route, 'openLoops:close', { id: loops.result[0].id });
+    assert.equal(closed.result.status, 'closed');
+
+    const dreamRes = await callFetchRpc(route, 'dream:run', {});
+    assert.equal(dreamRes.ok, true);
+    assert.ok(llmCallCount >= 2, '微沉淀与 DreamEngine 均应真实调用宿主 LLM');
+
+    harness.disposeAll();
+  } finally {
+    if (prevState === undefined) delete process.env.PALIMPSEST_STATE_DIR;
+    else process.env.PALIMPSEST_STATE_DIR = prevState;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('DSH Client 产物 (lib/client.js): 5 大原生插槽注册（含对话界面）与零 AI 紫校验', async () => {
   const clientCode = fs.readFileSync(path.join(ROOT, 'lib/client.js'), 'utf8');
   assert.ok(!/#6d5efc|#7c3aed|#8b5cf6|109,\s*94,\s*252/i.test(clientCode), '客户端样式不得包含 AI 紫配色');
@@ -356,4 +766,135 @@ test('DSH Client 产物 (lib/client.js): 5 大原生插槽注册（含对话界�
   assert.ok(clientCode.includes('.plm-modal-backdrop') && clientCode.includes('--plm-elevated'), 'Portal 弹窗必须继承 --plm-* 主题变量');
   assert.ok(clientCode.includes('.plm-diff-item') && clientCode.includes('flex-shrink: 0'), 'Diff 文件项必须声明 flex-shrink: 0 防止纵向挤压裁切');
   assert.ok(!clientCode.includes('MEMORY PROFILE') && !clientCode.includes('01 / PROFILES'), '不应保留生硬英文装饰标签');
+});
+
+test('记忆链接与真召回回归: 根 MEMORY.md 全图谱连通、过滤目录索引噪声、200+事实不丢召回、anchor/大文件分页读取', async () => {
+  const dir = makeTempDir();
+  const prevState = process.env.PALIMPSEST_STATE_DIR;
+  process.env.PALIMPSEST_STATE_DIR = dir;
+
+  try {
+    const hostMod = await import(`../lib/index.js?v=link-audit-${Date.now()}`);
+    const harness = createMockHostContext();
+    hostMod.apply(harness.ctx, { memoryDir: path.join(dir, 'memory') });
+    const route = harness.getFetchRoute();
+    await callFetchRpc(route, 'overview', {});
+
+    // 写入情景账本、总时间轴（超大）、演进档案与 210 条双时态事实
+    const episodeLines = [
+      '---',
+      'name: episodes-2026-06',
+      'description: 2026-06 情景事实账本',
+      '---',
+      '# 2026-06 情景事实账本',
+      '',
+      '### [evt-20260604-aa11] 2026-06-04 · 极光项目上线',
+      '<!-- meta: salience=high; tone=振奋; sensitive=false; entities=极光 -->',
+      '- **客观经过**：用户在深圳完成了极光项目第一版发布并获得团队认可。',
+      '',
+    ];
+    await callFetchRpc(route, 'memory:write', {
+      path: 'reference/episodes/2026-06.md',
+      content: episodeLines.join('\n'),
+    });
+
+    const timelineLines = [
+      '---',
+      'name: timeline-events',
+      'description: 完整时间轴总览',
+      '---',
+      '# 完整时间轴',
+      '',
+      '## 2026-06',
+      '- **2026-06-04** [极光项目上线](../reference/episodes/2026-06.md#evt-20260604-aa11) — 极光项目第一版发布',
+      ...Array.from({ length: 700 }, (_, i) => `- **2026-06-05** 记录条目 ${i + 1}：补充时间轴细节用于测试超大文件分页保护与防表头噪声。`),
+    ];
+    await callFetchRpc(route, 'memory:write', {
+      path: 'timeline/events.md',
+      content: timelineLines.join('\n'),
+    });
+    await callFetchRpc(route, 'memory:write', {
+      path: 'archive/evolution/communication-eras.md',
+      content: '---\nname: communication-eras\ndescription: 早期沟通风格与相处演进\n---\n# 沟通演进\n早期偏克制书面，后期更直接轻松。\n',
+    });
+
+    // 运行自动 Lint 修复，验证根 MEMORY.md 挂载子目录链接且全图谱 0 不可达节点、0 大账本误报
+    const lintRes = await callFetchRpc(route, 'memory:autoFixLint', {});
+    assert.equal(lintRes.ok, true);
+    assert.equal(lintRes.result.after.score, 100, '超大时间轴/情景账本不应触发 OVERSIZE 误报');
+    const graphRes = await callFetchRpc(route, 'memory:graph', {});
+    const adj = new Map();
+    for (const e of graphRes.result.edges) {
+      if (!adj.has(e.source)) adj.set(e.source, []);
+      adj.get(e.source).push(e.target);
+    }
+    const visited = new Set(['MEMORY.md']);
+    const queue = ['MEMORY.md'];
+    while (queue.length) {
+      const cur = queue.shift();
+      for (const nxt of adj.get(cur) || []) {
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+    const unreachable = graphRes.result.nodes.map((n) => n.id).filter((id) => !visited.has(id));
+    assert.deepEqual(unreachable, [], '图谱中所有记忆文件都应从根 MEMORY.md 可达');
+
+    // 写入 210 条双时态事实，验证最早的第 1 条事实（超过旧 200 上限）依然能被自动召回
+    await callFetchRpc(route, 'facts:upsert', {
+      subject: '用户',
+      predicate: '珍藏古籍',
+      object: '六祖坛经手抄本',
+      validFrom: '2025-01-01',
+      sourcePath: 'reference/episodes/2026-06.md#evt-20260604-aa11',
+    });
+    for (let i = 0; i < 209; i += 1) {
+      await callFetchRpc(route, 'facts:upsert', {
+        subject: `条目${i}`,
+        predicate: '编号',
+        object: `占位值${i}`,
+        validFrom: '2026-06-05',
+      });
+    }
+
+    // 触发真实对话预取：验证 210 条外的最早事实被召回，且绝不塞入 MEMORY.md 目录索引或 timeline/events.md#L1 表头
+    const makeRealCtx = (sid) => ({ agent: { id: 'lead', session: { id: sid } } });
+    const msg = {
+      id: 'm-link-audit-1',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '极光项目上线和六祖坛经手抄本' }],
+    };
+    const decision = await harness.ctx.waterfall(
+      'agent/pre-step',
+      { ...makeRealCtx('sess-link-audit'), messages: [msg], signal: { aborted: false } },
+      async () => ({ kind: 'enter', messages: [msg] })
+    );
+    const recallText = decision.messages[1]?.content?.[0]?.text || '';
+    assert.ok(recallText.includes('六祖坛经手抄本'), '超过 200 条的老双时态事实必须依然可被自动召回');
+    assert.ok(recallText.includes('极光项目上线'), '情景事件必须被精准召回');
+    assert.ok(!recallText.includes('reference/episodes/MEMORY.md'), '目录索引 MEMORY.md 不应挤占动态召回位');
+
+    // 验证 palimpsest_memory_read 支持 anchor 精准跳转与超大文件防爆分页保护
+    const readTool = harness.tools.get('palimpsest_memory_read');
+    const byAnchor = await readTool.execute(
+      { path: 'reference/episodes/2026-06.md', anchor: 'evt-20260604-aa11' },
+      makeRealCtx('sess-link-audit')
+    );
+    assert.ok(byAnchor.content.includes('极光项目第一版发布'), '按 anchor 应直达对应情景事件块');
+    const bigRead = await readTool.execute(
+      { path: 'timeline/events.md' },
+      makeRealCtx('sess-link-audit')
+    );
+    assert.equal(bigRead.truncated, true, '未指定行区间的超大时间轴应自动分页保护避免撑爆上下文');
+    assert.ok(bigRead.content.includes('已安全截取 L1-L120'));
+
+    harness.disposeAll();
+  } finally {
+    if (prevState === undefined) delete process.env.PALIMPSEST_STATE_DIR;
+    else process.env.PALIMPSEST_STATE_DIR = prevState;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

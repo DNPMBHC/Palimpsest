@@ -224,7 +224,8 @@ export class DreamEngine {
       '2. 若新信息与旧事实冲突或更新，用 `record_temporal_fact` 记录双时态演进（系统会自动将旧事实标为 superseded 并保留出处），同时更新对应 Markdown。',
       '3. 遵循 A-MEM 双向链接规范：新增或修改文件时，补全相关文件之间的相对 Markdown 链接 `[标题](relative.md)` 并更新所属目录 `MEMORY.md` 索引。',
       '4. 遵守 MemFS v2：非 `MEMORY.md` 文件必须带 `name` 与 `description` YAML frontmatter；`MEMORY.md` 不带 frontmatter。',
-      '5. 如果近期没有值得沉淀的新信息，不要强行改写文件，直接总结原因即可。',
+      '5. 严禁直接修改 `persona.md`（人设由独立反馈反查流程维护）；可将高频印证的用户特征精炼进 `human.md`，将已结束的短期事件归档到 `archive/`。',
+      '6. 如果近期没有值得沉淀的新信息，不要强行改写文件，直接总结原因即可。',
     ].join('\n');
 
     const userPrompt = [
@@ -337,9 +338,17 @@ export class DreamEngine {
             const f = this.repo.readFile(args.path, { baseDir: wtDir });
             toolOutput = f.raw;
           } else if (name === 'dream_memory_write') {
+            const normTarget = path.posix.normalize(String(args.path || '').replace(/\\/g, '/').replace(/^\/+/, ''));
+            if (normTarget.toLowerCase() === 'persona.md') {
+              throw new Error('persona.md 受人设硬保护，梦境整理禁止直接修改 persona.md');
+            }
             this.repo.writeFile(args.path, args.content, { autoCommit: false, baseDir: wtDir });
             toolOutput = `已写入 ${args.path}`;
           } else if (name === 'dream_memory_edit') {
+            const normTarget = path.posix.normalize(String(args.path || '').replace(/\\/g, '/').replace(/^\/+/, ''));
+            if (normTarget.toLowerCase() === 'persona.md') {
+              throw new Error('persona.md 受人设硬保护，梦境整理禁止直接修改 persona.md');
+            }
             this.repo.editFile(args.path, {
               oldString: args.old_string,
               newString: args.new_string,

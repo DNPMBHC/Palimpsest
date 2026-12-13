@@ -8,10 +8,79 @@ const TARGET_CHUNK_CHARS = 650;
 const MIN_CHUNK_CHARS = 180;
 
 /**
- * 按 Markdown 标题层级与段落边界切分记忆文件
+ * 克制中英文停用词表：严格仅屏蔽纯语法虚词，绝不过滤人物、关系、情绪词
+ */
+export const MEMORY_STOPWORDS = new Set([
+  // 中文纯语法虚词 / 高频连接词
+  '的', '了', '吗', '呢', '啊', '呀', '吧', '哦', '嗯', '嘛', '着', '过', '地', '得',
+  '什么', '怎么', '怎样', '为什么', '哪里', '哪个', '哪些', '多少', '几',
+  '这个', '那个', '这些', '那些', '这样', '那样', '这里', '那里', '一下', '一些', '一点',
+  '可以', '能够', '应该', '需要', '想要', '觉得', '感觉', '认为', '知道', '看到', '听到',
+  '因为', '所以', '但是', '不过', '而且', '或者', '还是', '如果', '虽然', '然后', '接着',
+  '就是', '不是', '没有', '已经', '正在', '一直', '比较', '非常', '特别', '真的', '其实',
+  '目前', '现在', '刚才', '之前', '以后', '今天', '昨天', '明天', '最近',
+  '我们', '你们', '他们', '她们', '它们', '自己', '大家', '别人', '关于', '以及', '对于',
+  '请问', '帮我', '帮忙', '一下', '谢谢', '感谢', '好的', '收到', '明白',
+  // 英文纯语法虚词
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'has', 'had', 'are', 'was',
+  'were', 'been', 'will', 'would', 'could', 'should', 'what', 'when', 'where', 'which',
+  'about', 'into', 'over', 'just', 'very', 'some', 'more', 'also', 'than', 'then', 'there',
+  'their', 'your', 'you', 'our', 'can', 'not', 'but', 'all', 'any', 'how', 'who', 'why',
+]);
+
+function parseChunkMeta(text = '') {
+  const meta = { salience: 'low', tone: '', sensitive: false };
+  const m = String(text || '').match(/<!--\s*meta\s*:\s*([^>]+?)-->/i);
+  if (!m) return meta;
+  for (const part of m[1].split(/[;；]/)) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim().toLowerCase();
+    const v = part.slice(idx + 1).trim();
+    if (k === 'salience' && /^(low|medium|high)$/i.test(v)) {
+      meta.salience = v.toLowerCase();
+    } else if (k === 'tone') {
+      meta.tone = v.slice(0, 40);
+    } else if (k === 'sensitive') {
+      meta.sensitive = /^(true|1|yes)$/i.test(v);
+    }
+  }
+  return meta;
+}
+
+function extractAnchorFromHeading(heading = '') {
+  const m = String(heading || '').match(/\[([a-zA-Z0-9_-]{3,48})\]/);
+  return m ? m[1] : '';
+}
+
+function extractAnchorLinks(text = '', fromRelPath = '') {
+  const links = [];
+  const baseDir = path.posix.dirname(fromRelPath);
+  const re = /\[[^\]]*\]\(([^)\s]+)\)/g;
+  let m;
+  while ((m = re.exec(String(text || ''))) !== null) {
+    const raw = m[1].trim();
+    if (!raw || /^(https?:|mailto:|#)/i.test(raw)) continue;
+    const [rawTarget, rawAnchor = ''] = raw.split('#');
+    if (!rawTarget || !/\.md$/i.test(rawTarget)) continue;
+    const targetPath = path.posix.normalize(
+      rawTarget.startsWith('/') ? rawTarget.slice(1) : path.posix.join(baseDir === '.' ? '' : baseDir, rawTarget)
+    );
+    if (targetPath.startsWith('..')) continue;
+    links.push({
+      targetPath,
+      targetAnchor: rawAnchor.trim(),
+    });
+  }
+  return links;
+}
+
+/**
+ * 按 Markdown 标题层级与段落边界切分记忆文件（支持段落锚点与情绪元数据解析）
  */
 export function chunkMarkdown(raw = '', relPath = '') {
-  const { body } = parseFrontmatter(raw);
+  const { frontmatter, body } = parseFrontmatter(raw);
+  const docDescription = String(frontmatter?.description || '').trim();
   const allLines = String(raw || '').replace(/\r\n/g, '\n').split('\n');
   // 找到 frontmatter 结束行号（1-based）
   let startIdx = 0;
@@ -29,6 +98,7 @@ export function chunkMarkdown(raw = '', relPath = '') {
   let bufLines = [];
   let bufStartLine = startIdx + 1;
   let bufHeading = '';
+  let bufAnchor = '';
 
   const flush = (endLine) => {
     const text = bufLines.join('\n').trim();
@@ -36,9 +106,16 @@ export function chunkMarkdown(raw = '', relPath = '') {
       bufLines = [];
       return;
     }
+    const meta = parseChunkMeta(text);
+    const anchor = bufAnchor || extractAnchorFromHeading(bufHeading);
     chunks.push({
       path: relPath,
       heading: bufHeading,
+      anchor,
+      salience: meta.salience,
+      tone: meta.tone,
+      sensitive: meta.sensitive ? 1 : 0,
+      docDescription,
       lineStart: bufStartLine,
       lineEnd: Math.max(bufStartLine, endLine),
       content: text,
@@ -64,6 +141,7 @@ export function chunkMarkdown(raw = '', relPath = '') {
       }
       headingStack.push({ level, title });
       bufHeading = headingStack.map((h) => h.title).join(' > ');
+      bufAnchor = extractAnchorFromHeading(title);
       if (bufLines.length === 0) bufStartLine = lineNo;
       bufLines.push(line);
       continue;
@@ -73,6 +151,7 @@ export function chunkMarkdown(raw = '', relPath = '') {
       if (!line.trim()) continue;
       bufStartLine = lineNo;
       bufHeading = headingStack.map((h) => h.title).join(' > ');
+      bufAnchor = extractAnchorFromHeading(bufHeading);
     }
     bufLines.push(line);
 
@@ -86,9 +165,15 @@ export function chunkMarkdown(raw = '', relPath = '') {
   flush(allLines.length);
 
   if (chunks.length === 0 && body.trim()) {
+    const meta = parseChunkMeta(body);
     chunks.push({
       path: relPath,
       heading: '',
+      anchor: '',
+      salience: meta.salience,
+      tone: meta.tone,
+      sensitive: meta.sensitive ? 1 : 0,
+      docDescription,
       lineStart: startIdx + 1,
       lineEnd: allLines.length,
       content: body.trim(),
@@ -99,14 +184,21 @@ export function chunkMarkdown(raw = '', relPath = '') {
 }
 
 /**
- * 零依赖中英文稀疏向量分词器（中文字符 Bigram + 英文/数字词）
+ * 零依赖中英文稀疏向量分词器（中文字符 Bigram + 英文/数字词，过滤纯语法停用词）
  */
 function tokenizeSparse(text = '') {
   const s = String(text || '').toLowerCase();
   const tf = new Map();
-  const add = (tok) => tf.set(tok, (tf.get(tok) || 0) + 1);
+  const add = (tok) => {
+    if (!tok || MEMORY_STOPWORDS.has(tok)) return;
+    tf.set(tok, (tf.get(tok) || 0) + 1);
+  };
 
   for (const m of s.matchAll(/[a-z0-9_]{2,}/g)) {
+    add(m[0]);
+  }
+  // 独立扫描中英混排实体词（如 小A / 老K / B站），避免被连续汉字匹配吞掉
+  for (const m of s.matchAll(/[\u4e00-\u9fff][a-z0-9]|[a-z0-9][\u4e00-\u9fff]/g)) {
     add(m[0]);
   }
   const cjkRuns = s.match(/[\u4e00-\u9fff]+/g) || [];
@@ -159,11 +251,30 @@ function sanitizeFtsTrigramQuery(query) {
 }
 
 function extractShortTerms(query) {
+  const s = String(query || '');
   const terms = new Set();
-  for (const m of String(query || '').matchAll(/[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{2,}/g)) {
+  // 1. 优先提取英文词与中英混排实体词（如 小A / Rust / SQLite），绝不被长中文串吞掉或截断
+  for (const m of s.matchAll(/[A-Za-z0-9_]{2,}/g)) {
+    const raw = m[0];
+    if (!MEMORY_STOPWORDS.has(raw.toLowerCase())) terms.add(raw);
+  }
+  for (const m of s.matchAll(/[\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9][\u4e00-\u9fff]/g)) {
     terms.add(m[0]);
   }
-  return [...terms].slice(0, 10);
+  // 2. 提取所有非停用词中文 2-gram 与短词（保留完整句子前后段，提高上限至 60 防长句截断句尾关键词）
+  for (const m of s.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+    const raw = m[0];
+    if (raw.length <= 3 && !MEMORY_STOPWORDS.has(raw)) {
+      terms.add(raw);
+    }
+    if (raw.length >= 3) {
+      for (let i = 0; i < raw.length - 1; i += 1) {
+        const bg = raw.slice(i, i + 2);
+        if (!MEMORY_STOPWORDS.has(bg)) terms.add(bg);
+      }
+    }
+  }
+  return [...terms].slice(0, 60);
 }
 
 /**
@@ -173,6 +284,7 @@ export class HybridMemoryIndex {
   constructor(dbPath) {
     this.dbPath = path.resolve(dbPath);
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    this._sparseCache = null;
     this._openWithRecovery();
   }
 
@@ -263,7 +375,25 @@ export class HybridMemoryIndex {
         weight REAL NOT NULL DEFAULT 1.0,
         PRIMARY KEY (source, target, kind)
       );
+
+      CREATE TABLE IF NOT EXISTS memory_anchor_edges (
+        source_path TEXT NOT NULL,
+        source_anchor TEXT DEFAULT '',
+        target_path TEXT NOT NULL,
+        target_anchor TEXT DEFAULT '',
+        PRIMARY KEY (source_path, source_anchor, target_path, target_anchor)
+      );
+      CREATE INDEX IF NOT EXISTS idx_anchor_edges_src ON memory_anchor_edges(source_path);
+      CREATE INDEX IF NOT EXISTS idx_anchor_edges_tgt ON memory_anchor_edges(target_path, target_anchor);
     `);
+
+    // 平滑迁移老版本 SQLite：为 memory_chunks 补齐锚点与情绪元数据列
+    const cols = new Set(this.db.prepare('PRAGMA table_info(memory_chunks)').all().map((c) => c.name));
+    if (!cols.has('anchor')) this.db.exec("ALTER TABLE memory_chunks ADD COLUMN anchor TEXT DEFAULT ''");
+    if (!cols.has('salience')) this.db.exec("ALTER TABLE memory_chunks ADD COLUMN salience TEXT DEFAULT 'low'");
+    if (!cols.has('tone')) this.db.exec("ALTER TABLE memory_chunks ADD COLUMN tone TEXT DEFAULT ''");
+    if (!cols.has('sensitive')) this.db.exec('ALTER TABLE memory_chunks ADD COLUMN sensitive INTEGER DEFAULT 0');
+    if (!cols.has('doc_description')) this.db.exec("ALTER TABLE memory_chunks ADD COLUMN doc_description TEXT DEFAULT ''");
   }
 
   close() {
@@ -285,7 +415,7 @@ export class HybridMemoryIndex {
     const currentSet = new Set(files.map((f) => f.path));
 
     if (forceRebuild) {
-      this.db.exec('DELETE FROM memory_chunks; DELETE FROM memory_files; DELETE FROM memory_edges;');
+      this.db.exec('DELETE FROM memory_chunks; DELETE FROM memory_files; DELETE FROM memory_edges; DELETE FROM memory_anchor_edges;');
       existingMap.clear();
     }
 
@@ -296,9 +426,11 @@ export class HybridMemoryIndex {
     // 删除已不存在文件的 chunks
     const delFile = this.db.prepare('DELETE FROM memory_files WHERE path = ?');
     const delChunks = this.db.prepare('DELETE FROM memory_chunks WHERE path = ?');
+    const delAnchorEdges = this.db.prepare('DELETE FROM memory_anchor_edges WHERE source_path = ?');
     for (const oldPath of existingMap.keys()) {
       if (!currentSet.has(oldPath)) {
         delChunks.run(oldPath);
+        delAnchorEdges.run(oldPath);
         delFile.run(oldPath);
         removed += 1;
       }
@@ -310,8 +442,12 @@ export class HybridMemoryIndex {
        ON CONFLICT(path) DO UPDATE SET content_hash=excluded.content_hash, tier=excluded.tier, updated_at=excluded.updated_at`
     );
     const insChunk = this.db.prepare(
-      `INSERT INTO memory_chunks (path, heading, line_start, line_end, content, content_hash, embedding, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO memory_chunks (path, heading, anchor, salience, tone, sensitive, doc_description, line_start, line_end, content, content_hash, embedding, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const insAnchorEdge = this.db.prepare(
+      `INSERT OR IGNORE INTO memory_anchor_edges (source_path, source_anchor, target_path, target_anchor)
+       VALUES (?, ?, ?, ?)`
     );
 
     for (const f of files) {
@@ -332,10 +468,28 @@ export class HybridMemoryIndex {
       }
 
       delChunks.run(f.path);
+      delAnchorEdges.run(f.path);
       for (let i = 0; i < chunks.length; i += 1) {
         const c = chunks[i];
         const blob = vectors && vectors[i] ? float32ToBuffer(vectors[i]) : null;
-        insChunk.run(c.path, c.heading, c.lineStart, c.lineEnd, c.content, c.contentHash, blob, f.updatedAt);
+        insChunk.run(
+          c.path,
+          c.heading,
+          c.anchor || '',
+          c.salience || 'low',
+          c.tone || '',
+          c.sensitive ? 1 : 0,
+          c.docDescription || '',
+          c.lineStart,
+          c.lineEnd,
+          c.content,
+          c.contentHash,
+          blob,
+          f.updatedAt
+        );
+        for (const link of extractAnchorLinks(c.content, f.path)) {
+          insAnchorEdge.run(f.path, c.anchor || '', link.targetPath, link.targetAnchor || '');
+        }
       }
       upsertFile.run(f.path, f.contentHash, f.tier, f.updatedAt);
       updated += 1;
@@ -352,6 +506,10 @@ export class HybridMemoryIndex {
       insEdge.run(e.source, e.target, e.kind, w);
     }
 
+    if (updated > 0 || removed > 0 || forceRebuild) {
+      this._sparseCache = null;
+    }
+
     const chunkCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_chunks').get().cnt;
     const edgeCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_edges').get().cnt;
     return {
@@ -365,6 +523,28 @@ export class HybridMemoryIndex {
     };
   }
 
+  getCorePaths() {
+    const rows = this.db.prepare("SELECT path FROM memory_files WHERE tier = 'core'").all();
+    return new Set(rows.map((r) => r.path));
+  }
+
+  _getSparseCache(allChunks) {
+    if (this._sparseCache && this._sparseCache.size === allChunks.length) {
+      return this._sparseCache;
+    }
+    const docTfs = new Map();
+    const df = new Map();
+    for (const c of allChunks) {
+      const tf = tokenizeSparse(`${c.path} ${c.doc_description || ''} ${c.heading} ${c.content}`);
+      docTfs.set(c.id, tf);
+      for (const tok of tf.keys()) {
+        df.set(tok, (df.get(tok) || 0) + 1);
+      }
+    }
+    this._sparseCache = { size: allChunks.length, docTfs, df };
+    return this._sparseCache;
+  }
+
   getStats() {
     const files = this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_files').get().cnt;
     const chunks = this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_chunks').get().cnt;
@@ -374,28 +554,70 @@ export class HybridMemoryIndex {
   }
 
   /**
-   * 执行三路混合检索 + HippoRAG 2 个性化 PageRank + RRF 融合
+   * 执行三路混合检索 + HippoRAG 2 个性化 PageRank + RRF 融合 + 情绪加权 + 强关联成对展开
    */
-  async search(query, { topK = 6, tokenBudget = 1800, embedder = null, weights = {} } = {}) {
+  async search(
+    query,
+    {
+      topK = 6,
+      tokenBudget = 1800,
+      embedder = null,
+      weights = {},
+      excludePaths = null,
+      strictMode = false,
+      expandLinkedPairs = false,
+    } = {}
+  ) {
     const t0 = Date.now();
+    const generation = this._importGeneration || 0;
     const q = String(query || '').trim();
     if (!q) {
       return { query: q, results: [], debug: { elapsedMs: 0, vectorMode: 'none', seeds: [], pprTop: [] } };
     }
 
+    if (this._importSyncPending) {
+      const repo = this._importSyncPending;
+      const ignored = new Set(excludePaths || []), terms = [...tokenizeSparse(q).keys()];
+      let usedTokens = 0;
+      const candidates = [];
+      for (const file of repo.listFiles({ includeAssets: false })) {
+        if (!file.isMarkdown || ignored.has(file.path) || /(^|\/)MEMORY\.md$/i.test(file.path)) continue;
+        for (const chunk of chunkMarkdown(repo.readFile(file.path).raw, file.path)) {
+          const text = `${chunk.content} ${chunk.docDescription}`.toLowerCase();
+          const score = terms.reduce((n, term) => n + (text.includes(term) ? 1 : 0), 0);
+          if (score) candidates.push({ ...chunk, id: chunk.contentHash, score, via: 'active-version', tokens: Math.ceil(chunk.content.length / 2) });
+        }
+      }
+      const results = [];
+      for (const candidate of candidates.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))) {
+        if (results.length >= topK) break;
+        if (usedTokens + candidate.tokens > tokenBudget) continue;
+        usedTokens += candidate.tokens; results.push(candidate);
+      }
+      return { query: q, results, usedTokens, totalCandidates: candidates.length, debug: { elapsedMs: Date.now() - t0, vectorMode: 'active-version-fallback', seeds: [], pprTop: [] } };
+    }
+
+    const excluded = excludePaths ? new Set(Array.isArray(excludePaths) ? excludePaths : [...excludePaths]) : null;
     const wFts = weights.fts ?? 1.0;
     const wVec = weights.vec ?? 1.0;
     const wPpr = weights.ppr ?? 0.85;
 
-    const allChunks = this.db
-      .prepare('SELECT id, path, heading, line_start, line_end, content, embedding, updated_at FROM memory_chunks')
-      .all();
+    const selectCols = embedder
+      ? 'SELECT id, path, heading, anchor, salience, tone, sensitive, doc_description, line_start, line_end, content, content_hash, embedding, updated_at FROM memory_chunks'
+      : 'SELECT id, path, heading, anchor, salience, tone, sensitive, doc_description, line_start, line_end, content, content_hash, updated_at FROM memory_chunks';
+    const allChunks = this.db.prepare(selectCols).all();
     if (allChunks.length === 0) {
       return { query: q, results: [], debug: { elapsedMs: Date.now() - t0, vectorMode: 'empty', seeds: [], pprTop: [] } };
     }
     const chunkMap = new Map(allChunks.map((c) => [c.id, c]));
+    const visibleChunks = excluded ? allChunks.filter((c) => !excluded.has(c.path)) : allChunks;
+    const visibleIdSet = new Set(visibleChunks.map((c) => c.id));
 
-    // ===== 通路 ①：FTS5 trigram + 短词回退 =====
+    if (visibleChunks.length === 0) {
+      return { query: q, results: [], debug: { elapsedMs: Date.now() - t0, vectorMode: 'excluded', seeds: [], pprTop: [] } };
+    }
+
+    // ===== 通路 ①：FTS5 trigram + 克制停用词短词回退 =====
     const ftsScores = new Map();
     const ftsQuery = sanitizeFtsTrigramQuery(q);
     if (ftsQuery) {
@@ -410,7 +632,7 @@ export class HybridMemoryIndex {
           )
           .all(ftsQuery);
         for (const r of rows) {
-          // bm25 越负越相关，转换为正分
+          if (!visibleIdSet.has(r.id)) continue;
           const score = 1 / (1 + Math.max(0, 10 + Number(r.rank_val || 0)));
           ftsScores.set(r.id, Math.max(ftsScores.get(r.id) || 0, score + 0.5));
         }
@@ -419,14 +641,17 @@ export class HybridMemoryIndex {
       }
     }
 
-    // 针对 2 字中文词（trigram 最小为 3 字）补充精确子串打分
     const shortTerms = extractShortTerms(q);
     if (shortTerms.length > 0) {
-      for (const c of allChunks) {
-        const hay = `${c.path} ${c.heading} ${c.content}`.toLowerCase();
+      for (const c of visibleChunks) {
+        const metaHay = `${c.path} ${c.doc_description || ''} ${c.heading}`.toLowerCase();
+        const bodyHay = String(c.content || '').toLowerCase();
         let hits = 0;
         for (const term of shortTerms) {
-          if (hay.includes(term.toLowerCase())) hits += term.length >= 3 ? 1.5 : 1.0;
+          const t = term.toLowerCase();
+          const w = term.length >= 3 ? 1.5 : 1.0;
+          if (metaHay.includes(t)) hits += w * 1.4;
+          else if (bodyHay.includes(t)) hits += w;
         }
         if (hits > 0) {
           const prev = ftsScores.get(c.id) || 0;
@@ -435,14 +660,19 @@ export class HybridMemoryIndex {
       }
     }
 
-    const ftsRanked = [...ftsScores.entries()].sort((a, b) => b[1] - a[1]);
+    const minFtsFloor = strictMode ? 0.25 : 0;
+    const ftsRanked = [...ftsScores.entries()]
+      .filter(([, s]) => s >= minFtsFloor)
+      .sort((a, b) => b[1] - a[1]);
     const ftsRankMap = new Map(ftsRanked.map(([id], idx) => [id, idx + 1]));
 
     // ===== 通路 ②：稠密向量 或 内置中文 Bigram TF-IDF 稀疏向量 =====
     const vecScores = new Map();
     let vectorMode = 'builtin-bigram-tfidf';
     let queryVec = null;
-    const hasDense = allChunks.some((c) => c.embedding && c.embedding.byteLength > 0);
+    const hasDense = visibleChunks.some((c) => c.embedding && c.embedding.byteLength > 0);
+    const minDenseSim = strictMode ? 0.32 : 0.05;
+    const minSparseSim = strictMode ? 0.12 : 0.02;
 
     if (embedder && hasDense) {
       try {
@@ -457,25 +687,16 @@ export class HybridMemoryIndex {
     }
 
     if (queryVec) {
-      for (const c of allChunks) {
+      for (const c of visibleChunks) {
         const cv = bufferToFloat32(c.embedding);
         if (!cv) continue;
         const sim = cosineDense(queryVec, cv);
-        if (sim > 0.05) vecScores.set(c.id, sim);
+        if (sim >= minDenseSim) vecScores.set(c.id, sim);
       }
     } else {
-      // 零配置优雅降级：中文字符 Bigram + 单词 TF-IDF 余弦相似度
       const qTf = tokenizeSparse(q);
-      const docTfs = allChunks.map((c) => ({
-        id: c.id,
-        tf: tokenizeSparse(`${c.path} ${c.heading} ${c.content}`),
-      }));
-      const df = new Map();
-      for (const d of docTfs) {
-        for (const tok of d.tf.keys()) {
-          df.set(tok, (df.get(tok) || 0) + 1);
-        }
-      }
+      const cache = this._getSparseCache(allChunks);
+      const df = cache.df;
       const N = allChunks.length + 1;
       const idf = (tok) => Math.log(N / ((df.get(tok) || 0) + 1)) + 1;
 
@@ -489,10 +710,12 @@ export class HybridMemoryIndex {
       qNorm = Math.sqrt(qNorm);
 
       if (qNorm > 0) {
-        for (const d of docTfs) {
+        for (const c of visibleChunks) {
+          const tf = cache.docTfs.get(c.id);
+          if (!tf) continue;
           let dot = 0;
           let dNorm = 0;
-          for (const [tok, freq] of d.tf.entries()) {
+          for (const [tok, freq] of tf.entries()) {
             const w = (1 + Math.log(freq)) * idf(tok);
             dNorm += w * w;
             const qw = qWeights.get(tok);
@@ -500,7 +723,7 @@ export class HybridMemoryIndex {
           }
           if (dot > 0 && dNorm > 0) {
             const sim = dot / (qNorm * Math.sqrt(dNorm));
-            if (sim > 0.02) vecScores.set(d.id, sim);
+            if (sim >= minSparseSim) vecScores.set(c.id, sim);
           }
         }
       }
@@ -521,36 +744,40 @@ export class HybridMemoryIndex {
     }
 
     const { pprScores, pprPaths } = this._runPersonalizedPageRank(seedFileScores);
-    const pprRankedFiles = [...pprScores.entries()].sort((a, b) => b[1] - a[1]);
+    const pprRankedFiles = [...pprScores.entries()]
+      .filter(([p]) => !excluded || !excluded.has(p))
+      .sort((a, b) => b[1] - a[1]);
     const pprFileRankMap = new Map(pprRankedFiles.map(([p], idx) => [p, idx + 1]));
 
-    // 将文件级 PPR 映射回候选 chunk（确保一跳/两跳联想到的文件至少带出一个核心 chunk）
     const candidateIds = new Set([
       ...ftsRanked.slice(0, 20).map(([id]) => id),
       ...vecRanked.slice(0, 20).map(([id]) => id),
     ]);
     const chunksByPath = new Map();
-    for (const c of allChunks) {
+    for (const c of visibleChunks) {
       if (!chunksByPath.has(c.path)) chunksByPath.set(c.path, []);
       chunksByPath.get(c.path).push(c);
     }
-    for (const [p] of pprRankedFiles.slice(0, 10)) {
+    const isDirIndexPath = (p) => /(^|\/)MEMORY\.md$/i.test(String(p || ''));
+    const minPprFloor = strictMode ? 0.08 : 0;
+    for (const [p, pScore] of pprRankedFiles.slice(0, 10)) {
+      if (pScore < minPprFloor) continue;
+      // 目录索引 MEMORY.md 已常驻系统前缀目录树，不应借图谱度数挤占动态召回位
+      if (isDirIndexPath(p)) continue;
       const list = chunksByPath.get(p);
       if (list && list.length > 0) {
-        // 如果该文件已有直接命中的 chunk 就不重复塞首块，否则把首块作为图谱联想召回候选
+        // 超大汇总/时间轴枢纽文件（如 timeline/events.md）绝不盲塞首段标题，只有真实命中 FTS/向量才入选
+        if (list.length > 20 || /^timeline\/events\.md$/i.test(p)) continue;
         const already = list.some((c) => candidateIds.has(c.id));
         if (!already) candidateIds.add(list[0].id);
       }
     }
 
-    // ===== RRF 三路融合 + 时间衰减加权 =====
+    // ===== RRF 三路融合 + 杏仁核情绪显著性加权 + 时间衰减 =====
     const nowMs = Date.now();
-    const fused = [];
-    for (const id of candidateIds) {
-      const c = chunkMap.get(id);
-      if (!c) continue;
-      const rFts = ftsRankMap.get(id) || null;
-      const rVec = vecRankMap.get(id) || null;
+    const toResultItem = (c, overrides = {}) => {
+      const rFts = ftsRankMap.get(c.id) || null;
+      const rVec = vecRankMap.get(c.id) || null;
       const rPpr = pprFileRankMap.get(c.path) || null;
 
       const sFts = rFts ? wFts / (60 + rFts) : 0;
@@ -559,40 +786,143 @@ export class HybridMemoryIndex {
 
       const ageDays = Math.max(0, (nowMs - Date.parse(c.updated_at || nowMs)) / 86400000);
       const recencyBoost = 0.002 * Math.exp(-ageDays / 30);
+      const salience = c.salience || 'low';
+      const salienceBoost = salience === 'high' ? 0.004 : salience === 'medium' ? 0.0015 : 0;
+      const rrfScore = sFts + sVec + sPpr + recencyBoost + salienceBoost;
 
-      const rrfScore = sFts + sVec + sPpr + recencyBoost;
-      fused.push({
+      return {
         id: c.id,
         path: c.path,
         heading: c.heading,
+        anchor: c.anchor || '',
+        salience,
+        tone: c.tone || '',
+        sensitive: Boolean(c.sensitive),
+        docDescription: c.doc_description || '',
+        contentHash: c.content_hash,
         lineStart: c.line_start,
         lineEnd: c.line_end,
         snippet: c.content,
         tokens: estimateTokens(c.content),
         ftsRank: rFts,
-        ftsScore: Number((ftsScores.get(id) || 0).toFixed(4)),
+        ftsScore: Number((ftsScores.get(c.id) || 0).toFixed(4)),
         vecRank: rVec,
-        vecScore: Number((vecScores.get(id) || 0).toFixed(4)),
+        vecScore: Number((vecScores.get(c.id) || 0).toFixed(4)),
         pprRank: rPpr,
         pprScore: Number((pprScores.get(c.path) || 0).toFixed(4)),
         pprPath: pprPaths.get(c.path) || null,
         recencyBoost: Number(recencyBoost.toFixed(5)),
+        salienceBoost,
         rrfScore: Number(rrfScore.toFixed(6)),
         viaGraphAssociation: !rFts && !rVec && Boolean(rPpr),
-      });
+        linkedVia: null,
+        ...overrides,
+      };
+    };
+
+    const fused = [];
+    for (const id of candidateIds) {
+      const c = chunkMap.get(id);
+      if (!c) continue;
+      if (strictMode && isDirIndexPath(c.path)) continue;
+      const item = toResultItem(c);
+      // 严格模式下的敏感记忆语境克制：敏感记忆必须有直接强命中（不得靠弱图谱扩散意外翻出）
+      if (strictMode && item.sensitive && item.viaGraphAssociation) continue;
+      if (strictMode && item.sensitive && item.ftsScore < 0.5 && item.vecScore < 0.2) continue;
+      fused.push(item);
     }
 
     fused.sort((a, b) => b.rrfScore - a.rrfScore);
 
-    // 按 topK 与 tokenBudget 裁剪
+    // 相对悬崖截断（防长尾低质弱块混入）
+    const topScore = fused[0]?.rrfScore || 0;
+    const filtered = strictMode && topScore > 0
+      ? fused.filter((item, idx) => idx === 0 || item.rrfScore >= topScore * 0.55)
+      : fused;
+
+    // 按 topK、单文件限额（strictMode 下每文件最多 2 块）与 tokenBudget 裁剪
     const selected = [];
+    const selectedIds = new Set();
+    const countByFile = new Map();
     let usedTokens = 0;
-    for (const item of fused) {
+    for (const item of filtered) {
       if (selected.length >= topK) break;
+      if (strictMode && (countByFile.get(item.path) || 0) >= 2) continue;
       if (tokenBudget > 0 && selected.length > 0 && usedTokens + item.tokens > tokenBudget) continue;
       selected.push(item);
+      selectedIds.add(item.id);
+      countByFile.set(item.path, (countByFile.get(item.path) || 0) + 1);
       usedTokens += item.tokens;
     }
+
+    // ===== 强关联成对展开（Summary <-> Fact#anchor）=====
+    if (expandLinkedPairs && selected.length > 0) {
+      const findChunkByPathAnchor = (targetPath, targetAnchor, fallbackMention = '') => {
+        if (excluded && excluded.has(targetPath)) return null;
+        if (isDirIndexPath(targetPath)) return null;
+        const list = chunksByPath.get(targetPath) || [];
+        if (!list.length) return null;
+        if (targetAnchor) {
+          const exact = list.find((c) => c.anchor === targetAnchor);
+          if (exact) return exact;
+        }
+        if (fallbackMention) {
+          const mentioned = list.find((c) => String(c.content || '').includes(fallbackMention));
+          if (mentioned) return mentioned;
+        }
+        return list.length <= 12 ? list[0] : null;
+      };
+
+      const extras = [];
+      const selectFwd = this.db.prepare(
+        'SELECT target_path, target_anchor FROM memory_anchor_edges WHERE source_path = ? LIMIT 6'
+      );
+      const selectRev = this.db.prepare(
+        `SELECT source_path, source_anchor FROM memory_anchor_edges WHERE target_path = ? AND (target_anchor = ? OR target_anchor = '') LIMIT 12`
+      );
+
+      for (const item of selected.slice(0, 3)) {
+        // 1) 若命中总结层（非纯时间轴总览），沿正向锚点带出 1 条对应客观事实原貌
+        if (!/^timeline\/events\.md$/i.test(item.path)) {
+          const fwdEdges = selectFwd.all(item.path);
+          for (const e of fwdEdges) {
+            if (isDirIndexPath(e.target_path)) continue;
+            const partner = findChunkByPathAnchor(e.target_path, e.target_anchor);
+            if (!partner || selectedIds.has(partner.id)) continue;
+            if (strictMode && partner.sensitive) continue;
+            const pItem = toResultItem(partner, { linkedVia: 'summary->fact' });
+            if (tokenBudget <= 0 || usedTokens + pItem.tokens <= tokenBudget) {
+              extras.push(pItem);
+              selectedIds.add(partner.id);
+              usedTokens += pItem.tokens;
+              break;
+            }
+          }
+        }
+        // 2) 若命中带锚点的客观事实层，沿反向边带出 1 条真正的关系/主题总结（跳过目录索引与纯重复时间轴）
+        if (item.anchor) {
+          const revEdges = selectRev.all(item.path, item.anchor);
+          for (const e of revEdges) {
+            if (isDirIndexPath(e.source_path) || /^timeline\/events\.md$/i.test(e.source_path)) continue;
+            const partner = findChunkByPathAnchor(e.source_path, e.source_anchor, item.anchor);
+            if (!partner || selectedIds.has(partner.id)) continue;
+            if (strictMode && partner.sensitive) continue;
+            const pItem = toResultItem(partner, { linkedVia: 'fact->summary' });
+            if (tokenBudget <= 0 || usedTokens + pItem.tokens <= tokenBudget) {
+              extras.push(pItem);
+              selectedIds.add(partner.id);
+              usedTokens += pItem.tokens;
+              break;
+            }
+          }
+        }
+      }
+      if (extras.length > 0) {
+        selected.push(...extras);
+      }
+    }
+
+    if (generation !== (this._importGeneration || 0)) return this.search(query, { topK, tokenBudget, embedder, weights, excludePaths, strictMode, expandLinkedPairs });
 
     return {
       query: q,

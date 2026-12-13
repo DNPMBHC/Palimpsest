@@ -1,17 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { palimpsestRpc } from './rpc.js';
+import { createImportJobPoller } from './import-job-poller.mjs';
+import ImportAnalysisPreview from './ImportAnalysisPreview.jsx';
+import ImportHistoryPanel from './ImportHistoryPanel.jsx';
+import { useAsyncSafe } from './useAsyncSafe.js';
+import { requestRpc } from './rpc.js';
+import { palimpsestRpc, palimpsestUpload } from './rpc.js';
 import { getActiveCenterBodyId, getBodiesSnapshot, refreshBodies } from './store.js';
-
-function arrayBufferToBase64(buffer) {
-  const bytes = new Uint8Array(buffer);
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
 
 function formatDateShort(iso) {
   if (!iso) return '未知时间';
@@ -21,162 +16,383 @@ function formatDateShort(iso) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+function formatArchiveLabel(fmt) {
+  if (fmt === 'deepseek-v3-zip') return 'DeepSeek 官方导出 v3';
+  if (fmt === 'archive-zip') return 'ZIP 导出包';
+  if (fmt === 'json') return 'JSON 导出';
+  if (fmt === 'text') return '文本聊天记录';
+  return '';
+}
+
 export default function ImportWizardModal({ initialBodyId = '', onClose, onCompleted }) {
   const [step, setStep] = useState(1); // 1: 选择来源 | 2: 挑选对话 | 3: 导入与提取
   const [bodies, setBodies] = useState(() => getBodiesSnapshot().bodies || []);
   const [targetBodyId, setTargetBodyId] = useState(() => initialBodyId || getActiveCenterBodyId());
   const [workspaces, setWorkspaces] = useState([]);
+  const [defaultImportDir, setDefaultImportDir] = useState('~/Palimpsest-Imports');
+  const [defaultArchiveDir, setDefaultArchiveDir] = useState('~/Palimpsest-Imports/memory-archive');
+  const [archiveDir, setArchiveDir] = useState('~/Palimpsest-Imports/memory-archive');
+  const [archiveInspect, setArchiveInspect] = useState(null);
+  const [archiveMode, setArchiveMode] = useState(false);
+  const [canPickDirectory, setCanPickDirectory] = useState(false);
+  const [pickingDir, setPickingDir] = useState(false);
+  const [workspaceMode, setWorkspaceMode] = useState('existing'); // existing | custom
   const [workspaceCwd, setWorkspaceCwd] = useState('');
+  const [customWorkspaceDir, setCustomWorkspaceDir] = useState('');
+  const [dragActive, setDragActive] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [pausing, setPausing] = useState(false);
+  const backdropMouseDownRef = useRef(false);
+  const previewReqIdRef = useRef(0);
+  const onCloseRef = useRef(onClose);
+  const onCompletedRef = useRef(onCompleted);
+  onCloseRef.current = onClose;
+  onCompletedRef.current = onCompleted;
 
   // 步骤 1：解析结果
   const [batchId, setBatchId] = useState('');
   const [uploadName, setUploadName] = useState('');
+  const [archiveFormat, setArchiveFormat] = useState('');
+  const [localPath, setLocalPath] = useState('');
   const [conversations, setConversations] = useState([]);
   const [parsing, setParsing] = useState(false);
 
   // 步骤 2：筛选、勾选与预览
   const [search, setSearch] = useState('');
   const [hideImported, setHideImported] = useState(false);
+  const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [sortBy, setSortBy] = useState('default'); // default | recent | messages
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [previewId, setPreviewId] = useState('');
   const [previewData, setPreviewData] = useState(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
-  // 步骤 3：双目标配置（提取到记忆 AI + 同步导入为左侧历史对话）
-  const [extractToMemory, setExtractToMemory] = useState(true);
-  const [saveToDshSessions, setSaveToDshSessions] = useState(false);
+  // 步骤 3：逐条会话独立方案（提取记忆 / 导入左侧对话 / 独立于记忆体）
+  const [sessionPlans, setSessionPlans] = useState({}); // id -> { extractMemory, saveToDsh, bindToBody }
   const [modelsInfo, setModelsInfo] = useState({ available: true, options: [], defaultSelection: null });
   const [selectedModelKey, setSelectedModelKey] = useState('__default__');
   const [job, setJob] = useState(null);
   const [error, setError] = useState('');
+  const [connectionError, setConnectionError] = useState('');
+  const [showAnalysisPreview, setShowAnalysisPreview] = useState(true);
+  const [recentAnalyses, setRecentAnalyses] = useState([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const [openingAnalysis, setOpeningAnalysis] = useState('');
+  const [recoveredAnalysisId, setRecoveredAnalysisId] = useState('');
+  const pollerRef = useRef(null);
+  const runAsyncSafe = useAsyncSafe();
+  const previousJobStatusRef = useRef('');
+  const resumeJobIdRef = useRef('');
+  const [closePrompt, setClosePrompt] = useState('');
+
+  const requestClose = useCallback(() => {
+    if (job?.status === 'running' || job?.status === 'paused') {
+      setClosePrompt(job.status === 'paused' ? '任务已暂停。关闭窗口后仍可从最近分析继续处理。' : '任务会在后台继续运行。');
+      return;
+    }
+    if (parsing || pickingDir || submitting) {
+      setClosePrompt(parsing ? '正在读取来源。关闭窗口会停止本次读取。' : '当前操作仍在进行，关闭窗口会中止未完成的请求。');
+      return;
+    }
+    onCloseRef.current?.();
+  }, [job?.status, parsing, pickingDir, submitting]);
+
+  const loadRecentAnalyses = () => runAsyncSafe('history', async ({ signal, isCurrent }) => {
+    setHistoryLoading(true); setHistoryError('');
+    try {
+      const result = await requestRpc('import:listAnalyses', {}, { signal, timeoutMs: 20000 });
+      if (isCurrent()) setRecentAnalyses(result.analyses || []);
+    } catch (err) { if (isCurrent()) setHistoryError(err.message || '读取最近分析失败'); }
+    finally { if (isCurrent()) setHistoryLoading(false); }
+  });
+  useEffect(() => { loadRecentAnalyses(); }, []);
+
+  useEffect(() => { setError(''); }, [step]);
+
+  const openRecentAnalysis = (record) => runAsyncSafe(`history-open:${record.id}`, async ({ signal, isCurrent }) => {
+    if (openingAnalysis || submitting) return;
+    setOpeningAnalysis(record.id); setError(''); setConnectionError('');
+    try {
+      const restored = await requestRpc('import:openAnalysis', { analysisId: record.id }, { signal, timeoutMs: 20000 });
+      if (!isCurrent()) return;
+      if (restored.bodyId) setTargetBodyId(restored.bodyId);
+      if (restored.archiveDir) setArchiveDir(restored.archiveDir);
+      setSelectedModelKey(restored.modelOverride?.provider && restored.modelOverride?.model
+        ? `${restored.modelOverride.provider}::${restored.modelOverride.model}` : '__default__');
+      setRecoveredAnalysisId(record.id); setArchiveMode(true); setJob(restored); setShowAnalysisPreview(true); setStep(3);
+      if (restored.status === 'done') onCompletedRef.current?.(restored.result);
+    } catch (err) { if (isCurrent()) setError(err.message || '打开分析记录失败'); }
+    finally { if (isCurrent()) setOpeningAnalysis(''); }
+  });
+
+  const deleteRecentAnalyses = (analysisIds, { purge = false, force = false } = {}) => runAsyncSafe('history-delete', async ({ signal, isCurrent }) => {
+    if (!analysisIds.length || openingAnalysis || submitting) return;
+    setOpeningAnalysis(analysisIds[0]);
+    setHistoryError('');
+    try {
+      await requestRpc('import:deleteAnalysis', { analysisIds, purge, force }, { signal, timeoutMs: 30000 });
+      if (!isCurrent()) return;
+      setRecentAnalyses((items) => items.filter((item) => !analysisIds.includes(item.id)));
+      if (analysisIds.includes(recoveredAnalysisId)) {
+        resumeJobIdRef.current = '';
+        setRecoveredAnalysisId('');
+        setArchiveMode(false);
+        setJob(null);
+        setStep(1);
+      }
+      loadRecentAnalyses();
+    } catch (err) {
+      if (isCurrent()) setHistoryError(err?.message || '删除分析记录失败');
+    } finally {
+      if (isCurrent()) setOpeningAnalysis('');
+    }
+  });
 
   useEffect(() => {
-    refreshBodies()
-      .then((snap) => {
+    runAsyncSafe('initial-load', async ({ signal, isCurrent }) => {
+      const [bodyResult, modelResult, workspaceResult] = await Promise.allSettled([
+        refreshBodies({ signal }),
+        palimpsestRpc('curator:listModels', {}, { signal }),
+        palimpsestRpc('import:listWorkspaces', {}, { signal }),
+      ]);
+      if (!isCurrent()) return;
+      if (bodyResult.status === 'fulfilled') {
+        const snap = bodyResult.value;
         const list = snap.bodies || [];
         setBodies(list);
-        if (list.length === 0) {
-          setExtractToMemory(false);
-          setSaveToDshSessions(true);
-        } else if (!targetBodyId || !list.some((b) => b.id === targetBodyId)) {
+        if (list.length > 0 && (!targetBodyId || !list.some((b) => b.id === targetBodyId))) {
           setTargetBodyId(snap.defaultBodyId || list[0].id);
         }
-      })
-      .catch(() => {});
-    palimpsestRpc('curator:listModels').then(setModelsInfo).catch(() => {});
-    palimpsestRpc('import:listWorkspaces')
-      .then((res) => {
+      }
+      if (modelResult.status === 'fulfilled') setModelsInfo(modelResult.value);
+      if (workspaceResult.status === 'fulfilled') {
+        const res = workspaceResult.value;
         const ws = res?.workspaces || [];
+        const fallbackDir = res?.defaultImportDir || '~/Palimpsest-Imports';
+        const fallbackArch = res?.defaultArchiveDir || `${fallbackDir}/memory-archive`;
         setWorkspaces(ws);
-        if (ws[0]?.path) setWorkspaceCwd(ws[0].path);
-      })
-      .catch(() => {});
+        setDefaultImportDir(fallbackDir);
+        setDefaultArchiveDir(fallbackArch);
+        setArchiveDir(fallbackArch);
+        setCustomWorkspaceDir(fallbackDir);
+        setCanPickDirectory(Boolean(res?.canPickDirectory));
+        if (fallbackArch) {
+          const info = await palimpsestRpc('import:inspectArchive', { archiveDir: fallbackArch }, { signal }).catch(() => null);
+          if (isCurrent() && info?.exists && info?.completedSegments > 0) setArchiveInspect(info);
+        }
+        const firstValid = ws.find((w) => w.exists !== false) || ws[0];
+        if (firstValid?.path) {
+          setWorkspaceMode('existing');
+          setWorkspaceCwd(firstValid.path);
+        } else {
+          setWorkspaceMode('custom');
+          setWorkspaceCwd(fallbackDir);
+        }
+      } else {
+        setWorkspaceMode('custom');
+        setWorkspaceCwd('~/Palimpsest-Imports');
+        setCustomWorkspaceDir('~/Palimpsest-Imports');
+      }
+    });
   }, []);
 
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Escape' && job?.status !== 'running') onClose?.();
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      requestClose();
     };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [job, onClose]);
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, [requestClose]);
 
+  const jobId = job?.id || '';
+  const jobStatus = job?.status || '';
+  useEffect(() => { if (jobId) resumeJobIdRef.current = jobId; }, [jobId]);
   useEffect(() => {
-    if (!job || job.status !== 'running') return undefined;
-    const timer = setInterval(async () => {
-      try {
-        const latest = await palimpsestRpc('import:getJob', { jobId: job.id });
+    if (!jobId || !['running', 'paused'].includes(jobStatus)) return undefined;
+    const poller = createImportJobPoller({
+      jobId,
+      request: (id, signal) => palimpsestRpc('import:getJob', { jobId: id }, { signal, timeoutMs: 15000 }),
+      onUpdate: (latest) => {
+        const previousStatus = previousJobStatusRef.current;
+        previousJobStatusRef.current = latest.status;
         setJob(latest);
-        if (latest.status === 'done') {
-          onCompleted?.(latest.result);
-        }
-      } catch (err) {
-        setError(err.message);
-      }
-    }, 800);
-    return () => clearInterval(timer);
-  }, [job, onCompleted]);
+        if (latest.status !== 'running' || !latest.pauseRequested) setPausing(false);
+        if (!['running', 'paused'].includes(latest.status)) setCancelling(false);
+        if (latest.status === 'done') onCompletedRef.current?.(latest.result);
+        if (['done', 'error', 'cancelled'].includes(latest.status) && ['running', 'paused'].includes(previousStatus)) loadRecentAnalyses();
+      },
+      onConnectionChange: ({ connected, error }) => setConnectionError(connected ? '' : error?.message || '连接暂时中断'),
+      onMissing: () => {
+        setConnectionError('');
+        setError('后台任务已重启，已存档的分析成果仍保留；可继续处理或重新读取存档。');
+        setJob((previous) => previous ? { ...previous, status: 'error', error: '后台任务已重启' } : previous);
+        setCancelling(false); setPausing(false);
+      },
+    });
+    pollerRef.current = poller;
+    return () => { poller.stop(); if (pollerRef.current === poller) pollerRef.current = null; };
+  }, [jobId, jobStatus]);
 
-  const loadDshSessions = async () => {
+  const loadDshSessions = () => runAsyncSafe('parse', async ({ signal, isCurrent }) => {
+    if (parsing) return;
     setError('');
     setParsing(true);
     try {
-      const res = await palimpsestRpc('import:listDshSessions', { bodyId: targetBodyId || undefined });
+      const res = await palimpsestRpc('import:listDshSessions', { bodyId: targetBodyId || undefined }, { signal });
+      if (!isCurrent()) return;
       const list = res.sessions || [];
       if (list.length === 0) {
         setError('当前软件里还没有可读取的历史对话，可以直接上传聊天记录压缩包。');
         return;
       }
       setBatchId('');
+      setArchiveMode(false);
+      setRecoveredAnalysisId(''); resumeJobIdRef.current = ''; setJob(null);
       setUploadName('本机已有历史对话');
       setConversations(list);
       setSelectedIds(new Set());
+      setSessionPlans({});
       setPreviewId('');
       setPreviewData(null);
-      setSaveToDshSessions(false);
       setStep(2);
     } catch (err) {
-      setError(err.message);
+      if (isCurrent()) setError(err.message);
     } finally {
-      setParsing(false);
+      if (isCurrent()) setParsing(false);
     }
+  });
+
+  const applyParsedBatch = (res) => {
+    resumeJobIdRef.current = '';
+    setArchiveMode(false);
+    setRecoveredAnalysisId('');
+    setBatchId(res.batchId);
+    setUploadName(res.filename);
+    setArchiveFormat(res.format || '');
+    setConversations(res.conversations || []);
+    setSelectedIds(new Set());
+    setSessionPlans({});
+    setSearch('');
+    setHideImported(false);
+    setJob(null);
+    setPreviewId('');
+    setPreviewData(null);
+    setPinnedOnly(false);
+    setSortBy('default');
+    setStep(2);
   };
 
-  const handleFilePick = async (file) => {
+  const handleFilePick = (file) => runAsyncSafe('parse', async ({ signal, isCurrent }) => {
+    if (parsing) return;
     if (!file) return;
+    if (file.size > 1024 * 1024 * 1024) {
+      setError('所选文件超过 1GB 上限，请检查文件后重试');
+      return;
+    }
     setError('');
     setParsing(true);
     try {
-      const buf = await file.arrayBuffer();
-      const base64 = arrayBufferToBase64(buf);
-      const res = await palimpsestRpc('import:parseUpload', {
-        bodyId: targetBodyId || undefined,
-        filename: file.name,
-        base64,
-      });
-      setBatchId(res.batchId);
-      setUploadName(res.filename);
-      setConversations(res.conversations || []);
-      setSelectedIds(new Set());
-      setPreviewId('');
-      setPreviewData(null);
-      setStep(2);
+      const res = await palimpsestUpload(file, { bodyId: targetBodyId || '', signal });
+      if (!isCurrent()) return;
+      applyParsedBatch(res);
     } catch (err) {
-      setError(err.message);
+      if (isCurrent()) setError(err.message);
     } finally {
-      setParsing(false);
+      if (isCurrent()) setParsing(false);
     }
-  };
+  });
 
-  const openPreview = async (conv) => {
+  const handleLocalPathOpen = () => runAsyncSafe('parse', async ({ signal, isCurrent }) => {
+    if (parsing) return;
+    const trimmed = localPath.trim();
+    if (!trimmed) return;
+    setError('');
+    setParsing(true);
+    try {
+      const res = await palimpsestRpc('import:parseLocalPath', {
+        bodyId: targetBodyId || undefined,
+        filePath: trimmed,
+      }, { signal });
+      if (!isCurrent()) return;
+      applyParsedBatch(res);
+    } catch (err) {
+      if (isCurrent()) setError(err.message);
+    } finally {
+      if (isCurrent()) setParsing(false);
+    }
+  });
+
+  const openPreview = (conv) => {
+    const reqId = ++previewReqIdRef.current;
     setPreviewId(conv.id);
     setPreviewLoading(true);
     setPreviewData(null);
+    setError('');
+    return runAsyncSafe(`preview:${reqId}`, async ({ signal, isCurrent }) => {
     try {
       const data = await palimpsestRpc('import:previewConversation', {
         batchId: batchId || undefined,
         conversationId: batchId ? conv.id : undefined,
         sessionId: batchId ? undefined : conv.id,
-      });
+      }, { signal });
+      if (!isCurrent() || reqId !== previewReqIdRef.current) return;
       setPreviewData(data);
+      // 懒加载条目预览后回填精确字符数与分段数
+      if (data && conv.lazy) {
+        setConversations((prev) =>
+          prev.map((item) =>
+            item.id === conv.id
+              ? {
+                  ...item,
+                  title: data.title || item.title,
+                  messageCount: data.messageCount ?? item.messageCount,
+                  totalChars: data.totalChars ?? item.totalChars,
+                  estimatedChunks: data.estimatedChunks ?? item.estimatedChunks,
+                  attachmentCount: data.attachmentCount ?? item.attachmentCount,
+                  isLong: data.isLong ?? item.isLong,
+                  preview: data.preview || item.preview,
+                  lazy: false,
+                }
+              : item
+          )
+        );
+      }
     } catch (err) {
+      if (!isCurrent() || reqId !== previewReqIdRef.current) return;
       setError(err.message);
     } finally {
-      setPreviewLoading(false);
+      if (isCurrent() && reqId === previewReqIdRef.current) {
+        setPreviewLoading(false);
+      }
     }
+    });
   };
+
+  const hasPinned = useMemo(() => conversations.some((c) => c.pinned), [conversations]);
 
   const filteredConversations = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return conversations.filter((c) => {
+    const list = conversations.filter((c) => {
       if (hideImported && c.alreadyImported) return false;
+      if (pinnedOnly && !c.pinned) return false;
       if (!q) return true;
       return (
         String(c.title || '').toLowerCase().includes(q) ||
         String(c.preview || '').toLowerCase().includes(q)
       );
     });
-  }, [conversations, search, hideImported]);
+    if (sortBy === 'recent') {
+      return [...list].sort((a, b) => String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt)));
+    }
+    if (sortBy === 'messages') {
+      return [...list].sort((a, b) => (b.messageCount || 0) - (a.messageCount || 0));
+    }
+    return list;
+  }, [conversations, search, hideImported, pinnedOnly, sortBy]);
 
   const toggleSelect = (id) => {
     setSelectedIds((prev) => {
@@ -192,57 +408,367 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
     [conversations, selectedIds]
   );
 
+  const effectiveWorkspaceCwd =
+    workspaceMode === 'custom'
+      ? (customWorkspaceDir.trim() || defaultImportDir)
+      : (workspaceCwd || workspaces[0]?.path || defaultImportDir);
+
+  const defaultPlanFor = (hasArchive) => ({
+    extractMemory: bodies.length > 0,
+    saveToDsh: Boolean(hasArchive),
+    bindToBody: bodies.length > 0,
+  });
+
+  const getPlanFor = (id) => sessionPlans[id] || defaultPlanFor(Boolean(batchId));
+
+  const updatePlan = (id, patch) => {
+    setSessionPlans((prev) => {
+      const cur = prev[id] || defaultPlanFor(Boolean(batchId));
+      return { ...prev, [id]: { ...cur, ...patch } };
+    });
+  };
+
+  const applyBulkPlan = (patchOrFn) => {
+    setSessionPlans((prev) => {
+      const next = { ...prev };
+      for (const c of selectedList) {
+        const cur = next[c.id] || defaultPlanFor(Boolean(batchId));
+        next[c.id] = typeof patchOrFn === 'function' ? { ...cur, ...patchOrFn(cur) } : { ...cur, ...patchOrFn };
+      }
+      return next;
+    });
+  };
+
+  const planStats = useMemo(() => {
+    let extractCount = 0;
+    let extractSegments = 0;
+    let hasKnownExtractSegments = false;
+    let saveDshCount = 0;
+    let statelessCount = 0;
+    let bindBodyCount = 0;
+    for (const c of selectedList) {
+      const p = sessionPlans[c.id] || defaultPlanFor(Boolean(batchId));
+      if (p.extractMemory && !c.archived && bodies.length > 0) {
+        extractCount += 1;
+        if (Number(c.estimatedChunks) > 0) {
+          extractSegments += Number(c.estimatedChunks);
+          hasKnownExtractSegments = true;
+        }
+      }
+      if (batchId && p.saveToDsh) {
+        saveDshCount += 1;
+        if (p.bindToBody && bodies.length > 0) bindBodyCount += 1;
+        else statelessCount += 1;
+      }
+    }
+    return { extractCount, extractSegments, hasKnownExtractSegments, saveDshCount, statelessCount, bindBodyCount };
+  }, [selectedList, sessionPlans, batchId, bodies.length]);
+
   const totalEstimatedSegments = useMemo(
-    () => selectedList.reduce((acc, c) => acc + (c.estimatedChunks || 1), 0),
+    () => selectedList.reduce((acc, c) => acc + (Number(c.estimatedChunks) > 0 ? Number(c.estimatedChunks) : 0), 0),
     [selectedList]
   );
 
-  const startExtract = async () => {
+  const removeFromSelected = (id) => {
+    if (job?.status === 'running' || submitting) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      next.delete(id);
+      if (next.size === 0) setStep(2);
+      return next;
+    });
+  };
+
+  const isJobActive = job?.status === 'running' || job?.status === 'paused';
+
+  const resolveModelOverride = () => {
+    if (selectedModelKey === '__default__') return null;
+    const [provider, model] = selectedModelKey.split('::');
+    return provider && model ? { provider, model } : null;
+  };
+
+  const startExtract = (resumeAfterCancel = false) => runAsyncSafe('job-start', async ({ signal, isCurrent }) => {
+    if (submitting || (isJobActive && !resumeAfterCancel)) return;
     setError('');
-    let modelOverride = null;
-    if (selectedModelKey !== '__default__') {
-      const [provider, model] = selectedModelKey.split('::');
-      if (provider && model) modelOverride = { provider, model };
-    }
+    setSubmitting(true);
+    setCancelling(false);
+    setPausing(false);
+    const modelOverride = resolveModelOverride();
+    const plansPayload = selectedList.map((c) => {
+      const p = getPlanFor(c.id);
+      return {
+        id: c.id,
+        extractMemory: Boolean(p.extractMemory && bodies.length > 0),
+        saveToDsh: Boolean(batchId && p.saveToDsh),
+        bindToBody: Boolean(p.bindToBody && bodies.length > 0),
+      };
+    });
     try {
       const started = await palimpsestRpc('import:startExtract', {
         bodyId: targetBodyId || undefined,
+        resumeJobId: job?.id || resumeJobIdRef.current || undefined,
         batchId: batchId || undefined,
         conversationIds: batchId ? [...selectedIds] : undefined,
         dshSessionIds: batchId ? undefined : [...selectedIds],
-        extractToMemory,
-        saveToDshSessions: Boolean(batchId && saveToDshSessions),
-        workspaceCwd: workspaceCwd || undefined,
+        sessionPlans: plansPayload,
+        extractToMemory: planStats.extractCount > 0,
+        saveToDshSessions: planStats.saveDshCount > 0,
+        workspaceCwd: effectiveWorkspaceCwd || undefined,
+        archiveDir: archiveDir.trim() || defaultArchiveDir,
         modelOverride,
-      });
+      }, { signal });
+      if (!isCurrent()) return;
+      setConnectionError('');
       setJob(started);
+      if (started.status === 'done') {
+        onCompletedRef.current?.(started.result);
+        loadRecentAnalyses();
+      }
     } catch (err) {
-      setError(err.message);
+      if (isCurrent()) setError(err.message);
+    } finally {
+      if (isCurrent()) setSubmitting(false);
     }
-  };
+  });
 
-  const pct = job && job.total > 0 ? Math.min(100, Math.round((job.current / job.total) * 100)) : 0;
+  const pauseExtract = () => runAsyncSafe('job-pause', async ({ signal, isCurrent }) => {
+    if (!job?.id || job.status !== 'running' || pausing || job.pauseRequested) return;
+    setPausing(true);
+    try {
+      const latest = await palimpsestRpc('import:pauseJob', { jobId: job.id }, { signal });
+      if (!isCurrent()) return;
+      setJob(latest);
+      if (['done', 'error', 'cancelled'].includes(latest.status)) loadRecentAnalyses();
+    } catch (err) {
+      if (isCurrent()) { setError(err?.message || '暂停任务失败'); setPausing(false); }
+    }
+  });
+
+  const resumeExtract = () => runAsyncSafe('job-resume', async ({ signal, isCurrent }) => {
+    if (!job?.id || job.status !== 'paused' || pausing) return;
+    setPausing(true);
+    try {
+      const latest = await palimpsestRpc('import:resumeJob', { jobId: job.id }, { signal });
+      if (!isCurrent()) return;
+      setJob(latest);
+    } catch (err) {
+      if (!isCurrent()) return;
+      setError(err?.message || '恢复任务失败');
+      if (err?.code === 'IMPORT_JOB_LOST' || err?.code === 'IMPORT_JOB_NOT_FOUND') {
+        setJob((previous) => previous ? { ...previous, status: 'error', error: err.message } : previous);
+      }
+    } finally {
+      if (isCurrent()) setPausing(false);
+    }
+  });
+
+  const cancelExtract = () => runAsyncSafe('job-cancel', async ({ signal, isCurrent }) => {
+    if (!job?.id || !isJobActive || cancelling) return;
+    setCancelling(true);
+    try {
+      const latest = await palimpsestRpc('import:cancelJob', { jobId: job.id }, { signal });
+      if (!isCurrent()) return;
+      setJob(latest);
+      if (['done', 'error', 'cancelled'].includes(latest.status)) loadRecentAnalyses();
+    } catch (err) {
+      if (isCurrent()) { setError(err?.message || '取消任务失败'); setCancelling(false); }
+    }
+  });
+
+  const retryStalledStep = () => runAsyncSafe('job-retry-stalled', async ({ signal, isCurrent }) => {
+    if (!job?.id || !job.stalled || cancelling || submitting) return;
+    setCancelling(true);
+    setError('');
+    try {
+      const cancelled = await palimpsestRpc('import:cancelJob', { jobId: job.id }, { signal });
+      if (!isCurrent()) return;
+      setJob(cancelled);
+      setCancelling(false);
+      if (recoveredAnalysisId) {
+        setSubmitting(true);
+        const restarted = await palimpsestRpc('import:continueAnalysis', {
+          analysisId: recoveredAnalysisId,
+          bodyId: targetBodyId || undefined,
+          modelOverride: resolveModelOverride(),
+        }, { signal });
+        if (!isCurrent()) return;
+        setJob(restarted);
+        if (restarted.status === 'done') loadRecentAnalyses();
+      } else if (archiveMode) {
+        setSubmitting(true);
+        const restarted = await palimpsestRpc('import:commitArchive', {
+          bodyId: targetBodyId || undefined,
+          archiveDir: job.archiveDir || archiveDir || defaultArchiveDir,
+          resumeJobId: job.id,
+          modelOverride: resolveModelOverride(),
+        }, { signal });
+        if (!isCurrent()) return;
+        setJob(restarted);
+        if (restarted.status === 'done') loadRecentAnalyses();
+      } else {
+        return await startExtract(true);
+      }
+    } catch (err) {
+      if (isCurrent()) setError(err?.message || '重试当前步骤失败');
+    } finally {
+      if (isCurrent()) { setCancelling(false); setSubmitting(false); }
+    }
+  });
+
+  const handleInspectArchive = (dirOverride = '') => runAsyncSafe('archive-inspect', async ({ signal, isCurrent }) => {
+    const dir = String(dirOverride || archiveDir || defaultArchiveDir).trim();
+    if (!dir) return;
+    setError('');
+    try {
+      const info = await palimpsestRpc('import:inspectArchive', { archiveDir: dir }, { signal });
+      if (!isCurrent()) return;
+      setArchiveInspect(info);
+      if (!info?.exists || !info?.completedSegments) {
+        setError('该文件夹中尚未找到已存档的分段分析数据（segments/seg-*.json）');
+      }
+    } catch (err) {
+      if (isCurrent()) setError(err?.message || '扫描存档目录失败');
+    }
+  });
+
+  const continueRecoveredAnalysis = () => runAsyncSafe('analysis-continue', async ({ signal, isCurrent }) => {
+    if (!recoveredAnalysisId || submitting || isJobActive) return;
+    setSubmitting(true); setError(''); setConnectionError('');
+    try {
+      const started = await requestRpc('import:continueAnalysis', { analysisId: recoveredAnalysisId,
+        bodyId: targetBodyId || undefined, modelOverride: resolveModelOverride() }, { signal });
+      if (!isCurrent()) return;
+      setJob(started);
+      if (started.status === 'done') { onCompletedRef.current?.(started.result); loadRecentAnalyses(); }
+    } catch (err) { if (isCurrent()) setError(err.message || '恢复分析失败'); }
+    finally { if (isCurrent()) setSubmitting(false); }
+  });
+
+  const handleCommitArchive = (dirOverride = '') => runAsyncSafe('archive-commit', async ({ signal, isCurrent }) => {
+    if (recoveredAnalysisId && archiveMode) return continueRecoveredAnalysis();
+    const dir = String(dirOverride || job?.archiveDir || archiveDir || defaultArchiveDir).trim();
+    if (!dir || submitting) return;
+    setError('');
+    setSubmitting(true);
+    try {
+      // 若当前有暂停中的任务，先安全取消再直接归并已存档分段
+      if (job?.id && job.status === 'paused') {
+        await palimpsestRpc('import:cancelJob', { jobId: job.id }, { signal }).catch(() => {});
+        if (!isCurrent()) return;
+      }
+      setArchiveMode(true);
+      setStep(3);
+      const started = await palimpsestRpc('import:commitArchive', {
+        bodyId: targetBodyId || undefined,
+        archiveDir: dir,
+        resumeJobId: archiveMode ? job?.id || undefined : undefined,
+        modelOverride: resolveModelOverride(),
+      }, { signal });
+      if (!isCurrent()) return;
+      setConnectionError('');
+      setJob(started);
+      if (started.status === 'done') {
+        onCompletedRef.current?.(started.result);
+        loadRecentAnalyses();
+      }
+    } catch (err) {
+      if (isCurrent()) setError(err?.message || '从存档导入记忆失败');
+    } finally {
+      if (isCurrent()) setSubmitting(false);
+    }
+  });
+
+  const handlePickArchiveDirectory = (autoInspect = false) => runAsyncSafe('directory-pick-archive', async ({ signal, isCurrent }) => {
+    if (pickingDir || isJobActive) return;
+    setError('');
+    setPickingDir(true);
+    try {
+      const res = await palimpsestRpc('import:pickDirectory', {
+        prompt: '选择记忆分析实时存档文件夹',
+      }, { signal });
+      if (!isCurrent()) return;
+      if (res?.path) {
+        const picked = String(res.path);
+        setArchiveDir(picked);
+        if (autoInspect) {
+          await handleInspectArchive(picked);
+        }
+      }
+    } catch (err) {
+      if (isCurrent()) setError(err?.message || '无法打开系统文件夹选择窗口，请直接输入文件夹路径');
+    } finally {
+      if (isCurrent()) setPickingDir(false);
+    }
+  });
+
+  const handlePickDirectory = () => runAsyncSafe('directory-pick-workspace', async ({ signal, isCurrent }) => {
+    if (pickingDir || isJobActive) return;
+    setError('');
+    setPickingDir(true);
+    try {
+      const res = await palimpsestRpc('import:pickDirectory', {
+        prompt: '选择导入对话的目标文件夹',
+      }, { signal });
+      if (!isCurrent()) return;
+      if (res?.path) {
+        const picked = String(res.path);
+        const matched = workspaces.find((w) => w.path === picked);
+        if (matched) {
+          setWorkspaceMode('existing');
+          setWorkspaceCwd(matched.path);
+        } else {
+          setWorkspaceMode('custom');
+          setCustomWorkspaceDir(picked);
+        }
+      }
+    } catch (err) {
+      if (isCurrent()) setError(err?.message || '无法打开系统文件夹选择窗口，请直接输入文件夹路径');
+    } finally {
+      if (isCurrent()) setPickingDir(false);
+    }
+  });
+
+  const pct = job && Number.isFinite(job.current) && job.total > 0 ? Math.max(0, Math.min(job.status === 'done' ? 100 : 99, Math.round((job.current / job.total) * 100))) : 0;
 
   if (typeof document === 'undefined') return null;
 
   return createPortal(
-    <div className="plm-modal-backdrop" onClick={() => job?.status !== 'running' && onClose?.()}>
-      <div className="plm-modal plm-modal-wide" onClick={(e) => e.stopPropagation()}>
+    <div
+      className="plm-modal-backdrop"
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        const allowBackdropClose = step === 1;
+        if (allowBackdropClose && backdropMouseDownRef.current && e.target === e.currentTarget) {
+          requestClose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
+    >
+        <div
+        className={`plm-modal plm-modal-wide plm-imp ${step === 3 && job && showAnalysisPreview ? 'plm-modal-analysis' : ''}`}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="plm-import-modal-title"
+        onMouseDown={(e) => e.stopPropagation()}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="plm-modal-head">
           <div className="plm-modal-head-row">
-            <span className="plm-modal-title">导入聊天记录</span>
-            <button className="plm-btn plm-btn-sm" disabled={job?.status === 'running'} onClick={onClose}>
+            <span className="plm-modal-title" id="plm-import-modal-title">导入聊天记录</span>
+            <button className="plm-btn plm-btn-sm" onClick={requestClose}>
               关闭
             </button>
           </div>
-          <div className="plm-steps" style={{ paddingBottom: 14, borderBottom: '1px solid var(--plm-hairline)' }}>
+          <div className="plm-steps">
             {[
               [1, '选择来源'],
               [2, '挑选对话'],
-              [3, '导入与提取'],
+              [3, '分析与导入'],
             ].map(([n, label]) => (
               <span key={n} className={`plm-step-item ${step === n ? 'active' : step > n ? 'done' : ''}`}>
-                <span className="plm-step-num">{step > n ? '✓' : n}</span>
+                <span className="plm-step-num">{String(n).padStart(2, '0')}</span>
                 <span>{label}</span>
               </span>
             ))}
@@ -250,32 +776,90 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
         </div>
 
         <div className="plm-modal-body" style={{ minHeight: 420 }}>
+          {closePrompt && <div className="plm-imp-close-prompt" role="alertdialog" aria-live="polite">
+            <span>{closePrompt}</span>
+            <div><button type="button" className="plm-btn plm-btn-sm" onClick={() => setClosePrompt('')}>继续留在窗口</button>
+              <button type="button" className="plm-btn plm-btn-sm plm-btn-primary" onClick={() => { setClosePrompt(''); onCloseRef.current?.(); }}>关闭窗口</button></div>
+          </div>}
           {error && (
-            <div className="plm-danger-box" style={{ padding: '10px 14px', color: 'var(--plm-danger)', fontSize: 12.8 }}>
+            <div className="plm-danger-box plm-imp-error" role="alert">
               {error}
+              <button type="button" aria-label="关闭错误提示" onClick={() => setError('')}>关闭</button>
             </div>
           )}
 
           {step === 1 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 20, flex: 1 }}>
-              <label className="plm-dropzone">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16, flex: 1 }}>
+              <ImportHistoryPanel records={recentAnalyses} loading={historyLoading} error={historyError}
+                busyId={openingAnalysis || (submitting ? 'submitting' : '')} onRefresh={loadRecentAnalyses}
+                onOpen={openRecentAnalysis} onDelete={deleteRecentAnalyses} />
+
+              <label
+                className={`plm-dropzone ${dragActive ? 'drag-active' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!parsing) setDragActive(true);
+                }}
+                onDragLeave={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDragActive(false);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDragActive(false);
+                  if (parsing) return;
+                  const dropped = e.dataTransfer?.files?.[0];
+                  if (dropped) handleFilePick(dropped);
+                }}
+              >
                 <input
                   type="file"
                   accept=".zip,.json,.md,.txt"
-                  style={{ display: 'none' }}
                   disabled={parsing}
-                  onChange={(e) => handleFilePick(e.target.files?.[0])}
+                  onChange={(e) => {
+                    const picked = e.target.files?.[0];
+                    e.target.value = '';
+                    handleFilePick(picked);
+                  }}
                 />
-                <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--plm-fg)' }}>
-                  {parsing ? '正在读取压缩包目录…' : '选择聊天记录文件'}
+                <div className="plm-imp-drop-title">
+                  {parsing ? '正在流式上传并建立会话索引…' : dragActive ? '松开鼠标开始读取文件' : '点击或拖拽聊天记录文件到此处'}
                 </div>
-                <div style={{ fontSize: 12.5, color: 'var(--plm-fg-2)', marginTop: 6 }}>
-                  支持 DeepSeek 网页版 .zip 压缩包、ChatGPT 导出文件，以及 Markdown / TXT
+                <div className="plm-imp-drop-copy">
+                  支持 DeepSeek 网页版官方 .zip 压缩包（v3/v2/v1，含 100MB+ 大包）、ChatGPT 导出文件，以及 Markdown / TXT
                 </div>
-                <div style={{ fontSize: 12, color: 'var(--plm-fg-3)', marginTop: 4 }}>
-                  下一步可以逐条预览并挑选，不会直接全量导入
+                <div className="plm-imp-drop-hint">
+                  仅读取目录索引，下一步可逐条预览并按需勾选，不会全量导入
                 </div>
               </label>
+
+              <div className="plm-surface-block" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 600 }}>或直接读取本机导出文件路径（大压缩包零拷贝直读）</div>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    className="plm-input"
+                    style={{ flex: 1 }}
+                    placeholder="例如 ~/Desktop/deepseek_data-2026-12-09.zip"
+                    disabled={parsing}
+                    value={localPath}
+                    onChange={(e) => setLocalPath(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && localPath.trim() && !parsing) handleLocalPathOpen();
+                    }}
+                  />
+                  <button
+                    className="plm-btn plm-btn-subtle"
+                    style={{ flexShrink: 0, background: 'var(--plm-elevated)' }}
+                    disabled={parsing || !localPath.trim()}
+                    onClick={handleLocalPathOpen}
+                  >
+                    {parsing ? '读取中…' : '读取目录'}
+                  </button>
+                </div>
+              </div>
 
               <div className="plm-surface-block" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 20 }}>
                 <div>
@@ -293,27 +877,123 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                   {parsing ? '读取中…' : '浏览对话'}
                 </button>
               </div>
+
+              {bodies.length > 0 && (
+                <div className="plm-surface-block" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 600 }}>或从实时分析存档文件夹直接恢复导入记忆</div>
+                    <div style={{ fontSize: 12, color: 'var(--plm-fg-3)', marginTop: 2 }}>
+                      若之前分析中途暂停、失败或退出，可直接将已存档的分段成果一键归并写入记忆库，无需重跑。
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <input
+                      className="plm-input"
+                      style={{ flex: 1 }}
+                      placeholder={defaultArchiveDir}
+                      disabled={parsing || pickingDir || submitting}
+                      value={archiveDir}
+                      onChange={(e) => {
+                        setArchiveDir(e.target.value);
+                        setArchiveInspect(null);
+                      }}
+                    />
+                    {canPickDirectory && (
+                      <button
+                        type="button"
+                        className="plm-btn plm-btn-sm"
+                        style={{ flexShrink: 0 }}
+                        disabled={parsing || pickingDir || submitting}
+                        onClick={() => handlePickArchiveDirectory(true)}
+                      >
+                        {pickingDir ? '等待选择…' : '选择文件夹…'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="plm-btn plm-btn-subtle"
+                      style={{ flexShrink: 0, background: 'var(--plm-elevated)' }}
+                      disabled={parsing || submitting || !archiveDir.trim()}
+                      onClick={() => handleInspectArchive()}
+                    >
+                      扫描存档
+                    </button>
+                  </div>
+                  {archiveInspect?.exists && archiveInspect.completedSegments > 0 && (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingTop: 4, flexWrap: 'wrap' }}>
+                      <div style={{ fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
+                        已发现 <strong>{archiveInspect.completedSegments}</strong> 个已完成分段（涉及 {archiveInspect.conversationsCount} 条对话）
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        {bodies.length > 0 && (
+                          <select
+                            className="plm-input"
+                            style={{ width: 'auto', minWidth: 110, padding: '4px 8px', fontSize: 12 }}
+                            value={targetBodyId}
+                            disabled={submitting}
+                            onChange={(e) => setTargetBodyId(e.target.value)}
+                          >
+                            {bodies.map((b) => (
+                              <option key={b.id} value={b.id}>
+                                {b.name}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        <button
+                          type="button"
+                          className="plm-btn plm-btn-primary plm-btn-sm"
+                          disabled={submitting}
+                          onClick={() => handleCommitArchive(archiveInspect.archiveDir)}
+                        >
+                          直接导入记忆
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
           {step === 2 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1, minHeight: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 12, flex: 1, minWidth: 240 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 240, flexWrap: 'wrap' }}>
                   <input
                     className="plm-input"
+                    style={{ flex: 1, minWidth: 180 }}
                     placeholder={`在「${uploadName}」共 ${conversations.length} 条对话中搜索…`}
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                   />
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: 'var(--plm-fg-2)', whiteSpace: 'nowrap', cursor: 'pointer' }}>
+                  {formatArchiveLabel(archiveFormat) && (
+                    <span className="plm-pill plm-pill-info">{formatArchiveLabel(archiveFormat)}</span>
+                  )}
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5, color: 'var(--plm-fg-2)', whiteSpace: 'nowrap', cursor: 'pointer' }}>
                     <input type="checkbox" checked={hideImported} onChange={(e) => setHideImported(e.target.checked)} />
                     隐藏已提取
                   </label>
+                  {hasPinned && (
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5, color: 'var(--plm-fg-2)', whiteSpace: 'nowrap', cursor: 'pointer' }}>
+                      <input type="checkbox" checked={pinnedOnly} onChange={(e) => setPinnedOnly(e.target.checked)} />
+                      仅看置顶
+                    </label>
+                  )}
+                  <select
+                    className="plm-select"
+                    style={{ width: 'auto', fontSize: 12.2, padding: '4px 8px' }}
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value)}
+                  >
+                    <option value="default">默认排序</option>
+                    <option value="recent">最近更新</option>
+                    <option value="messages">消息最多</option>
+                  </select>
                 </div>
                 <div style={{ display: 'flex', gap: 4 }}>
                   <button className="plm-btn plm-btn-sm" onClick={() => setSelectedIds(new Set(filteredConversations.map((c) => c.id)))}>
-                    全选
+                    全选当前筛选
                   </button>
                   <button className="plm-btn plm-btn-sm" onClick={() => setSelectedIds(new Set())}>
                     清空
@@ -346,12 +1026,16 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                               <span style={{ fontWeight: 500, fontSize: 13.2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                 {c.title}
                               </span>
+                              {c.pinned && <span className="plm-pill">置顶</span>}
+                              {c.archived && <span className="plm-pill">已归档</span>}
                               {c.alreadyImported && <span className="plm-pill">已提取</span>}
-                              {c.isLong && <span className="plm-pill plm-pill-info">{c.estimatedChunks} 段</span>}
+                              {c.isLong && Number(c.estimatedChunks) > 0 && <span className="plm-pill plm-pill-info">约 {c.estimatedChunks} 段</span>}
                             </div>
                             <div style={{ fontSize: 11.8, color: 'var(--plm-fg-3)', marginTop: 2, fontVariantNumeric: 'tabular-nums' }}>
-                              {formatDateShort(c.updatedAt || c.createdAt)} · {c.messageCount} 条消息
+                              {formatDateShort(c.updatedAt || c.createdAt)}
+                              {Number(c.messageCount) > 0 ? ` · ${c.messageCount} 条消息` : ''}
                               {c.totalChars ? ` · 约 ${Math.max(1, Math.round(c.totalChars / 1000))}k 字` : ''}
+                              {c.attachmentCount > 0 ? ` · ${c.attachmentCount} 个附件` : ''}
                             </div>
                           </div>
                         </div>
@@ -360,10 +1044,10 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                   )}
                 </div>
 
-                <div className="plm-import-preview">
+                <div className="plm-imp-src-preview">
                   {!previewId ? (
                     <div style={{ color: 'var(--plm-fg-3)', padding: 40, textAlign: 'center', fontSize: 12.8, lineHeight: 1.75 }}>
-                      点击左侧对话即可预览内容
+                      点击左侧对话即可按需解压预览内容
                     </div>
                   ) : previewLoading ? (
                     <div style={{ color: 'var(--plm-fg-3)', padding: 40, textAlign: 'center', fontSize: 13 }}>加载预览中…</div>
@@ -372,7 +1056,9 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                       <div style={{ paddingBottom: 10, borderBottom: '1px solid var(--plm-hairline)' }}>
                         <div style={{ fontWeight: 600, fontSize: 14 }}>{previewData.title}</div>
                         <div style={{ fontSize: 11.8, color: 'var(--plm-fg-3)', marginTop: 3 }}>
-                          共 {previewData.messageCount} 条消息 · {formatDateShort(previewData.createdAt)} — {formatDateShort(previewData.updatedAt)}
+                          共 {previewData.messageCount} 条有效消息 · {formatDateShort(previewData.createdAt)} — {formatDateShort(previewData.updatedAt)}
+                          {previewData.totalChars ? ` · 约 ${Math.max(1, Math.round(previewData.totalChars / 1000))}k 字` : ''}
+                          {previewData.attachmentCount > 0 ? ` · ${previewData.attachmentCount} 个附件` : ''}
                         </div>
                       </div>
                       {(previewData.sample || []).map((m, idx) => (
@@ -396,8 +1082,8 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                 <button className="plm-btn" onClick={() => setStep(1)}>← 上一步</button>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
                   <span style={{ fontSize: 12.5, color: 'var(--plm-fg-2)', fontVariantNumeric: 'tabular-nums' }}>
-                    已选 <strong>{selectedIds.size}</strong> 条
-                    {selectedIds.size > 0 && ` · 约 ${totalEstimatedSegments} 段`}
+                    已选 <strong>{selectedIds.size}</strong> / {conversations.length} 条
+                    {selectedIds.size > 0 && totalEstimatedSegments > 0 && ` · 约 ${totalEstimatedSegments} 段`}
                   </span>
                   <button
                     className="plm-btn plm-btn-primary"
@@ -416,30 +1102,137 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
           )}
 
           {step === 3 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 18, flex: 1 }}>
-              <div className="plm-surface-block" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 10, fontWeight: 600, fontSize: 14, cursor: bodies.length > 0 ? 'pointer' : 'not-allowed' }}>
-                  <input
-                    type="checkbox"
-                    checked={extractToMemory}
-                    disabled={job?.status === 'running' || bodies.length === 0}
-                    onChange={(e) => setExtractToMemory(e.target.checked)}
-                  />
-                  <span>
-                    {bodies.length > 0
-                      ? `分析选中的 ${selectedList.length} 条对话并写入记忆（约 ${totalEstimatedSegments} 段）`
-                      : '暂无可用的记忆 AI（请先新建一个记忆 AI）'}
-                  </span>
-                </label>
+            <div className="plm-import-analysis-layout">
+            <div className="plm-import-analysis-main" style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1, minHeight: 0 }}>
+              <details className="plm-import-configuration" open={!job}>
+                <summary hidden={!job}>处理配置与所选记录</summary>
+                <div className="plm-import-configuration-content">
+              {!archiveMode && (
+                <div className="plm-surface-block" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                    <div>
+                      <div style={{ fontSize: 13.8, fontWeight: 600 }}>
+                        逐条分配处理方式（共 {selectedList.length} 条）
+                      </div>
+                      <div style={{ fontSize: 12, color: 'var(--plm-fg-3)', marginTop: 2, fontVariantNumeric: 'tabular-nums' }}>
+                        提取记忆 {planStats.extractCount} 条{planStats.extractCount > 0 && planStats.hasKnownExtractSegments ? `（约 ${planStats.extractSegments} 段）` : ''}
+                        {batchId ? ` · 导入左侧对话 ${planStats.saveDshCount} 条` : ''}
+                        {planStats.statelessCount > 0 ? ` · 其中独立无记忆 ${planStats.statelessCount} 条` : ''}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {bodies.length > 0 && (
+                        <button
+                          type="button"
+                          className="plm-btn plm-btn-sm"
+                          disabled={isJobActive}
+                          onClick={() => applyBulkPlan({ extractMemory: true, bindToBody: true })}
+                        >
+                          全部提取记忆
+                        </button>
+                      )}
+                      {batchId && (
+                        <>
+                          <button
+                            type="button"
+                            className="plm-btn plm-btn-sm"
+                            disabled={isJobActive}
+                            onClick={() => applyBulkPlan({ extractMemory: false, saveToDsh: true, bindToBody: false })}
+                          >
+                            全部仅导入（不提取 · 独立无记忆）
+                          </button>
+                          <button
+                            type="button"
+                            className="plm-btn plm-btn-sm"
+                            disabled={isJobActive}
+                            onClick={() => applyBulkPlan({ saveToDsh: true, bindToBody: false })}
+                          >
+                            全部独立于记忆体
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
 
-                {extractToMemory && bodies.length > 0 && (
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, paddingLeft: 24 }}>
+                  <div className="plm-plan-list">
+                    {selectedList.map((c) => {
+                      const p = getPlanFor(c.id);
+                      const disabled = isJobActive || submitting;
+                    return (
+                      <div key={c.id} className="plm-plan-row">
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ fontSize: 12.8, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {c.title}
+                          </div>
+                          {(Number(c.messageCount) > 0 || Number(c.estimatedChunks) > 0 || c.archived) && (
+                            <div style={{ fontSize: 11.4, color: 'var(--plm-fg-3)', fontVariantNumeric: 'tabular-nums' }}>
+                              {[
+                                Number(c.messageCount) > 0 ? `${c.messageCount} 条消息` : '',
+                                Number(c.estimatedChunks) > 0 ? `约 ${c.estimatedChunks} 段` : '',
+                                c.archived ? '已归档（不参与提取）' : '',
+                              ].filter(Boolean).join(' · ')}
+                            </div>
+                          )}
+                        </div>
+                        <div className="plm-plan-toggles">
+                          <label className="plm-plan-toggle" title={c.archived ? '已归档会话不参与记忆分析提取' : '关闭则不调用整理 AI 分析提取记忆'}>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(p.extractMemory && !c.archived && bodies.length > 0)}
+                              disabled={disabled || bodies.length === 0 || Boolean(c.archived)}
+                              onChange={(e) => updatePlan(c.id, { extractMemory: e.target.checked })}
+                            />
+                            <span>提取记忆</span>
+                          </label>
+                          {batchId && (
+                            <label className="plm-plan-toggle" title="写入左侧工作区历史对话列表">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(p.saveToDsh)}
+                                disabled={disabled}
+                                onChange={(e) => updatePlan(c.id, { saveToDsh: e.target.checked })}
+                              />
+                              <span>导入左侧对话</span>
+                            </label>
+                          )}
+                          {batchId && p.saveToDsh && (
+                            <label className="plm-plan-toggle" title="勾选后该左侧会话将处于无记忆工作模式，完全独立于任何记忆体">
+                              <input
+                                type="checkbox"
+                                checked={!p.bindToBody || bodies.length === 0}
+                                disabled={disabled || bodies.length === 0}
+                                onChange={(e) => updatePlan(c.id, { bindToBody: !e.target.checked })}
+                              />
+                              <span>独立于记忆体</span>
+                            </label>
+                          )}
+                          <button
+                            type="button"
+                            className="plm-btn plm-btn-sm"
+                            style={{ padding: '2px 6px', minWidth: 0, lineHeight: 1.2 }}
+                            title="从本次导入列表移除"
+                            disabled={disabled}
+                            onClick={() => removeFromSelected(c.id)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  </div>
+                </div>
+              )}
+
+              {(planStats.extractCount > 0 || planStats.bindBodyCount > 0 || archiveMode) && bodies.length > 0 && (
+                <div className="plm-surface-block" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: planStats.extractCount > 0 || archiveMode ? '1fr 1fr' : '1fr', gap: 14 }}>
                     <label className="plm-field">
                       <span className="plm-field-label">目标记忆 AI</span>
                       <select
                         className="plm-select"
                         style={{ background: 'var(--plm-elevated)' }}
-                        disabled={job?.status === 'running'}
+                        disabled={isJobActive || submitting}
                         value={targetBodyId}
                         onChange={(e) => setTargetBodyId(e.target.value)}
                       >
@@ -449,83 +1242,272 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                       </select>
                     </label>
 
-                    <label className="plm-field">
-                      <span className="plm-field-label">整理模型（无记忆）</span>
-                      <select
-                        className="plm-select"
-                        style={{ background: 'var(--plm-elevated)' }}
-                        disabled={job?.status === 'running'}
-                        value={selectedModelKey}
-                        onChange={(e) => setSelectedModelKey(e.target.value)}
-                      >
-                        <option value="__default__">
-                          {modelsInfo.defaultSelection ? `默认（${modelsInfo.defaultSelection.model}）` : '当前默认模型'}
-                        </option>
-                        {(modelsInfo.options || [])
-                          .filter((o) => !o.isDefault)
-                          .map((o) => (
-                            <option key={`${o.provider}::${o.model}`} value={`${o.provider}::${o.model}`}>
-                              {o.label}
-                            </option>
-                          ))}
-                      </select>
-                    </label>
+                    {(planStats.extractCount > 0 || archiveMode) && (
+                      <label className="plm-field">
+                        <span className="plm-field-label">整理模型（无记忆）</span>
+                        <select
+                          className="plm-select"
+                          style={{ background: 'var(--plm-elevated)' }}
+                          disabled={isJobActive || submitting}
+                          value={selectedModelKey}
+                          onChange={(e) => setSelectedModelKey(e.target.value)}
+                        >
+                          <option value="__default__">
+                            {modelsInfo.defaultSelection ? `默认（${modelsInfo.defaultSelection.model}）` : '当前默认模型'}
+                          </option>
+                          {selectedModelKey !== '__default__' && !(modelsInfo.options || []).some((option) => `${option.provider}::${option.model}` === selectedModelKey) && (
+                            <option value={selectedModelKey}>上次使用的模型（当前未列出）</option>
+                          )}
+                          {(modelsInfo.options || [])
+                            .filter((o) => !o.isDefault || `${o.provider}::${o.model}` === selectedModelKey)
+                            .map((o) => (
+                              <option key={`${o.provider}::${o.model}`} value={`${o.provider}::${o.model}`}>
+                                {o.label}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                    )}
                   </div>
-                )}
-              </div>
-
-              {batchId && (
-                <div className="plm-surface-block" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 10, fontWeight: 500, fontSize: 13.5, cursor: workspaces.length > 0 ? 'pointer' : 'not-allowed' }}>
-                    <input
-                      type="checkbox"
-                      checked={saveToDshSessions}
-                      disabled={job?.status === 'running' || workspaces.length === 0}
-                      onChange={(e) => setSaveToDshSessions(e.target.checked)}
-                    />
-                    <span>同时将勾选的 {selectedList.length} 条对话保存到左侧历史对话列表</span>
-                  </label>
-                  {saveToDshSessions && workspaces.length > 0 && (
-                    <label className="plm-field" style={{ maxWidth: 360, paddingLeft: 24 }}>
-                      <span className="plm-field-label">保存到的工作区</span>
-                      <select
-                        className="plm-select"
-                        style={{ background: 'var(--plm-elevated)' }}
-                        disabled={job?.status === 'running'}
-                        value={workspaceCwd}
-                        onChange={(e) => setWorkspaceCwd(e.target.value)}
-                      >
-                        {workspaces.map((w) => (
-                          <option key={w.id || w.path} value={w.path}>{w.title} ({w.path})</option>
-                        ))}
-                      </select>
-                    </label>
+                  {planStats.extractCount > 0 && modelsInfo.available === false && (
+                    <div style={{ fontSize: 12, color: 'var(--plm-danger)' }}>
+                      当前未检测到可用整理模型，请先在 DeepSeek Harness 设置中配置模型，或取消「提取记忆」仅导入为左侧对话。
+                    </div>
+                  )}
+                  {(planStats.extractCount > 0 || archiveMode) && (
+                    <div className="plm-field" style={{ paddingTop: 4 }}>
+                      <span className="plm-field-label">实时分析存档文件夹（每完成 1 段即落盘，防失败丢失 · 下次自动续传）</span>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <input
+                          className="plm-input"
+                          style={{ flex: 1, background: 'var(--plm-elevated)' }}
+                          disabled={isJobActive || pickingDir || submitting}
+                          placeholder={defaultArchiveDir}
+                          value={archiveDir}
+                          onChange={(e) => setArchiveDir(e.target.value)}
+                        />
+                        {canPickDirectory && (
+                          <button
+                            type="button"
+                            className="plm-btn plm-btn-sm"
+                            style={{ flexShrink: 0 }}
+                            disabled={isJobActive || pickingDir || submitting}
+                            onClick={() => handlePickArchiveDirectory(false)}
+                          >
+                            {pickingDir ? '等待选择…' : '选择文件夹…'}
+                          </button>
+                        )}
+                      </div>
+                      <div className="plm-field-hint">
+                        分析过程会实时在该目录生成可读记录 <code>live-analysis.md</code> 与分段数据 <code>segments/</code>；随时可暂停、继续或直接导入已完成的进度。
+                      </div>
+                    </div>
                   )}
                 </div>
               )}
 
+              {batchId && planStats.saveDshCount > 0 && (
+                <div className="plm-surface-block" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="plm-field">
+                    <span className="plm-field-label">左侧历史对话保存到的文件夹（工作区）</span>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <select
+                        className="plm-select"
+                        style={{ flex: 1, background: 'var(--plm-elevated)' }}
+                        disabled={job?.status === 'running' || pickingDir}
+                        value={workspaceMode === 'custom' ? '__custom__' : workspaceCwd}
+                        onChange={(e) => {
+                          if (e.target.value === '__custom__') {
+                            setWorkspaceMode('custom');
+                          } else {
+                            setWorkspaceMode('existing');
+                            setWorkspaceCwd(e.target.value);
+                          }
+                        }}
+                      >
+                        {workspaces.map((w) => (
+                          <option key={w.id || w.path} value={w.path}>
+                            {w.title} ({w.path}){w.exists === false ? ' [文件夹已移动，将自动重建]' : ''}
+                          </option>
+                        ))}
+                        <option value="__custom__">+ 自定义文件夹路径（不存在时自动创建并注册工作区）</option>
+                      </select>
+                      {canPickDirectory && (
+                        <button
+                          type="button"
+                          className="plm-btn plm-btn-subtle"
+                          style={{ flexShrink: 0, background: 'var(--plm-elevated)' }}
+                          disabled={job?.status === 'running' || pickingDir}
+                          onClick={handlePickDirectory}
+                        >
+                          {pickingDir ? '等待选择…' : '选择文件夹…'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {workspaceMode === 'custom' && (
+                    <div className="plm-field">
+                      <span className="plm-field-label">自定义目标文件夹路径</span>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <input
+                          className="plm-input"
+                          style={{ flex: 1, background: 'var(--plm-elevated)' }}
+                          disabled={job?.status === 'running' || pickingDir}
+                          placeholder={defaultImportDir}
+                          value={customWorkspaceDir}
+                          onChange={(e) => setCustomWorkspaceDir(e.target.value)}
+                        />
+                        {canPickDirectory && (
+                          <button
+                            type="button"
+                            className="plm-btn plm-btn-sm"
+                            style={{ flexShrink: 0 }}
+                            disabled={job?.status === 'running' || pickingDir}
+                            onClick={handlePickDirectory}
+                          >
+                            浏览…
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="plm-field-hint">
+                    目标文件夹不存在时会自动创建，并自动注册为左侧工作区以便立即查看导入的历史对话。
+                  </div>
+                </div>
+              )}
+
+                </div>
+              </details>
               {job && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 4 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', fontSize: 13 }}>
                     <span style={{ fontWeight: 600 }}>
-                      {job.status === 'running' ? '正在处理' : job.status === 'done' ? '处理完成' : '处理中断'}
+                      {job.status === 'running'
+                        ? job.stalled ? '疑似卡住' : job.pauseRequested
+                          ? '正在完成当前步骤后暂停…'
+                          : '正在处理'
+                        : job.status === 'paused'
+                          ? '已暂停（成果已实时存档）'
+                          : job.status === 'done'
+                            ? '处理完成'
+                            : job.status === 'cancelled'
+                              ? '已取消'
+                              : '处理中断'}
                     </span>
-                    <span style={{ fontSize: 12, color: 'var(--plm-fg-3)', fontVariantNumeric: 'tabular-nums' }}>{pct}%</span>
+                    <span style={{ fontSize: 12, color: 'var(--plm-fg-3)', fontVariantNumeric: 'tabular-nums' }}>
+                      {job.archivedSegments > 0 ? `已实时存档 ${job.archivedSegments} 段 · ` : ''}{pct}%
+                    </span>
                   </div>
-                  <div className="plm-progress-track">
-                    <div className="plm-progress-fill" style={{ width: `${pct}%` }} />
-                  </div>
+                  <progress className="plm-imp-progress" max="100" value={pct} aria-label="导入任务进度" />
                   <div style={{ fontSize: 12.5, color: job.status === 'error' ? 'var(--plm-danger)' : 'var(--plm-fg-2)' }}>
                     {job.message}
                   </div>
+                  {job.status === 'error' && job.failureDetails && (
+                    <div className="plm-import-phase-count" role="note">
+                      {job.failureDetails.code && <span>诊断码 {job.failureDetails.code}</span>}
+                      {job.failureDetails.stage && <span>阶段 {job.failureDetails.stage}</span>}
+                      {job.failureDetails.failedWindowCount > 0 && <span>待重试窗口 {job.failureDetails.failedWindowCount}</span>}
+                      {job.failureDetails.extraction && <span>
+                        窗口 {job.failureDetails.extraction.segmentIndex}/{job.failureDetails.extraction.totalSegments}
+                        {job.failureDetails.extraction.splitPath ? ` · 子窗口 ${job.failureDetails.extraction.splitPath}` : ''}
+                        {' · '}模型请求 {job.failureDetails.extraction.requests}/{job.failureDetails.extraction.maxRequests}
+                        {' · '}已读 {Number(job.failureDetails.extraction.completedChars).toLocaleString()}/{Number(job.failureDetails.extraction.totalChars).toLocaleString()} 字符
+                      </span>}
+                      {job.failureDetails.audit && <span>
+                        证据核对 {job.failureDetails.audit.completedPages} 页 · 请求 {job.failureDetails.audit.requests}/{job.failureDetails.audit.maxRequests}
+                        {job.failureDetails.audit.splitPath ? ` · 分页 ${job.failureDetails.audit.splitPath}` : ''}
+                      </span>}
+                      {job.failureDetails.identity && <span>
+                        身份归并 {job.failureDetails.identity.uniqueMentions} 个提及 · 候选 {job.failureDetails.identity.candidatePairs} 对 · 请求 {job.failureDetails.identity.modelRequests} 次
+                      </span>}
+                    </div>
+                  )}
+                  {Number.isFinite(job.phaseTotal) && job.phaseTotal > 0 && (
+                    <div className="plm-import-phase-count">本阶段 {job.phaseCurrent || 0} / {job.phaseTotal}</div>
+                  )}
+                  {job.status === 'running' && job.extraction && (
+                    <div className="plm-import-phase-count" role="status">主窗口 {job.extraction.segmentIndex || 1}/{job.extraction.totalSegments || 1}{job.extraction.splitPath ? ` · 子窗口 ${job.extraction.splitPath}` : ''} · 已完成 {Number(job.extraction.completedChars || 0).toLocaleString()}/{Number(job.extraction.totalChars || 0).toLocaleString()} 个原文字符 · 模型请求 {job.extraction.requests}/{job.extraction.maxRequests}{job.extraction.reason ? ` · ${job.extraction.reason}` : ''}</div>
+                  )}
+                  {job.windowReview && <div className="plm-import-phase-count" role="status">窗口初审 · 已分类 {job.windowReview.classifiedEntities} 个对象 · 共享候选 {job.windowReview.sharedCandidates} 个</div>}
+                  {job.documentReview && <div className="plm-import-phase-count" role="status">文档终审 · 文档 {job.documentReview.checkedDocuments} 份 · 链接 {job.documentReview.checkedLinks} 条 · 已修复 {job.documentReview.repairedLinks} 处</div>}
+                  {job.identity?.grounding && (
+                    <div className="plm-import-phase-count" role="status">原文定位 {job.identity.grounding.sourceWindows} 个窗口 · 请求 {job.identity.grounding.requests} 次 · 补回 {job.identity.grounding.repairedObservations} 条依据</div>
+                  )}
+                  {job.identity && Number.isFinite(job.identity.uniqueMentions) && (
+                    <div className="plm-import-phase-count" role="status">提及 {job.identity.uniqueMentions ?? job.identity.originalObservations ?? '—'} · 证据候选 {job.identity.candidatePairs || 0} · 待补原文 {job.identity.pendingSources || 0} · 已复用 {job.identity.cachedPairs || 0} · 模型请求 {job.identity.modelRequests || 0}{job.identity.directoryBatches > 0 ? ` · 全局补漏 ${job.identity.directoryBatches} 批` : ''}</div>
+                  )}
+                  {job.status === 'running' && job.audit && (
+                    <div className="plm-import-phase-count" role="status">{job.audit.reason || '正在核对证据页'}{job.audit.splitPath ? ` · 补充分页 ${job.audit.splitPath}` : ''} · 已完成 {job.audit.completedPages} 页 · 模型请求 {job.audit.requests}/{job.audit.maxRequests}</div>
+                  )}
+                  {job.status === 'running' && job.activity?.startedAt && (
+                    <div className="plm-import-phase-count">当前模型请求已进行 {Math.max(0, Math.floor((Date.now() - job.activity.startedAt) / 1000))} 秒 · 已接收 {Number(job.activity.receivedChars || 0).toLocaleString()} 字符</div>
+                  )}
+                  {connectionError && (
+                    <div className="plm-import-connection" role="status">
+                      <span>连接暂时中断，正在重新获取同一任务的进度。已完成成果保留。</span>
+                      <button type="button" className="plm-btn plm-btn-sm" onClick={() => pollerRef.current?.refresh()}>重新连接</button>
+                    </div>
+                  )}
+                  {!showAnalysisPreview && (
+                    <button type="button" className="plm-btn plm-btn-sm plm-btn-subtle" aria-expanded="false" onClick={() => setShowAnalysisPreview(true)}>显示分析原文</button>
+                  )}
+                  {job.archiveDir && (
+                    <div style={{ fontSize: 11.5, color: 'var(--plm-fg-3)', wordBreak: 'break-all' }}>
+                      实时存档目录：{job.archiveDir}
+                    </div>
+                  )}
+                  {(job.status === 'paused' || job.status === 'error' || job.status === 'cancelled') &&
+                    job.archivedSegments > 0 &&
+                    bodies.length > 0 && (
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', paddingTop: 2 }}>
+                        <button
+                          type="button"
+                          className="plm-btn plm-btn-sm plm-btn-subtle"
+                          disabled={submitting}
+                          onClick={() => handleCommitArchive(job.archiveDir)}
+                        >
+                          直接将已存档的 {job.archivedSegments} 段成果导入记忆
+                        </button>
+                      </div>
+                    )}
                   {job.status === 'done' && job.result && (
                     <div style={{ paddingTop: 10, borderTop: '1px solid var(--plm-hairline)', display: 'flex', flexDirection: 'column', gap: 6 }}>
                       <div style={{ fontSize: 13.5, lineHeight: 1.65 }}>{job.result.summary}</div>
                       <div style={{ fontSize: 12, color: 'var(--plm-fg-3)', display: 'flex', gap: 16, flexWrap: 'wrap', fontVariantNumeric: 'tabular-nums' }}>
-                        {job.result.importedDshCount > 0 && <span>已导入左侧对话 {job.result.importedDshCount} 条</span>}
+                        {job.result.importedDshCount > 0 && (
+                          <span>
+                            已导入左侧对话 {job.result.importedDshCount} 条
+                            {job.result.importedStatelessCount > 0 ? `（独立无记忆 ${job.result.importedStatelessCount} 条）` : ''}
+                          </span>
+                        )}
+                        {job.result.reusedDshCount > 0 && <span>已复用左侧对话 {job.result.reusedDshCount} 条</span>}
+                        {job.result.episodesWritten > 0 && <span>客观情景 {job.result.episodesWritten} 条</span>}
+                        {job.result.timelineUpdated && <span>已更新完整时间轴</span>}
+                        {job.result.classifiedFilesWritten > 0 && <span>分类检索档 {job.result.classifiedFilesWritten} 篇</span>}
                         {job.result.writtenFiles?.length > 0 && <span>更新记忆 {job.result.writtenFiles.length} 篇</span>}
-                        {job.result.factsWritten > 0 && <span>新增事实 {job.result.factsWritten} 条</span>}
+                        {job.result.factsWritten > 0 && <span>整合事实 {job.result.factsWritten} 条</span>}
+                        {job.result.openLoopsWritten > 0 && <span>未完挂念 {job.result.openLoopsWritten} 条</span>}
                         {job.result.momentsExtracted > 0 && <span>相处默契 {job.result.momentsExtracted} 条</span>}
+                        {job.result.initialPersonaWritten && <span>已初始化初期性格</span>}
+                        {job.result.archivedSnapshots?.length > 0 && (
+                          <span>旧核心/人设归档 {job.result.archivedSnapshots.length} 份</span>
+                        )}
+                        {job.result.resumedSegments > 0 && <span>断点续传 {job.result.resumedSegments} 段</span>}
+                        {job.result.concurrencyUsed > 1 && <span>静默并发 ×{job.result.concurrencyUsed}</span>}
+                        {job.result.auditedWindows > 0 && <span>原文核对 {job.result.auditedWindows} 窗口</span>}
+                        {job.result.documentReview && <span>终审 {job.result.documentReview.checkedDocuments} 份文档 · 修复 {job.result.documentReview.repairedLinks} 处链接</span>}
+                        {job.result.identityStats && <span>身份核对 {job.result.identityStats.modelRequests} 次 · 复用 {job.result.identityStats.cachedPairs} 对</span>}
+                        {job.result.unresolvedCount > 0 && <span>待确认 {job.result.unresolvedCount} 项</span>}
+                        {job.result.legacyWindows > 0 && <span>旧存档缺少原文 {job.result.legacyWindows} 窗口</span>}
+                        {job.result.skippedSegments > 0 && <span>跳过异常分段 {job.result.skippedSegments} 段</span>}
+                        {job.result.unattachedCount > 0 && (
+                          <span style={{ color: 'var(--plm-danger)' }}>
+                            {job.result.unattachedCount} 条未能挂载到工作区（请检查目录权限）
+                          </span>
+                        )}
                       </div>
                     </div>
                   )}
@@ -533,23 +1515,85 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
               )}
 
               <div style={{ marginTop: 'auto', display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 14, borderTop: '1px solid var(--plm-hairline)' }}>
-                <button className="plm-btn" disabled={job?.status === 'running'} onClick={() => setStep(2)}>
-                  ← 返回修改
+                <button
+                  className="plm-btn"
+                  disabled={isJobActive || submitting}
+                  onClick={() => {
+                    if (archiveMode) {
+                      setArchiveMode(false);
+                      setRecoveredAnalysisId('');
+                      setJob(null);
+                      setStep(1);
+                    } else {
+                      setStep(2);
+                    }
+                  }}
+                >
+                  {archiveMode ? '← 返回第一步' : '← 返回修改'}
                 </button>
-                {job?.status === 'done' ? (
-                  <button className="plm-btn plm-btn-primary" onClick={onClose}>
-                    完成
-                  </button>
-                ) : (
-                  <button
-                    className="plm-btn plm-btn-primary"
-                    disabled={job?.status === 'running' || (!extractToMemory && !saveToDshSessions)}
-                    onClick={startExtract}
-                  >
-                    {job?.status === 'running' ? '正在处理…' : '开始处理'}
-                  </button>
-                )}
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  {job?.status === 'running' && (
+                    <button
+                      type="button"
+                      className="plm-btn"
+                      disabled={pausing || job.pauseRequested || cancelling}
+                      onClick={pauseExtract}
+                    >
+                      {job.pauseRequested || pausing ? '等待当前步骤完成…' : '暂停分析'}
+                    </button>
+                  )}
+                  {job?.status === 'paused' && (
+                    <button
+                      type="button"
+                      className="plm-btn plm-btn-primary"
+                      disabled={pausing || cancelling}
+                      onClick={resumeExtract}
+                    >
+                      {pausing ? '正在恢复…' : '继续分析'}
+                    </button>
+                  )}
+                  {isJobActive && (
+                    <button
+                      type="button"
+                      className="plm-btn"
+                      disabled={cancelling}
+                      onClick={job.stalled ? retryStalledStep : cancelExtract}
+                    >
+                      {cancelling ? '正在取消…' : job.stalled ? '取消并重试当前步骤' : '取消任务'}
+                    </button>
+                  )}
+                  {job?.status === 'done' ? (
+                    <button className="plm-btn plm-btn-primary" onClick={onClose}>
+                      完成
+                    </button>
+                  ) : job?.status === 'paused' ? null : (
+                    archiveMode ? (
+                      <button type="button" className="plm-btn plm-btn-primary" disabled={isJobActive || submitting || pickingDir} onClick={() => handleCommitArchive(job?.archiveDir || archiveDir)}>
+                        {isJobActive || submitting ? '正在处理…' : '继续处理（自动续传）'}
+                      </button>
+                    ) : (
+                      <button
+                        className="plm-btn plm-btn-primary"
+                        disabled={
+                          isJobActive ||
+                          submitting ||
+                          pickingDir ||
+                          (planStats.extractCount === 0 && planStats.saveDshCount === 0)
+                        }
+                        onClick={startExtract}
+                      >
+                        {job?.status === 'running' || submitting
+                          ? '正在处理…'
+                          : job?.status === 'error' || job?.status === 'cancelled'
+                            ? '继续处理（自动续传）'
+                            : '开始处理'}
+                      </button>
+                    )
+                  )}
+                </div>
               </div>
+            </div>
+            {job && showAnalysisPreview && <ImportAnalysisPreview job={job} onHide={() => setShowAnalysisPreview(false)} />}
             </div>
           )}
         </div>

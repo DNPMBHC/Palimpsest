@@ -8,6 +8,7 @@ import {
   markHeroMounted,
   refreshBodies,
   refreshSessionState,
+  retainSessionSync,
   subscribePalimpsestStore,
   updateSessionState,
 } from './store.js';
@@ -18,7 +19,11 @@ function useSessionMemory(sessionId) {
     const unsub = subscribePalimpsestStore(() => force((v) => v + 1));
     ensureBodiesLoaded().catch(() => {});
     if (sessionId) refreshSessionState(sessionId).catch(() => {});
-    return unsub;
+    const releaseSync = sessionId ? retainSessionSync(sessionId) : () => {};
+    return () => {
+      releaseSync();
+      unsub();
+    };
   }, [sessionId]);
 
   const bodiesSnap = getBodiesSnapshot();
@@ -305,7 +310,9 @@ export function HeaderRecallBadge({ sessionId }) {
             {(state.lastRecall?.results || []).map((r, i) => (
               <div key={`${r.path}:${r.lineStart}:${i}`} className="plm-dsh-recall-card">
                 <div className="plm-dsh-recall-path">
+                  {r.linkedVia === 'summary->fact' ? '关联事实 · ' : r.linkedVia === 'fact->summary' ? '关系总结 · ' : ''}
                   {r.path} (L{r.lineStart}-{r.lineEnd})
+                  {r.tone ? ` · ${r.tone}` : ''}
                 </div>
                 <div className="plm-dsh-recall-snippet">{String(r.snippet || '').slice(0, 110)}</div>
               </div>
