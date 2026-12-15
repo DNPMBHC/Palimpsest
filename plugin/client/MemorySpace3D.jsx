@@ -1,53 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import * as THREE from 'three/webgpu';
-import { WebGLRenderer } from 'three';
+import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { selectGraphLabelIds } from './graph-layout.mjs';
-import { palimpsestRpc } from './rpc.js';
+import { resolveSceneLabelPositions } from './scene-label-layout.mjs';
+import { wheelZoomFactor } from './scene-interaction.mjs';
 
-function easeInOutCubic(t) {
-  const x = Math.max(0, Math.min(1, t));
-  return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
-}
-
-function easeOutQuart(t) {
-  const x = Math.max(0, Math.min(1, t));
-  return 1 - Math.pow(1 - x, 4);
-}
-
-const GROUP_SECTOR = {
-  MEMORY: { r: 0, az: 0, elev: 0.14, code: '00', title: 'INDEX' },
-  PERSONA: { r: 22, az: -0.55, elev: 0.34, code: '01', title: 'PERSONA' },
-  HUMAN: { r: 22, az: 2.38, elev: -0.22, code: '02', title: 'HUMAN' },
-  CORE: { r: 22, az: 1.05, elev: 0.22, code: '01', title: 'CORE' },
-  SYSTEM: { r: 25, az: -2.05, elev: 0.12, code: '02', title: 'SYSTEM' },
-  PROJECTS: { r: 48, az: -2.28, elev: 0.18, code: '03', title: 'PROJECTS' },
-  REFERENCE: { r: 52, az: 0.44, elev: -0.14, code: '04', title: 'REFERENCE' },
-  SKILLS: { r: 56, az: -0.86, elev: -0.28, code: '05', title: 'SKILLS' },
-  ASSETS: { r: 60, az: 1.82, elev: 0.26, code: '06', title: 'ASSETS' },
-  ARCHIVE: { r: 78, az: 2.48, elev: 0.14, code: '07', title: 'ARCHIVE' },
+const SECTOR_CODES = {
+  MEMORY: 'SEC-00',
+  PERSONA: 'SEC-01',
+  HUMAN: 'SEC-02',
+  CORE: 'SEC-01',
+  SYSTEM: 'SEC-02',
+  PROJECTS: 'SEC-03',
+  REFERENCE: 'SEC-04',
+  SKILLS: 'SEC-05',
+  ASSETS: 'SEC-06',
+  ARCHIVE: 'SEC-07',
 };
-
-function hashStr(value = '') {
-  let hash = 2166136261;
-  for (const character of String(value)) {
-    hash ^= character.codePointAt(0);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0) / 4294967295;
-}
-
-function nodeRadius3D(chars = 0, tier = 'external', aggregateCount = 0) {
-  if (aggregateCount > 0) {
-    return Math.min(5.2, 2.2 + Math.log2(aggregateCount + 1) * 0.34);
-  }
-  const c = Math.max(0, Number(chars) || 0);
-  const boost = tier === 'core' ? 1.12 : 1.0;
-  if (c >= 10000) return 3.35 * boost;
-  if (c >= 5000) return 2.65 * boost;
-  if (c >= 2000) return 2.15 * boost;
-  return 1.72 * boost;
-}
 
 function isDarkThemeNow() {
   if (typeof document === 'undefined') return false;
@@ -57,501 +26,232 @@ function isDarkThemeNow() {
   );
 }
 
-function extractPlanetLines(rawText = '', node = {}) {
-  let text = String(rawText || '');
-  text = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
-  text = text.replace(/```[\s\S]*?```/g, ' ');
-  text = text.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
-  text = text.replace(/[*_`>#]/g, ' ');
-
-  const segments = [];
-  for (const rawLine of text.split(/\r?\n/)) {
-    const clean = rawLine.replace(/^\s*[-*•\d.]+\s*/, '').replace(/\s+/g, ' ').trim();
-    if (clean.length >= 2) {
-      const parts = clean
-        .split(/[。！？；;]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length >= 2);
-      for (const p of parts) {
-        segments.push(p.length > 34 ? `${p.slice(0, 32)}…` : p);
-      }
-    }
-  }
-
-  const headerTag = `${(node.path || 'MEMORY').toUpperCase()} · ${node.tier === 'core' ? 'CORE' : 'NODE'}`;
-  const fallbacks = [
-    headerTag,
-    node.description || node.label || 'PALIMPSEST',
-    `${node.bodyChars ?? node.chars ?? 0} CHARS`,
-    'CONTINUOUS MEMORY',
-    'SWISS SPATIAL INDEX',
-    node.path || 'MEMORY.md',
-  ].filter(Boolean);
-
-  const unique = [...new Set(segments)];
-  if (unique.length === 0) return fallbacks;
-  while (unique.length < 7) {
-    unique.push(fallbacks[unique.length % fallbacks.length]);
-  }
-  return unique.slice(0, 28);
-}
-
 /**
- * 生成高清 2x 黑白灰印刷文字环带贴图（仅主环微点缀一抹钴蓝分隔符，整体保持极纯黑白灰）
+ * 莱茵生命（浅色白模图纸）× 终末地（深色暗室等高线）色板
+ * 严守零 AI 紫约束
  */
-function createTypographyBandTexture(phrases, { darkMode, accentDivider = false, fontSize = 34, repeat = 2 }) {
-  const width = 2048;
-  const height = 112;
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  ctx.clearRect(0, 0, width, height);
-
-  ctx.font = `500 ${fontSize}px "SF Mono", "PingFang SC", -apple-system, BlinkMacSystemFont, monospace`;
-  ctx.textBaseline = 'middle';
-
-  // 上下极细瑞士印刷标尺线
-  ctx.strokeStyle = darkMode ? 'rgba(255,255,255,0.11)' : 'rgba(17,19,24,0.09)';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(0, 14);
-  ctx.lineTo(width, 14);
-  ctx.moveTo(0, height - 14);
-  ctx.lineTo(width, height - 14);
-  ctx.stroke();
-
-  const textColor = darkMode ? '#eceff4' : '#14161b';
-  const sepColor = accentDivider
-    ? darkMode
-      ? '#9a93c3'
-      : '#766fa5'
-    : darkMode
-      ? 'rgba(255,255,255,0.34)'
-      : 'rgba(17,19,24,0.32)';
-
-  const items = [];
-  for (let r = 0; r < repeat; r += 1) {
-    for (const p of phrases) items.push(p);
-  }
-  if (!items.length) items.push('PALIMPSEST');
-
-  let cursorX = 12;
-  let idx = 0;
-  const sepText = '  /  ';
-  const sepW = ctx.measureText(sepText).width;
-
-  while (cursorX < width * 1.15 && idx < 40) {
-    const word = items[idx % items.length];
-    ctx.fillStyle = textColor;
-    ctx.fillText(word, cursorX, height / 2 + 1);
-    cursorX += ctx.measureText(word).width;
-    ctx.fillStyle = sepColor;
-    ctx.fillText(sepText, cursorX, height / 2 + 1);
-    cursorX += sepW;
-    idx += 1;
-  }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
-  tex.anisotropy = 4;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-/**
- * 构建三渲二平面化「字符星球（Typographic Planet）」
- * 支持 0ms 即时以元信息展开，随后无缝热替换真实正文环带纹理
- */
-function buildTypographicPlanet({ rawText, node, darkMode, palette }) {
-  const planetGroup = new THREE.Group();
-  const disposables = [];
-  const R = 10.6;
-
-  // 1. 与纸面严丝合缝的隐线遮挡内核（Occlusion Core），自动隐藏背面文字
-  const coreGeo = new THREE.SphereGeometry(R * 0.965, 36, 28);
-  const coreMat = new THREE.MeshBasicMaterial({
-    color: palette.occlusionBg,
-    polygonOffset: true,
-    polygonOffsetFactor: 2,
-    polygonOffsetUnits: 2,
-  });
-  planetGroup.add(new THREE.Mesh(coreGeo, coreMat));
-  disposables.push(coreGeo, coreMat);
-
-  // 2. 极细建筑制图经纬线框骨架
-  const cageGroup = new THREE.Group();
-  const cageMat = new THREE.LineBasicMaterial({
-    color: palette.wireColor,
-    transparent: true,
-    opacity: darkMode ? 0.24 : 0.2,
-  });
-  disposables.push(cageMat);
-
-  for (const latDeg of [-42, 0, 42]) {
-    const lat = (latDeg * Math.PI) / 180;
-    const rLat = Math.cos(lat) * R * 0.985;
-    const yLat = Math.sin(lat) * R * 0.985;
-    const pts = [];
-    for (let i = 0; i <= 72; i += 1) {
-      const a = (i / 72) * Math.PI * 2;
-      pts.push(new THREE.Vector3(Math.cos(a) * rLat, yLat, Math.sin(a) * rLat));
-    }
-    const g = new THREE.BufferGeometry().setFromPoints(pts);
-    cageGroup.add(new THREE.Line(g, cageMat));
-    disposables.push(g);
-  }
-  for (let m = 0; m < 4; m += 1) {
-    const az = (m / 4) * Math.PI;
-    const pts = [];
-    for (let i = 0; i <= 72; i += 1) {
-      const a = (i / 72) * Math.PI * 2;
-      pts.push(
-        new THREE.Vector3(
-          Math.cos(a) * Math.cos(az) * R * 0.985,
-          Math.sin(a) * R * 0.985,
-          Math.cos(a) * Math.sin(az) * R * 0.985
-        )
-      );
-    }
-    const g = new THREE.BufferGeometry().setFromPoints(pts);
-    cageGroup.add(new THREE.Line(g, cageMat));
-    disposables.push(g);
-  }
-  planetGroup.add(cageGroup);
-
-  // 3. 5 条球面经纬文字带 + 2 条向外倾斜悬浮的文字星环（纯黑白灰主调，仅主环分隔符极克制点缀蓝）
-  const bandConfigs = [
-    { type: 'lat', lat: 0, radius: R * 1.03, height: 2.35, speed: 0.11, fontSize: 38, accentDivider: true, targetOp: 0.96, delay: 0.18 },
-    { type: 'lat', lat: 24, radius: R * 0.94, height: 1.9, speed: -0.085, fontSize: 32, accentDivider: false, targetOp: 0.84, delay: 0.25 },
-    { type: 'lat', lat: -24, radius: R * 0.94, height: 1.9, speed: 0.08, fontSize: 32, accentDivider: false, targetOp: 0.84, delay: 0.3 },
-    { type: 'lat', lat: 47, radius: R * 0.72, height: 1.55, speed: 0.1, fontSize: 28, accentDivider: false, targetOp: 0.64, delay: 0.36 },
-    { type: 'lat', lat: -47, radius: R * 0.72, height: 1.55, speed: -0.095, fontSize: 28, accentDivider: false, targetOp: 0.64, delay: 0.42 },
-    { type: 'orbit', radius: R * 1.44, height: 1.85, tiltX: 0.4, tiltZ: 0.22, speed: -0.13, fontSize: 30, accentDivider: true, targetOp: 0.9, delay: 0.46 },
-    { type: 'orbit', radius: R * 1.68, height: 1.5, tiltX: -0.32, tiltZ: -0.36, speed: 0.09, fontSize: 26, accentDivider: false, targetOp: 0.6, delay: 0.54 },
-  ];
-
-  const rotatingBands = [];
-  const allLines = extractPlanetLines(rawText, node);
-
-  bandConfigs.forEach((cfg, idx) => {
-    const slice = [];
-    for (let k = 0; k < 4; k += 1) {
-      slice.push(allLines[(idx * 3 + k) % allLines.length]);
-    }
-    const tex = createTypographyBandTexture(slice, {
-      darkMode,
-      accentDivider: cfg.accentDivider,
-      fontSize: cfg.fontSize,
-      repeat: 2,
-    });
-    const bandGeo = new THREE.CylinderGeometry(cfg.radius, cfg.radius, cfg.height, 72, 1, true);
-    const bandMat = new THREE.MeshBasicMaterial({
-      map: tex,
-      transparent: true,
-      opacity: 0,
-      side: THREE.FrontSide,
-      depthWrite: false,
-    });
-    const bandMesh = new THREE.Mesh(bandGeo, bandMat);
-
-    let holder = bandMesh;
-    if (cfg.type === 'lat') {
-      bandMesh.position.y = Math.sin((cfg.lat * Math.PI) / 180) * R * 1.01;
-      planetGroup.add(bandMesh);
-    } else {
-      holder = new THREE.Group();
-      holder.rotation.x = cfg.tiltX;
-      holder.rotation.z = cfg.tiltZ;
-      holder.add(bandMesh);
-      const ringPts = [];
-      for (let i = 0; i <= 84; i += 1) {
-        const a = (i / 84) * Math.PI * 2;
-        ringPts.push(new THREE.Vector3(Math.cos(a) * (cfg.radius + 0.36), 0, Math.sin(a) * (cfg.radius + 0.36)));
-      }
-      const ringGeo = new THREE.BufferGeometry().setFromPoints(ringPts);
-      const ringMat = new THREE.LineBasicMaterial({
-        color: cfg.accentDivider ? palette.accentColor : palette.wireColor,
-        transparent: true,
-        opacity: cfg.accentDivider ? 0.42 : 0.22,
-      });
-      holder.add(new THREE.Line(ringGeo, ringMat));
-      planetGroup.add(holder);
-      disposables.push(ringGeo, ringMat);
-    }
-
-    rotatingBands.push({
-      mesh: bandMesh,
-      holder,
-      mat: bandMat,
-      cfg,
-      tex,
-    });
-    disposables.push(bandGeo, bandMat);
-  });
-
-  // 4. 外围极细赤道刻度外环
-  const outerR = R * 1.24;
-  const tickPts = [];
-  for (let i = 0; i < 48; i += 1) {
-    const a = (i / 48) * Math.PI * 2;
-    const len = i % 6 === 0 ? 0.65 : 0.28;
-    tickPts.push(
-      new THREE.Vector3(Math.cos(a) * outerR, 0, Math.sin(a) * outerR),
-      new THREE.Vector3(Math.cos(a) * (outerR + len), 0, Math.sin(a) * (outerR + len))
-    );
-  }
-  const tickGeo = new THREE.BufferGeometry().setFromPoints(tickPts);
-  const tickMat = new THREE.LineBasicMaterial({
-    color: palette.wireColor,
-    transparent: true,
-    opacity: 0.34,
-  });
-  planetGroup.add(new THREE.LineSegments(tickGeo, tickMat));
-  disposables.push(tickGeo, tickMat);
-
-  return {
-    group: planetGroup,
-    cageGroup,
-    rotatingBands,
-    /**
-     * 正文加载完成后无感热替换环带文字纹理（零卡顿、不重建星球）
-     */
-    updateText(nextRawText) {
-      const nextLines = extractPlanetLines(nextRawText, node);
-      rotatingBands.forEach((rb, idx) => {
-        const slice = [];
-        for (let k = 0; k < 4; k += 1) {
-          slice.push(nextLines[(idx * 3 + k) % nextLines.length]);
-        }
-        const newTex = createTypographyBandTexture(slice, {
-          darkMode,
-          accentDivider: rb.cfg.accentDivider,
-          fontSize: rb.cfg.fontSize,
-          repeat: 2,
-        });
-        const oldTex = rb.tex;
-        rb.tex = newTex;
-        rb.mat.map = newTex;
-        rb.mat.needsUpdate = true;
-        oldTex?.dispose();
-      });
-    },
-    dispose() {
-      for (const rb of rotatingBands) rb.tex?.dispose();
-      for (const d of disposables) d.dispose?.();
-    },
-  };
-}
-
-function buildSpatialLayout(nodes = [], fileMetaMap = new Map()) {
-  const grouped = new Map();
-  for (const node of nodes) {
-    const name = node.group || 'OTHER';
-    if (!grouped.has(name)) grouped.set(name, []);
-    grouped.get(name).push(node);
-  }
-
-  const orderedGroups = [...grouped.entries()].sort(([a], [b]) => {
-    const aOrder = Object.keys(GROUP_SECTOR).indexOf(a);
-    const bOrder = Object.keys(GROUP_SECTOR).indexOf(b);
-    if (aOrder >= 0 && bOrder >= 0) return aOrder - bOrder;
-    if (aOrder >= 0) return -1;
-    if (bOrder >= 0) return 1;
-    return a.localeCompare(b);
-  });
-  const out = [];
-  const byId = new Map();
-  const groupClusters = [];
-  let extraGroupIndex = 0;
-
-  for (const [name, rawNodes] of orderedGroups) {
-    const list = [...rawNodes].sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    const sector = GROUP_SECTOR[name] || (() => {
-      const index = extraGroupIndex++;
-      return {
-        r: 58 + (index % 2) * 14,
-        az: index * 1.37 + 0.6,
-        elev: ((index % 3) - 1) * 0.22,
-        code: String(8 + index).padStart(2, '0'),
-        title: name,
-      };
-    })();
-    const count = list.length;
-    const center = new THREE.Vector3(
-      Math.cos(sector.az) * Math.cos(sector.elev) * sector.r,
-      Math.sin(sector.elev) * sector.r,
-      Math.sin(sector.az) * Math.cos(sector.elev) * sector.r,
-    );
-    const spreadRadius = Math.min(22, 6.8 + Math.sqrt(count) * 4.5);
-    const clusterNodes = [];
-
-    list.forEach((node, index) => {
-      const radius = nodeRadius3D(node.chars, node.tier, node.aggregateCount);
-      let position;
-      if (name === 'MEMORY' && count === 1) {
-        position = new THREE.Vector3(0, 3, 0);
-      } else if (count === 1) {
-        position = center.clone();
-      } else {
-        const seed = hashStr(node.path || node.id);
-        const localRadius = spreadRadius * (0.35 + 0.65 * Math.sqrt((index + 0.5) / count));
-        const theta = index * 2.39996323 + seed * 0.7;
-        const phi = ((index / Math.max(1, count - 1)) - 0.5) * 1.02;
-        position = center.clone().add(new THREE.Vector3(
-          Math.cos(theta) * Math.cos(phi) * localRadius,
-          Math.sin(phi) * localRadius * 0.76,
-          Math.sin(theta) * Math.cos(phi) * localRadius,
-        ));
-      }
-
-      const fileMeta = fileMetaMap.get(node.path);
-      const placed = {
-        ...node,
-        x: position.x,
-        y: position.y,
-        z: position.z,
-        radius,
-        limit: fileMeta?.limit || null,
-        bodyChars: fileMeta?.bodyChars ?? node.chars,
-        limitUsageRatio: fileMeta?.limitUsageRatio ?? 0,
-        overLimit: Boolean(fileMeta?.overLimit),
-      };
-      out.push(placed);
-      clusterNodes.push(placed);
-      byId.set(placed.id, placed);
-    });
-
-    const padding = count === 1 ? 13 : spreadRadius + 10;
-    const half = Math.max(24, padding);
-    const minX = Math.min(center.x - half, ...clusterNodes.map((node) => node.x - node.radius - 5));
-    const maxX = Math.max(center.x + half, ...clusterNodes.map((node) => node.x + node.radius + 5));
-    const minY = Math.min(center.y - half * 0.55, ...clusterNodes.map((node) => node.y - node.radius - 8));
-    const maxY = Math.max(center.y + half * 0.55, ...clusterNodes.map((node) => node.y + node.radius + 8));
-    const minZ = Math.min(center.z - half, ...clusterNodes.map((node) => node.z - node.radius - 5));
-    const maxZ = Math.max(center.z + half, ...clusterNodes.map((node) => node.z + node.radius + 5));
-    const corners = [];
-    for (const x of [minX, maxX]) {
-      for (const y of [minY, maxY]) {
-        for (const z of [minZ, maxZ]) corners.push({ x, y, z });
-      }
-    }
-    groupClusters.push({
-      name,
-      code: sector.code || '08',
-      title: sector.title || name,
-      count,
-      nodeIds: clusterNodes.map((node) => node.id),
-      center: { x: center.x, y: center.y, z: center.z },
-      minX, maxX, minY, maxY, minZ, maxZ,
-      corners,
-    });
-  }
-
-  const bounds = out.reduce((value, node) => ({
-    minX: Math.min(value.minX, node.x - node.radius),
-    maxX: Math.max(value.maxX, node.x + node.radius),
-    minY: Math.min(value.minY, node.y - node.radius),
-    maxY: Math.max(value.maxY, node.y + node.radius),
-    minZ: Math.min(value.minZ, node.z - node.radius),
-    maxZ: Math.max(value.maxZ, node.z + node.radius),
-  }), { minX: 0, maxX: 0, minY: 0, maxY: 0, minZ: 0, maxZ: 0 });
-
-  return { nodes: out, byId, groupClusters, bounds };
-}
-
-/**
- * 中性色为主；节点层级由体量、线型与空间位置区分，不依赖高饱和色。
- */
-function getMonochromePalette(dark) {
+function getTopoPalette(dark) {
   if (dark) {
     return {
       isDark: true,
-      occlusionBg: 0x111518,
-      wireColor: 0x59646a,
-      coreFill: 0xd7dcdf,
-      coreFillDim: 0x454c51,
-      coreStroke: 0x93a0a6,
-      extFill: 0x737d83,
-      extFillLit: 0xc4cace,
-      extStroke: 0xa0a9ad,
-      skillFill: 0x353c41,
-      skillStroke: 0x98a2a6,
-      skillDot: 0x938d7c,
-      accentColor: 0x8298a4,
-      edgeBase: 0x77848a,
-      edgeBaseOpacity: 0.23,
-      edgeDimOpacity: 0.055,
-      edgeActiveOpacity: 0.54,
-      capOk: 0x8298a4,
-      capWarn: 0xa69c83,
-      capOver: 0xa77f7b,
+      gridMajor: 0x242830,
+      gridMinor: 0x191c22,
+      plateFill: 0x15181e,
+      plateBorder: 0x4b5563,
+      plateBorderCore: 0x3b66f5,
+      contourLow: 0x262c36,
+      contourMid: 0x35486e,
+      contourHigh: 0x3b66f5,
+      contourCyan: 0x38bdf8,
+      modelExternal: 0xd7dbe0,
+      modelExternalEdge: 0x8b95a5,
+      modelCore: 0xdbe6ff,
+      modelCoreCap: 0x3b66f5,
+      modelCoreEdge: 0x6085ff,
+      modelSkill: 0xf7e4b5,
+      modelSkillEdge: 0xefc15d,
+      modelAggregate: 0x262a33,
+      modelAggregateEdge: 0x9aa3b0,
+      modelSelected: 0x3b66f5,
+      modelChanged: 0x38bdf8,
+      modelOverLimit: 0xf87171,
+      edgeIdle: 0x4b5563,
+      edgeActive: 0x6085ff,
+      edgeChanged: 0x38bdf8,
+      ambientLight: 0xdce4f0,
+      dirLight: 0xffffff,
+      rimLight: 0x6085ff,
     };
   }
   return {
     isDark: false,
-    occlusionBg: 0xf4f5f4,
-    wireColor: 0x7f898d,
-    coreFill: 0x414a4e,
-    coreFillDim: 0xa8b0b2,
-    coreStroke: 0x66757a,
-    extFill: 0x9ca4a6,
-    extFillLit: 0x3f494d,
-    extStroke: 0x68757a,
-    skillFill: 0xdfe3e3,
-    skillStroke: 0x68757a,
-    skillDot: 0x8f8773,
-    accentColor: 0x607c88,
-    edgeBase: 0x879297,
-    edgeBaseOpacity: 0.24,
-    edgeDimOpacity: 0.07,
-    edgeActiveOpacity: 0.54,
-    capOk: 0x607c88,
-    capWarn: 0x8f836e,
-    capOver: 0x956d6a,
+    gridMajor: 0xd4d9e0,
+    gridMinor: 0xe6eaf0,
+    plateFill: 0xf1f4f8,
+    plateBorder: 0x94a3b8,
+    plateBorderCore: 0x2552eb,
+    contourLow: 0xd1d8e0,
+    contourMid: 0x93aef5,
+    contourHigh: 0x2552eb,
+    contourCyan: 0x0b7499,
+    modelExternal: 0xf8fafc,
+    modelExternalEdge: 0x64748b,
+    modelCore: 0xffffff,
+    modelCoreCap: 0x2552eb,
+    modelCoreEdge: 0x2552eb,
+    modelSkill: 0xfef9eb,
+    modelSkillEdge: 0xd49617,
+    modelAggregate: 0xe2e8f0,
+    modelAggregateEdge: 0x64748b,
+    modelSelected: 0x2552eb,
+    modelChanged: 0x0b7499,
+    modelOverLimit: 0xdc2626,
+    edgeIdle: 0x94a3b8,
+    edgeActive: 0x2552eb,
+    edgeChanged: 0x0b7499,
+    ambientLight: 0xffffff,
+    dirLight: 0xffffff,
+    rimLight: 0x93c5fd,
   };
 }
 
-function createCircleLine(radius, segments, material) {
-  const pts = [];
-  for (let i = 0; i <= segments; i += 1) {
-    const a = (i / segments) * Math.PI * 2;
-    pts.push(new THREE.Vector3(Math.cos(a) * radius, Math.sin(a) * radius, 0));
+function prismHeight(chars = 0, tier = 'external', aggregateCount = 0) {
+  if (aggregateCount > 0) {
+    return Math.min(11.5, 4.2 + Math.log2(aggregateCount + 1) * 1.45);
   }
-  const geo = new THREE.BufferGeometry().setFromPoints(pts);
-  return { line: new THREE.Line(geo, material), geo };
+  const c = Math.max(0, Number(chars) || 0);
+  const base = tier === 'core' ? 4.4 : tier === 'skill' ? 3.2 : 1.9;
+  const growth = Math.log10(c + 120) * 1.85;
+  return Math.min(12.5, Math.max(1.8, base + growth - 3.2));
 }
 
-/** Hairline filaments make each real relationship read as a neural bundle, not a bead chain. */
-function createNeuralStrands(curve, color, opacity, seed = 0) {
-  const samples = 28;
-  const strands = [];
-  const tangent = new THREE.Vector3();
-  const side = new THREE.Vector3();
-  const up = new THREE.Vector3(0, 1, 0);
-  for (const sign of [-1, 1]) {
-    const points = [];
-    for (let index = 0; index <= samples; index += 1) {
-      const t = index / samples;
-      curve.getTangent(t, tangent).normalize();
-      side.crossVectors(tangent, up).normalize();
-      if (side.lengthSq() < 0.001) side.set(1, 0, 0);
-      const wave = Math.sin(t * Math.PI) * (0.24 + 0.12 * Math.sin(t * Math.PI * 2 + seed));
-      const point = curve.getPoint(t).addScaledVector(side, sign * (0.72 + wave));
-      point.y += Math.sin(t * Math.PI) * Math.cos(seed + sign) * 0.18;
-      points.push(point);
+function prismFootprint(chars = 0, tier = 'external', aggregateCount = 0) {
+  if (aggregateCount > 0) return 3.2;
+  const c = Math.max(0, Number(chars) || 0);
+  if (tier === 'core') return c >= 6000 ? 2.85 : 2.45;
+  if (c >= 10000) return 2.55;
+  if (c >= 5000) return 2.15;
+  if (c >= 2000) return 1.85;
+  return 1.55;
+}
+
+/**
+ * 使用 Marching Squares 从高斯海拔场提取多层级等高线线段
+ */
+function buildContourSegments(peaks, worldHalf, resolution, levels, maxElevation) {
+  const step = (worldHalf * 2) / resolution;
+  const grid = new Float32Array((resolution + 1) * (resolution + 1));
+
+  for (let iz = 0; iz <= resolution; iz += 1) {
+    const z = -worldHalf + iz * step;
+    for (let ix = 0; ix <= resolution; ix += 1) {
+      const x = -worldHalf + ix * step;
+      let h = 0;
+      for (let p = 0; p < peaks.length; p += 1) {
+        const pk = peaks[p];
+        const dx = x - pk.x;
+        const dz = z - pk.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < pk.cutoff2) {
+          h += pk.amp * Math.exp(-d2 / pk.sigma2);
+        }
+      }
+      grid[iz * (resolution + 1) + ix] = h;
     }
-    const geometry = new THREE.BufferGeometry().setFromPoints(points);
-    const material = new THREE.LineBasicMaterial({
-      color,
-      transparent: true,
-      opacity: opacity * 0.52,
-      depthWrite: false,
-    });
-    strands.push({ line: new THREE.Line(geometry, material), material });
   }
-  return strands;
+
+  let peakMax = 0.001;
+  for (let i = 0; i < grid.length; i += 1) {
+    if (grid[i] > peakMax) peakMax = grid[i];
+  }
+
+  const interp = (a, b, va, vb, iso) => {
+    const denom = vb - va;
+    if (Math.abs(denom) < 1e-6) return (a + b) * 0.5;
+    const t = Math.max(0, Math.min(1, (iso - va) / denom));
+    return a + (b - a) * t;
+  };
+
+  const results = [];
+  for (let li = 0; li < levels.length; li += 1) {
+    const ratio = levels[li];
+    const iso = peakMax * ratio;
+    const y = ratio * maxElevation;
+    const positions = [];
+
+    for (let iz = 0; iz < resolution; iz += 1) {
+      const z0 = -worldHalf + iz * step;
+      const z1 = z0 + step;
+      for (let ix = 0; ix < resolution; ix += 1) {
+        const x0 = -worldHalf + ix * step;
+        const x1 = x0 + step;
+        const i00 = iz * (resolution + 1) + ix;
+        const v00 = grid[i00];
+        const v10 = grid[i00 + 1];
+        const v11 = grid[i00 + (resolution + 1) + 1];
+        const v01 = grid[i00 + (resolution + 1)];
+
+        const pts = [];
+        if ((v00 < iso) !== (v10 < iso)) pts.push([interp(x0, x1, v00, v10, iso), z0]);
+        if ((v10 < iso) !== (v11 < iso)) pts.push([x1, interp(z0, z1, v10, v11, iso)]);
+        if ((v11 < iso) !== (v01 < iso)) pts.push([interp(x1, x0, v11, v01, iso), z1]);
+        if ((v01 < iso) !== (v00 < iso)) pts.push([x0, interp(z1, z0, v01, v00, iso)]);
+
+        if (pts.length === 2) {
+          positions.push(pts[0][0], y, pts[0][1], pts[1][0], y, pts[1][1]);
+        } else if (pts.length === 4) {
+          positions.push(pts[0][0], y, pts[0][1], pts[1][0], y, pts[1][1]);
+          positions.push(pts[2][0], y, pts[2][1], pts[3][0], y, pts[3][1]);
+        }
+      }
+    }
+    results.push({ ratio, y, positions });
+  }
+
+  return {
+    levels: results,
+    sampleHeight: (x, z) => {
+      let h = 0;
+      for (let p = 0; p < peaks.length; p += 1) {
+        const pk = peaks[p];
+        const dx = x - pk.x;
+        const dz = z - pk.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < pk.cutoff2) {
+          h += pk.amp * Math.exp(-d2 / pk.sigma2);
+        }
+      }
+      return Math.min(maxElevation, (h / peakMax) * maxElevation);
+    },
+  };
+}
+
+function mapLayoutToWorld(graph, graphLayout) {
+  const nodes = graph?.nodes || [];
+  const bounds = graphLayout?.bounds || { x: -300, y: -220, w: 600, h: 440 };
+  const cx = bounds.x + bounds.w / 2;
+  const cy = bounds.y + bounds.h / 2;
+  const span = Math.max(bounds.w || 1, bounds.h || 1, 260);
+  const scale = 88 / span;
+
+  const worldNodes = [];
+  const worldNodeMap = new Map();
+
+  nodes.forEach((node, idx) => {
+    const laid = graphLayout?.nodeMap?.get(node.id);
+    let wx;
+    let wz;
+    if (laid) {
+      wx = (laid.x - cx) * scale;
+      wz = (laid.y - cy) * scale;
+    } else {
+      const angle = idx * 2.39996;
+      const dist = 6 + Math.sqrt(idx) * 7.5;
+      wx = Math.cos(angle) * dist;
+      wz = Math.sin(angle) * dist;
+    }
+    const item = {
+      ...node,
+      wx,
+      wz,
+      overLimit: Boolean(laid?.overLimit || node.overLimit),
+      limitUsageRatio: laid?.limitUsageRatio ?? node.limitUsageRatio ?? 0,
+    };
+    worldNodes.push(item);
+    worldNodeMap.set(node.id, item);
+  });
+
+  const worldBoxes = (graphLayout?.boxes || []).map((b) => ({
+    ...b,
+    minX: (b.minX - cx) * scale,
+    maxX: (b.maxX - cx) * scale,
+    minZ: (b.minY - cy) * scale,
+    maxZ: (b.maxY - cy) * scale,
+    cx: ((b.minX + b.maxX) / 2 - cx) * scale,
+    cz: ((b.minY + b.maxY) / 2 - cy) * scale,
+  }));
+
+  return { worldNodes, worldNodeMap, worldBoxes };
 }
 
 export default function MemorySpace3D({
@@ -574,1320 +274,846 @@ export default function MemorySpace3D({
 }) {
   const mountRef = useRef(null);
   const labelLayerRef = useRef(null);
-  const viewfinderLayerRef = useRef(null);
+  const sectorLayerRef = useRef(null);
   const angleReadoutRef = useRef(null);
-  const controlsRef = useRef(null);
   const cameraRef = useRef(null);
-  const resetCamRef = useRef(null);
-  const exitFocusRef = useRef(null);
-  const selectionHandlerRef = useRef(null);
-  const focusNodeHandlerRef = useRef(null);
+  const controlsRef = useRef(null);
 
-  // 用 ref 隔离外部回调与 bodyId，彻底杜绝父组件重渲染触发 Three.js 重建和视角弹回原位！
-  const bodyIdRef = useRef(bodyId);
+  const onSelectNodeRef = useRef(onSelectNode);
   const onOpenFileRef = useRef(onOpenFile);
   const onWebglFallbackRef = useRef(onWebglFallback);
-  const onSelectNodeRef = useRef(onSelectNode);
-  const onSwitchTo2DRef = useRef(onSwitchTo2D);
-  const onToggleAutoRotateRef = useRef(onToggleAutoRotate);
-  bodyIdRef.current = bodyId;
+  onSelectNodeRef.current = onSelectNode;
   onOpenFileRef.current = onOpenFile;
   onWebglFallbackRef.current = onWebglFallback;
-  onSelectNodeRef.current = onSelectNode;
-  onSwitchTo2DRef.current = onSwitchTo2D;
-  onToggleAutoRotateRef.current = onToggleAutoRotate;
-
-  const hoveredIdRef = useRef(null);
-  const focusedIdRef = useRef(null);
-  const activeSetRef = useRef(new Set());
-  const recallSetRef = useRef(new Set());
-  const matchingSetRef = useRef(new Set());
-  const selectedIdRef = useRef(selectedNodeId);
-  selectedIdRef.current = selectedNodeId;
 
   const [darkMode, setDarkMode] = useState(() => isDarkThemeNow());
-  const autoRotateRef = useRef(autoRotate);
-  const reducedMotionRef = useRef(false);
   const [hoveredNode, setHoveredNode] = useState(null);
-  const [focusedNode, setFocusedNode] = useState(null);
-  const [loadingPlanet, setLoadingPlanet] = useState(false);
-  const [webglFailed, setWebglFailed] = useState(false);
+  const [viewPreset, setViewPreset] = useState('iso'); // iso | top
 
+  const hoveredIdRef = useRef('');
+  const selectedIdRef = useRef(selectedNodeId);
+  selectedIdRef.current = selectedNodeId;
+  const autoRotateRef = useRef(autoRotate);
+  autoRotateRef.current = autoRotate;
+
+  const highlightedSet = useMemo(() => new Set(highlightedPaths || []), [highlightedPaths]);
+  const activitySet = useMemo(() => new Set(activityPaths || []), [activityPaths]);
+  const highlightedRef = useRef(highlightedSet);
+  const activityRef = useRef(activitySet);
+  const matchingRef = useRef(matchingNodeIds);
+  highlightedRef.current = highlightedSet;
+  activityRef.current = activitySet;
+  matchingRef.current = matchingNodeIds;
+
+  // 监听宿主深浅主题变化
   useEffect(() => {
-    autoRotateRef.current = autoRotate;
-    if (controlsRef.current && !focusedIdRef.current) {
-      controlsRef.current.autoRotate = autoRotate && !reducedMotionRef.current;
-    }
-  }, [autoRotate]);
-
-  useEffect(() => {
-    const preference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
-    if (!preference) return undefined;
-
-    const syncPreference = () => {
-      reducedMotionRef.current = preference.matches;
-      if (controlsRef.current && !focusedIdRef.current) {
-        controlsRef.current.autoRotate = autoRotateRef.current && !preference.matches;
-      }
-    };
-    syncPreference();
-    preference.addEventListener?.('change', syncPreference);
-    return () => preference.removeEventListener?.('change', syncPreference);
-  }, []);
-
-  useEffect(() => {
-    if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return undefined;
+    if (typeof MutationObserver === 'undefined') return undefined;
     const sync = () => setDarkMode(isDarkThemeNow());
     const obs = new MutationObserver(sync);
-    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-    if (document.body) {
-      obs.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] });
-    }
+    if (document.body) obs.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] });
+    if (document.documentElement) obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     return () => obs.disconnect();
   }, []);
 
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.key === 'Escape' && focusedIdRef.current) {
-        exitFocusRef.current?.();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  const worldData = useMemo(() => mapLayoutToWorld(graph, graphLayout), [graph, graphLayout]);
+  const fileMetaMap = useMemo(() => new Map((files || []).map((f) => [f.path, f])), [files]);
 
-  // 稳定拓扑指纹：只有当记忆节点/边真正增删改时才触发重算，杜绝轮询或 Toast 引起视角重置！
-  const topologySignature = useMemo(() => {
-    const fileMap = new Map((files || []).map((f) => [f.path, f]));
-    const nSig = (graph?.nodes || [])
-      .map((n) => {
-        const fm = fileMap.get(n.path);
-        return `${n.id}|${n.path}|${n.label || ''}|${n.chars}|${n.tier}|${n.group}|${n.kind || ''}|${n.aggregateCount || 0}|${fm?.limit || 0}|${fm?.bodyChars ?? ''}|${Math.round((fm?.limitUsageRatio || 0) * 100)}|${Boolean(fm?.overLimit)}`;
-      })
-      .sort()
-      .join(';');
-    const eSig = (graph?.edges || [])
-      .map((e) => `${e.source}->${e.target}|${e.kind}|${e.count || e.weight || 1}`)
-      .sort()
-      .join(';');
-    return `${bodyId}::branch:${graph?.branchFocus?.id || ''}::${nSig}::${eSig}`;
-  }, [bodyId, graph, files]);
-
-  const stableData = useMemo(() => {
-    const fileMap = new Map((files || []).map((file) => [file.path, file]));
-    return {
-      layout: buildSpatialLayout(graph?.nodes || [], fileMap),
-      edges: graph?.edges || [],
-    };
-    // 仅在 topologySignature 真正变化时重建布局对象
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [topologySignature]);
-
-  const { layout, edges } = stableData;
-
-  useEffect(() => {
-    recallSetRef.current = new Set(activityPaths || []);
-    activeSetRef.current = new Set([...(activityPaths || []), ...(highlightedPaths || [])]);
-    matchingSetRef.current = new Set(matchingNodeIds || []);
-  }, [activityPaths, highlightedPaths, matchingNodeIds]);
-
-  const stats = useMemo(() => {
-    const nodes = graph?.nodes || [];
-    return {
-      core: nodes.filter((node) => node.tier === 'core').length,
-      skill: nodes.filter((node) => node.tier === 'skill').length,
-      external: nodes.filter((node) => node.tier !== 'core' && node.tier !== 'skill').length,
-      edges: (graph?.edges || []).length,
-    };
-  }, [graph?.nodes, graph?.edges]);
-
-  const focusedNeighborCount = useMemo(() => {
-    if (!focusedNode) return 0;
-    const s = new Set();
-    for (const e of edges) {
-      if (e.source === focusedNode.id) s.add(e.target);
-      if (e.target === focusedNode.id) s.add(e.source);
-    }
-    return s.size;
-  }, [focusedNode, edges]);
-
-  // 主 Three.js 场景：仅依赖 topologySignature 与 darkMode（彻底解决旋转回弹问题！）
+  // 主 Three.js 场景构建
   useEffect(() => {
     const container = mountRef.current;
-    if (!container || typeof window === 'undefined') return undefined;
+    if (!container) return undefined;
 
-    const reducedMotion = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
-    const palette = getMonochromePalette(darkMode);
+    const width = Math.max(container.clientWidth || 640, 240);
+    const height = Math.max(container.clientHeight || 460, 240);
+    const palette = getTopoPalette(darkMode);
 
     let renderer;
     try {
-      renderer = new THREE.WebGPURenderer({
+      renderer = new THREE.WebGLRenderer({
         antialias: true,
         alpha: true,
         powerPreference: 'high-performance',
       });
     } catch {
-      try {
-        renderer = new WebGLRenderer({
-          antialias: true,
-          alpha: true,
-          powerPreference: 'high-performance',
-        });
-      } catch {
-        setWebglFailed(true);
-        onWebglFallbackRef.current?.();
-        return undefined;
-      }
+      onWebglFallbackRef.current?.();
+      return undefined;
     }
 
-    const width = Math.max(200, container.clientWidth);
-    const height = Math.max(200, container.clientHeight);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, layout.nodes.length > 400 ? 1.5 : 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(width, height);
     renderer.setClearColor(0x000000, 0);
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
-    container.dataset.renderer = renderer.isWebGPURenderer ? 'webgpu-pending' : 'webgl';
 
     const scene = new THREE.Scene();
-    scene.add(new THREE.HemisphereLight(0xe2e6e7, 0x151a1d, 1.05));
-    const keyLight = new THREE.DirectionalLight(0xf1f3f3, 1.55);
-    keyLight.position.set(-1.3, 1.8, 1.2);
-    scene.add(keyLight);
-    const rimLight = new THREE.DirectionalLight(palette.accentColor, 0.36);
-    rimLight.position.set(0.7, 0.8, -1.4);
-    scene.add(rimLight);
 
-    // A quiet datum axis anchors the floating memory field without adding a second graphic layer.
-    const datumMaterial = new THREE.LineBasicMaterial({
-      color: palette.wireColor,
-      transparent: true,
-      opacity: darkMode ? 0.14 : 0.2,
-      depthWrite: false,
-    });
-    const datumGeometry = new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(-124, -22, 0), new THREE.Vector3(124, -22, 0),
-      new THREE.Vector3(0, -22, -124), new THREE.Vector3(0, -22, 124),
-    ]);
-    scene.add(new THREE.LineSegments(datumGeometry, datumMaterial));
-
-    const dustCount = Math.min(220, Math.max(120, layout.nodes.length * 3));
-    const dustPositions = new Float32Array(dustCount * 3);
-    const fieldRadius = Math.max(112, Math.hypot(layout.bounds.maxX, layout.bounds.maxZ) * 1.3 + 30);
-    for (let index = 0; index < dustCount; index += 1) {
-      const u = hashStr(`dust-a-${index}`);
-      const v = hashStr(`dust-b-${index}`);
-      const w = hashStr(`dust-c-${index}`);
-      const azimuth = u * Math.PI * 2;
-      const elevation = Math.acos(2 * v - 1);
-      const radius = fieldRadius * (0.36 + w * 0.64);
-      dustPositions[index * 3] = radius * Math.sin(elevation) * Math.cos(azimuth);
-      dustPositions[index * 3 + 1] = radius * Math.cos(elevation) * 0.52;
-      dustPositions[index * 3 + 2] = radius * Math.sin(elevation) * Math.sin(azimuth);
-    }
-    const dustGeometry = new THREE.BufferGeometry();
-    dustGeometry.setAttribute('position', new THREE.BufferAttribute(dustPositions, 3));
-    scene.add(new THREE.Points(dustGeometry, new THREE.PointsMaterial({
-      color: palette.wireColor,
-      size: 1.1,
-      transparent: true,
-      opacity: darkMode ? 0.22 : 0.16,
-      depthWrite: false,
-      sizeAttenuation: true,
-    })));
-
-    // Keep a narrow perspective and the original oblique survey angle; only expand the distance as the map grows.
-    const camera = new THREE.PerspectiveCamera(26, width / height, 0.5, Math.max(1600, fieldRadius * 12));
-    const verticalFov = (camera.fov * Math.PI) / 180;
-    const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * (width / height));
-    const defaultTarget = new THREE.Vector3(0, 2, 0);
-    const viewDirection = new THREE.Vector3(0.16, 0.34, 1).normalize();
-    const cameraRight = new THREE.Vector3(0, 1, 0).cross(viewDirection).normalize();
-    const cameraUp = viewDirection.clone().cross(cameraRight).normalize();
-    const fitPoints = [];
-    for (const x of [layout.bounds.minX, layout.bounds.maxX]) {
-      for (const y of [layout.bounds.minY, layout.bounds.maxY]) {
-        for (const z of [layout.bounds.minZ, layout.bounds.maxZ]) fitPoints.push(new THREE.Vector3(x, y, z));
-      }
-    }
-    for (const cluster of layout.groupClusters) {
-      for (const corner of cluster.corners) fitPoints.push(new THREE.Vector3(corner.x, corner.y, corner.z));
-    }
-    const fitDistance = fitPoints.reduce((distance, point) => {
-      const relative = point.clone().sub(defaultTarget);
-      const depthOffset = relative.dot(viewDirection);
-      const horizontalDistance = Math.abs(relative.dot(cameraRight)) / Math.tan(horizontalFov / 2);
-      const verticalDistance = Math.abs(relative.dot(cameraUp)) / Math.tan(verticalFov / 2);
-      return Math.max(distance, depthOffset + Math.max(horizontalDistance, verticalDistance));
-    }, 152);
-    const defaultDist = Math.max(152, fitDistance * 1.1);
-    const defaultCamPos = new THREE.Vector3(defaultDist * 0.16, defaultDist * 0.34 + 2, defaultDist);
-    camera.position.copy(defaultCamPos);
+    const camera = new THREE.PerspectiveCamera(36, width / height, 0.5, 600);
+    camera.position.set(0, 68, 86);
     cameraRef.current = camera;
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
-    controls.dampingFactor = 0.055;
-    controls.rotateSpeed = 0.62;
-    controls.zoomSpeed = 0.85;
-    controls.panSpeed = 0.58;
-    controls.minDistance = 26;
-    controls.maxDistance = Math.max(620, defaultDist * 3.2);
-    controls.minPolarAngle = Math.PI * 0.2;
-    controls.maxPolarAngle = Math.PI * 0.65;
-    controls.autoRotate = !reducedMotion && autoRotateRef.current;
-    controls.autoRotateSpeed = 0.22;
-    controls.target.copy(defaultTarget);
+    controls.dampingFactor = 0.08;
+    controls.enableZoom = false; // 统一使用自定义平滑缩放，避免触控板跳跃
+    controls.maxPolarAngle = Math.PI * 0.475;
+    controls.minPolarAngle = 0.06;
+    controls.minDistance = 24;
+    controls.maxDistance = 195;
+    controls.target.set(0, 2, 0);
     controlsRef.current = controls;
 
-    // 统一时间轴丝滑过渡控制器（680ms easeInOutCubic，绝无跳帧和卡顿）
-    let camTween = null;
-    let savedOverviewPose = null; // 记住点击前的用户视角，退出时优雅回到原视角！
-    let activePlanet = null; // { nodeId, holder, instance, opening, startAt, duration, t }
+    // 建筑白模柔和照明系统（无高光塑料感）
+    const hemi = new THREE.HemisphereLight(palette.ambientLight, palette.isDark ? 0x1a2028 : 0xc8d0cc, palette.isDark ? 0.95 : 1.12);
+    scene.add(hemi);
 
-    const disposePlanet = () => {
-      if (!activePlanet) return;
-      scene.remove(activePlanet.holder);
-      activePlanet.instance.dispose();
-      activePlanet = null;
+    const dir = new THREE.DirectionalLight(palette.dirLight, palette.isDark ? 1.15 : 0.95);
+    dir.position.set(42, 78, 48);
+    scene.add(dir);
+
+    const rim = new THREE.DirectionalLight(palette.rimLight, palette.isDark ? 0.45 : 0.3);
+    rim.position.set(-55, 34, -40);
+    scene.add(rim);
+
+    const disposables = [];
+    const track = (obj) => {
+      disposables.push(obj);
+      return obj;
     };
 
-    const startCamTween = (toPos, toTarget, duration = 680) => {
-      camTween = {
-        startAt: performance.now(),
-        duration: reducedMotion ? 1 : duration,
-        fromPos: camera.position.clone(),
-        toPos: toPos.clone(),
-        fromTarget: controls.target.clone(),
-        toTarget: toTarget.clone(),
-      };
-    };
-    if (graph?.branchFocus) {
-      camera.position.copy(defaultCamPos.clone().multiplyScalar(1.34));
-      startCamTween(defaultCamPos, defaultTarget, 720);
+    const { worldNodes, worldNodeMap, worldBoxes } = worldData;
+
+    // 1. 构造测绘底盘与刻度圆环（终末地战术沙盘基准）
+    const baseGroup = new THREE.Group();
+    scene.add(baseGroup);
+
+    const worldHalf = 62;
+    // 细密坐标网格（仅外围柔和呈现）
+    const gridHelper = new THREE.GridHelper(worldHalf * 2, 24, palette.gridMajor, palette.gridMinor);
+    gridHelper.position.y = -0.15;
+    if (Array.isArray(gridHelper.material)) {
+      gridHelper.material.forEach((m) => {
+        m.transparent = true;
+        m.opacity = palette.isDark ? 0.45 : 0.65;
+      });
+    } else {
+      gridHelper.material.transparent = true;
+      gridHelper.material.opacity = palette.isDark ? 0.45 : 0.65;
+    }
+    baseGroup.add(gridHelper);
+
+    // 圆形战术测绘外环与方位刻度
+    for (const ringRadius of [22, 44, 60]) {
+      const ringPts = [];
+      const segs = 96;
+      for (let i = 0; i <= segs; i += 1) {
+        const a = (i / segs) * Math.PI * 2;
+        ringPts.push(new THREE.Vector3(Math.cos(a) * ringRadius, -0.05, Math.sin(a) * ringRadius));
+      }
+      const ringGeo = track(new THREE.BufferGeometry().setFromPoints(ringPts));
+      const ringMat = track(new THREE.LineBasicMaterial({
+        color: ringRadius === 22 ? palette.plateBorderCore : palette.plateBorder,
+        transparent: true,
+        opacity: ringRadius === 22 ? 0.34 : 0.22,
+      }));
+      baseGroup.add(new THREE.Line(ringGeo, ringMat));
     }
 
-    const exitFocus = () => {
-      if (!focusedIdRef.current && !activePlanet) return;
-      focusedIdRef.current = null;
-      setFocusedNode(null);
-      setLoadingPlanet(false);
+    // 2. 基于节点密度与核心权重生成程序化等高线地形
+    const peaks = [];
+    for (const node of worldNodes) {
+      const weight = node.tier === 'core' ? 1.55 : node.kind === 'aggregate' ? 1.35 : 0.85;
+      const charBoost = Math.min(1.6, 0.55 + Math.log10((node.chars || 200) + 100) * 0.28);
+      const sigma = node.tier === 'core' ? 14.5 : node.kind === 'aggregate' ? 13 : 9.5;
+      peaks.push({
+        x: node.wx,
+        z: node.wz,
+        amp: weight * charBoost,
+        sigma2: sigma * sigma,
+        cutoff2: (sigma * 3.1) ** 2,
+      });
+    }
 
-      if (activePlanet) {
-        activePlanet.opening = false;
-        activePlanet.startAt = performance.now();
-        activePlanet.fromT = activePlanet.t;
-        activePlanet.duration = 560;
+    const maxElevation = 6.2;
+    const contourLevels = [0.12, 0.24, 0.36, 0.5, 0.64, 0.78, 0.9];
+    const contourField = buildContourSegments(peaks, worldHalf, 68, contourLevels, maxElevation);
+
+    const contourGroup = new THREE.Group();
+    scene.add(contourGroup);
+
+    for (const layer of contourField.levels) {
+      if (layer.positions.length === 0) continue;
+      const geo = track(new THREE.BufferGeometry());
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(layer.positions, 3));
+      const isHigh = layer.ratio >= 0.72;
+      const isMid = layer.ratio >= 0.45 && layer.ratio < 0.72;
+      const mat = track(new THREE.LineBasicMaterial({
+        color: isHigh ? palette.contourHigh : isMid ? palette.contourMid : palette.contourLow,
+        transparent: true,
+        opacity: isHigh ? (palette.isDark ? 0.78 : 0.72) : isMid ? 0.48 : 0.34,
+      }));
+      contourGroup.add(new THREE.LineSegments(geo, mat));
+    }
+
+    // 3. 语义分区测绘地坪框（Letta 分区秩序 × 莱茵生命编号地坪）
+    const sectorAnchors = [];
+    for (const box of worldBoxes) {
+      const w = Math.max(8, box.maxX - box.minX);
+      const d = Math.max(8, box.maxZ - box.minZ);
+      const y = box.isCoreGroup ? 0.12 : 0.04;
+
+      const corners = [
+        new THREE.Vector3(box.minX, y, box.minZ),
+        new THREE.Vector3(box.maxX, y, box.minZ),
+        new THREE.Vector3(box.maxX, y, box.maxZ),
+        new THREE.Vector3(box.minX, y, box.maxZ),
+        new THREE.Vector3(box.minX, y, box.minZ),
+      ];
+      const borderGeo = track(new THREE.BufferGeometry().setFromPoints(corners));
+      const borderMat = track(new THREE.LineBasicMaterial({
+        color: box.isCoreGroup ? palette.plateBorderCore : palette.plateBorder,
+        transparent: true,
+        opacity: box.isCoreGroup ? 0.65 : 0.38,
+      }));
+      baseGroup.add(new THREE.Line(borderGeo, borderMat));
+
+      // 极淡的半透明地坪板
+      const plateGeo = track(new THREE.PlaneGeometry(w, d));
+      const plateMat = track(new THREE.MeshBasicMaterial({
+        color: palette.plateFill,
+        transparent: true,
+        opacity: box.isCoreGroup ? 0.38 : 0.22,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }));
+      const plate = new THREE.Mesh(plateGeo, plateMat);
+      plate.rotation.x = -Math.PI / 2;
+      plate.position.set(box.cx, y - 0.02, box.cz);
+      baseGroup.add(plate);
+
+      // 四角 L 型测绘角标
+      const tick = Math.min(2.6, Math.min(w, d) * 0.18);
+      const tickPts = [
+        box.minX, y + 0.04, box.minZ, box.minX + tick, y + 0.04, box.minZ,
+        box.minX, y + 0.04, box.minZ, box.minX, y + 0.04, box.minZ + tick,
+        box.maxX, y + 0.04, box.minZ, box.maxX - tick, y + 0.04, box.minZ,
+        box.maxX, y + 0.04, box.minZ, box.maxX, y + 0.04, box.minZ + tick,
+        box.minX, y + 0.04, box.maxZ, box.minX + tick, y + 0.04, box.maxZ,
+        box.minX, y + 0.04, box.maxZ, box.minX, y + 0.04, box.maxZ - tick,
+        box.maxX, y + 0.04, box.maxZ, box.maxX - tick, y + 0.04, box.maxZ,
+        box.maxX, y + 0.04, box.maxZ, box.maxX, y + 0.04, box.maxZ - tick,
+      ];
+      const tickGeo = track(new THREE.BufferGeometry());
+      tickGeo.setAttribute('position', new THREE.Float32BufferAttribute(tickPts, 3));
+      const tickMat = track(new THREE.LineBasicMaterial({
+        color: box.isCoreGroup ? palette.plateBorderCore : palette.modelExternalEdge,
+        transparent: true,
+        opacity: 0.82,
+      }));
+      baseGroup.add(new THREE.LineSegments(tickGeo, tickMat));
+
+      sectorAnchors.push({
+        name: box.name,
+        code: SECTOR_CODES[box.name] || 'SEC-XX',
+        isCore: box.isCoreGroup,
+        pos: new THREE.Vector3(box.minX + 1.2, y + 0.4, box.minZ + 0.8),
+      });
+    }
+
+    // 4. 建筑白模棱柱节点（Architectural White Model Prisms）
+    const nodeGroup = new THREE.Group();
+    scene.add(nodeGroup);
+
+    const pickables = [];
+    const nodeVisuals = new Map();
+
+    for (const node of worldNodes) {
+      const groundY = Math.max(0.15, contourField.sampleHeight(node.wx, node.wz) * 0.72);
+      const isAggregate = node.kind === 'aggregate';
+      const isCore = node.tier === 'core';
+      const isSkill = node.tier === 'skill';
+      const h = prismHeight(node.chars, node.tier, isAggregate ? node.aggregateCount : 0);
+      const size = prismFootprint(node.chars, node.tier, isAggregate ? node.aggregateCount : 0);
+
+      const group = new THREE.Group();
+      group.position.set(node.wx, groundY, node.wz);
+      nodeGroup.add(group);
+
+      // 主几何体：核心与外部为建筑方柱，技能为六棱/八棱柱，聚合为阶梯叠层白模
+      const bodyGeo = isSkill
+        ? track(new THREE.CylinderGeometry(size * 0.56, size * 0.62, h, 6))
+        : track(new THREE.BoxGeometry(size, h, size));
+
+      const baseColor = isAggregate
+        ? palette.modelAggregate
+        : isCore
+          ? palette.modelCore
+          : isSkill
+            ? palette.modelSkill
+            : palette.modelExternal;
+
+      const bodyMat = track(new THREE.MeshStandardMaterial({
+        color: baseColor,
+        roughness: 0.88,
+        metalness: 0.04,
+        transparent: true,
+        opacity: 0.96,
+      }));
+
+      const mesh = new THREE.Mesh(bodyGeo, bodyMat);
+      mesh.position.y = h / 2;
+      mesh.userData = { nodeId: node.id, node };
+      group.add(mesh);
+      pickables.push(mesh);
+
+      // 锐利白模边缘棱线（EdgesGeometry）
+      const edgeGeo = track(new THREE.EdgesGeometry(bodyGeo));
+      const baseEdgeColor = isAggregate
+        ? palette.modelAggregateEdge
+        : isCore
+          ? palette.modelCoreEdge
+          : isSkill
+            ? palette.modelSkillEdge
+            : palette.modelExternalEdge;
+      const edgeMat = track(new THREE.LineBasicMaterial({
+        color: baseEdgeColor,
+        transparent: true,
+        opacity: isCore ? 0.95 : 0.75,
+      }));
+      const wire = new THREE.LineSegments(edgeGeo, edgeMat);
+      wire.position.y = h / 2;
+      group.add(wire);
+
+      // 核心记忆或聚合节点的双层建筑基座 / 顶盖标线
+      if (isCore || isAggregate) {
+        const plinthGeo = track(new THREE.BoxGeometry(size * 1.32, 0.32, size * 1.32));
+        const plinthEdgeGeo = track(new THREE.EdgesGeometry(plinthGeo));
+        const plinthLine = new THREE.LineSegments(
+          plinthEdgeGeo,
+          track(new THREE.LineBasicMaterial({
+            color: isCore ? palette.modelCoreCap : palette.modelAggregateEdge,
+            transparent: true,
+            opacity: 0.72,
+          })),
+        );
+        plinthLine.position.y = 0.16;
+        group.add(plinthLine);
       }
 
-      const backPos = savedOverviewPose?.pos || defaultCamPos;
-      const backTarget = savedOverviewPose?.target || defaultTarget;
-      startCamTween(backPos, backTarget, 620);
-      controls.minDistance = 26;
-      controls.maxDistance = Math.max(620, defaultDist * 3.2);
-      controls.minPolarAngle = Math.PI * 0.2;
-      controls.maxPolarAngle = Math.PI * 0.65;
-      controls.autoRotate = !reducedMotion && autoRotateRef.current;
-    };
-    exitFocusRef.current = exitFocus;
-
-    resetCamRef.current = () => {
-      if (focusedIdRef.current) {
-        exitFocus();
-      } else {
-        savedOverviewPose = null;
-        startCamTween(defaultCamPos, defaultTarget, 600);
+      // 顶面高亮薄帽（核心 / 超限告警）
+      const capColor = node.overLimit
+        ? palette.modelOverLimit
+        : isCore
+          ? palette.modelCoreCap
+          : isSkill
+            ? palette.modelSkillEdge
+            : null;
+      if (capColor !== null) {
+        const capGeo = isSkill
+          ? track(new THREE.CylinderGeometry(size * 0.57, size * 0.57, 0.22, 6))
+          : track(new THREE.BoxGeometry(size * 1.02, 0.22, size * 1.02));
+        const capMat = track(new THREE.MeshBasicMaterial({
+          color: capColor,
+          transparent: true,
+          opacity: 0.92,
+        }));
+        const capMesh = new THREE.Mesh(capGeo, capMat);
+        capMesh.position.y = h + 0.12;
+        group.add(capMesh);
       }
-    };
 
-    // 0ms 即时展开字符星球 + 后台无缝热替换真实正文（绝不等接口卡半拍！）
-    let planetReqSeq = 0;
-    const focusOnNode = (node) => {
-      if (!node) return;
-      const reqId = ++planetReqSeq;
-      if (!focusedIdRef.current) {
-        savedOverviewPose = {
-          pos: camera.position.clone(),
-          target: controls.target.clone(),
-        };
+      // 变更/选中脉冲等高环（默认隐藏，命中高亮或选中时升起）
+      const ringGeo = track(new THREE.RingGeometry(size * 0.78, size * 0.96, 4));
+      const ringMat = track(new THREE.MeshBasicMaterial({
+        color: palette.modelChanged,
+        transparent: true,
+        opacity: 0,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }));
+      const pulseRing = new THREE.Mesh(ringGeo, ringMat);
+      pulseRing.rotation.x = -Math.PI / 2;
+      pulseRing.rotation.z = Math.PI / 4;
+      pulseRing.position.y = 0.25;
+      group.add(pulseRing);
+
+      nodeVisuals.set(node.id, {
+        node,
+        group,
+        mesh,
+        bodyMat,
+        edgeMat,
+        pulseRing,
+        ringMat,
+        baseColor,
+        baseEdgeColor,
+        topPos: new THREE.Vector3(node.wx, groundY + h + 0.8, node.wz),
+        anchorPos: new THREE.Vector3(node.wx, groundY + h * 0.5, node.wz),
+        height: h,
+      });
+    }
+
+    // 5. 高空精密引用弧线（平时极低透明度保持画面干净，悬停/选中/变更时清晰亮起）
+    const edgeGroup = new THREE.Group();
+    scene.add(edgeGroup);
+    const edgeVisuals = [];
+
+    for (const edge of graph?.edges || []) {
+      const sVis = nodeVisuals.get(edge.source);
+      const tVis = nodeVisuals.get(edge.target);
+      if (!sVis || !tVis) continue;
+      const start = sVis.topPos.clone();
+      const end = tVis.topPos.clone();
+      const dist = start.distanceTo(end);
+      const mid = start.clone().add(end).multiplyScalar(0.5);
+      mid.y += Math.min(14, Math.max(2.6, dist * 0.16));
+
+      const curve = new THREE.QuadraticBezierCurve3(start, mid, end);
+      const pts = curve.getPoints(24);
+      const geo = track(new THREE.BufferGeometry().setFromPoints(pts));
+      const mat = track(new THREE.LineBasicMaterial({
+        color: palette.edgeIdle,
+        transparent: true,
+        opacity: palette.isDark ? 0.14 : 0.18,
+        depthWrite: false,
+      }));
+      const line = new THREE.Line(geo, mat);
+      edgeGroup.add(line);
+      edgeVisuals.push({ edge, line, mat });
+    }
+
+    // 6. 构建屏幕空间 DOM 标签与分区编号牌
+    const labelContainer = labelLayerRef.current;
+    const sectorContainer = sectorLayerRef.current;
+    const labelElems = new Map();
+    const sectorElems = [];
+
+    if (labelContainer) {
+      labelContainer.innerHTML = '';
+      for (const node of worldNodes) {
+        const el = document.createElement('button');
+        el.type = 'button';
+        el.className = `plm-3d-label${node.tier === 'core' ? ' is-core' : node.tier === 'skill' ? ' is-skill' : ''}${node.kind === 'aggregate' ? ' is-aggregate' : ''}`;
+        const code = SECTOR_CODES[node.group] ? SECTOR_CODES[node.group].replace('SEC-', '') : 'EX';
+        const title = node.label || node.path || node.id;
+        const countBadge = node.kind === 'aggregate'
+          ? `<span class="plm-3d-label-count">${node.aggregateCount || 0}</span>`
+          : '';
+        el.innerHTML = `<span class="plm-3d-label-code">${code}</span><span class="plm-3d-label-title">${title}</span>${countBadge}`;
+        el.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          onSelectNodeRef.current?.(node.id);
+        });
+        el.addEventListener('dblclick', (ev) => {
+          ev.stopPropagation();
+          if (node.kind !== 'aggregate' && node.path) {
+            onOpenFileRef.current?.(node.path);
+          }
+        });
+        el.addEventListener('mouseenter', () => {
+          hoveredIdRef.current = node.id;
+          setHoveredNode(node);
+        });
+        el.addEventListener('mouseleave', () => {
+          if (hoveredIdRef.current === node.id) {
+            hoveredIdRef.current = '';
+            setHoveredNode(null);
+          }
+        });
+        labelContainer.appendChild(el);
+        labelElems.set(node.id, el);
       }
-      focusedIdRef.current = node.id;
-      setFocusedNode(node);
-      disposePlanet();
+    }
 
-      // 1. 0ms 立即用元数据构建并开始展开字符星球
-      const planet = buildTypographicPlanet({ rawText: '', node, darkMode, palette });
-      const holder = new THREE.Group();
-      holder.position.set(node.x, node.y, node.z);
-      holder.scale.setScalar(0.01);
-      holder.add(planet.group);
-      scene.add(holder);
-
-      activePlanet = {
-        nodeId: node.id,
-        holder,
-        instance: planet,
-        opening: true,
-        startAt: performance.now(),
-        fromT: 0,
-        duration: 680,
-        t: 0,
-      };
-
-      // 2. 同步启动 680ms 镜头推近缓动（保持黄金观测俯仰角）
-      const targetPos = new THREE.Vector3(node.x, node.y, node.z);
-      const dir = camera.position.clone().sub(controls.target);
-      if (dir.lengthSq() < 0.01) dir.set(0.2, 0.28, 1);
-      dir.normalize();
-      // 限制推近后的垂直倾角在最佳观星区间，保证字符带水平可读
-      dir.y = Math.max(0.14, Math.min(0.42, dir.y));
-      dir.normalize();
-      const closePos = targetPos.clone().addScaledVector(dir, 66);
-      startCamTween(closePos, targetPos, 680);
-
-      controls.minDistance = 38;
-      controls.maxDistance = 150;
-      controls.minPolarAngle = Math.PI * 0.26;
-      controls.maxPolarAngle = Math.PI * 0.68;
-      controls.autoRotate = false;
-
-      // 3. 并发异步读取真实记忆全文，到达后无感热替换环带文字纹理
-      if (node.isMarkdown) {
-        setLoadingPlanet(true);
-        palimpsestRpc('memory:read', { bodyId: bodyIdRef.current || undefined, path: node.path })
-          .then((data) => {
-            if (reqId !== planetReqSeq || !activePlanet || activePlanet.nodeId !== node.id) return;
-            if (data?.raw) activePlanet.instance.updateText(data.raw);
-          })
-          .catch(() => {})
-          .finally(() => {
-            if (reqId === planetReqSeq) setLoadingPlanet(false);
-          });
+    if (sectorContainer) {
+      sectorContainer.innerHTML = '';
+      for (const sec of sectorAnchors) {
+        const el = document.createElement('div');
+        el.className = 'plm-sector-tag';
+        el.innerHTML = `<strong>${sec.code}</strong><span>${sec.name}</span>`;
+        sectorContainer.appendChild(el);
+        sectorElems.push({ ...sec, el });
       }
+    }
+
+    // 7. 相机预设与控制接口
+    let targetCamPos = null;
+    let targetLookAt = null;
+
+    const animateCameraTo = (pos, target) => {
+      targetCamPos = pos.clone();
+      targetLookAt = target.clone();
     };
 
-    const centerOnNode = (node) => {
-      if (!node) return;
-      if (focusedIdRef.current) exitFocus();
-      const target = new THREE.Vector3(node.x, node.y, node.z);
-      const direction = camera.position.clone().sub(controls.target);
-      if (direction.lengthSq() < 0.01) direction.set(0.2, 0.34, 1);
-      direction.normalize();
-      const distance = Math.max(84, Math.min(defaultDist * 0.62, 180));
-      startCamTween(target.clone().addScaledVector(direction, distance), target, 520);
-      controls.autoRotate = false;
+    const setIsoView = () => {
+      setViewPreset('iso');
+      animateCameraTo(new THREE.Vector3(0, 68, 86), new THREE.Vector3(0, 2, 0));
     };
 
-    selectionHandlerRef.current = (nodeId) => centerOnNode(layout.byId.get(nodeId));
-    focusNodeHandlerRef.current = (nodeId) => focusOnNode(layout.byId.get(nodeId));
-    if (selectedIdRef.current) selectionHandlerRef.current(selectedIdRef.current);
+    const setTopView = () => {
+      setViewPreset('top');
+      animateCameraTo(new THREE.Vector3(0, 118, 4), new THREE.Vector3(0, 0, 0));
+    };
+
+    const focusNodeById = (nodeId) => {
+      const vis = nodeVisuals.get(nodeId);
+      if (!vis) return;
+      const focusTarget = vis.anchorPos.clone();
+      const offset = new THREE.Vector3(18, 22, 26);
+      animateCameraTo(focusTarget.clone().add(offset), focusTarget);
+    };
+
+    const zoomCamera = (factor) => {
+      const offset = camera.position.clone().sub(controls.target);
+      const nextLen = Math.max(controls.minDistance, Math.min(controls.maxDistance, offset.length() * factor));
+      offset.setLength(nextLen);
+      camera.position.copy(controls.target).add(offset);
+      targetCamPos = null;
+    };
 
     if (graphControlsRef) {
       graphControlsRef.current = {
-        fit: () => resetCamRef.current?.(),
-        reset: () => resetCamRef.current?.(),
+        fit: setIsoView,
+        reset: setIsoView,
+        topView: setTopView,
+        isoView: setIsoView,
         zoomIn: () => zoomCamera(0.82),
         zoomOut: () => zoomCamera(1.22),
-        focus: (nodeId) => focusNodeHandlerRef.current?.(nodeId),
+        focus: focusNodeById,
       };
     }
 
-    // 3D 只保留分组、节点层高与必要关联线，让数据本身成为画面主体。
-    const discGeo = new THREE.SphereGeometry(1, 40, 32);
-    const octaGeo = new THREE.OctahedronGeometry(1, 0);
-    const octaEdgesGeo = new THREE.EdgesGeometry(octaGeo);
-    const nodeHitMeshes = [];
-    const nodeEntries = new Map();
-
-    for (const n of layout.nodes) {
-      const group = new THREE.Group();
-      group.position.set(n.x, n.y, n.z);
-
-      const isCore = n.tier === 'core';
-      const isSkill = n.tier === 'skill';
-
-
-      // 纯黑白灰哑光核心圆片
-      const fillMat = new THREE.MeshStandardMaterial({
-        color: isCore ? palette.coreFill : isSkill ? palette.skillFill : palette.extFill,
-        emissive: isCore ? palette.accentColor : isSkill ? palette.skillDot : palette.extFillLit,
-        emissiveIntensity: isCore ? 0.035 : isSkill ? 0.02 : 0.012,
-        metalness: 0.04,
-        roughness: 0.78,
-        transparent: true,
-        opacity: 1,
-        side: THREE.FrontSide,
-        depthWrite: true,
-      });
-      const discMesh = new THREE.Mesh(discGeo, fillMat);
-      discMesh.scale.setScalar(n.radius);
-      discMesh.userData = { nodeId: n.id, node: n };
-      group.add(discMesh);
-      nodeHitMeshes.push(discMesh);
-
-      // 核心/技能中心 2px 克制点缀微点（颜色是点缀，绝不铺满整球！）
-      let accentDotMat = null;
-      if (isCore || isSkill) {
-        accentDotMat = new THREE.MeshBasicMaterial({
-          color: isCore ? palette.accentColor : palette.skillDot,
-          transparent: true,
-          opacity: 0.95,
-          side: THREE.DoubleSide,
-        });
-        const dotMesh = new THREE.Mesh(discGeo, accentDotMat);
-        dotMesh.scale.setScalar(Math.max(0.55, n.radius * 0.28));
-        dotMesh.position.z = n.radius * 0.86;
-        group.add(dotMesh);
-      }
-
-      // 1px 锐利单色外描边圆环
-      const strokeMat = new THREE.LineBasicMaterial({
-        color: isCore ? palette.coreStroke : isSkill ? palette.skillStroke : palette.extStroke,
-        transparent: true,
-        opacity: isCore ? 0.85 : 0.58,
-      });
-      const equator = createCircleLine(n.radius * 1.03, 56, strokeMat).line;
-      equator.rotation.set(0.18, 0, 0.12);
-      group.add(equator);
-      if (n.kind === 'aggregate') {
-        const orbitMat = new THREE.LineBasicMaterial({
-          color: isCore ? palette.coreStroke : isSkill ? palette.skillStroke : palette.extStroke,
-          transparent: true,
-          opacity: 0.48,
-        });
-        const orbit = createCircleLine(n.radius * 1.52, 64, orbitMat).line;
-        orbit.rotation.set(0.34, 0.12, -0.2);
-        group.add(orbit);
-        const satelliteCount = Math.min(5, Math.max(2, Math.ceil(Math.log2((n.aggregateCount || 1) + 1))));
-        const satelliteInstances = new THREE.InstancedMesh(discGeo, fillMat, satelliteCount);
-        const satelliteMatrix = new THREE.Matrix4();
-        const satellitePosition = new THREE.Vector3();
-        const satelliteScale = new THREE.Vector3();
-        const satelliteRotation = new THREE.Quaternion();
-        for (let index = 0; index < satelliteCount; index += 1) {
-          const angle = (index / satelliteCount) * Math.PI * 2;
-          const size = Math.max(0.32, n.radius * 0.16);
-          satellitePosition.set(
-            Math.cos(angle) * n.radius * 1.52,
-            Math.sin(angle) * n.radius * 1.52,
-            Math.sin(angle * 2 + hashStr(n.id) * Math.PI) * n.radius * 0.3,
-          );
-          satelliteScale.set(size, size, size);
-          satelliteMatrix.compose(satellitePosition, satelliteRotation, satelliteScale);
-          satelliteInstances.setMatrixAt(index, satelliteMatrix);
-        }
-        satelliteInstances.instanceMatrix.setUsage(THREE.StaticDrawUsage);
-        satelliteInstances.computeBoundingSphere();
-        group.add(satelliteInstances);
-      }
-
-      // 选中和搜索命中时出现一圈轻量高亮。
-      const hlRingMat = new THREE.LineBasicMaterial({
-        color: palette.accentColor,
-        transparent: true,
-        opacity: 0,
-      });
-      const highlightOrbit = createCircleLine(n.radius * 1.28, 56, hlRingMat).line;
-      highlightOrbit.rotation.set(-0.28, 0.22, 0.18);
-      group.add(highlightOrbit);
-
-      // 内核以双倾角线环建立真实空间参考；容量刻度仅作为低对比度读数。
-      let armillaryGroup = null;
-      if (isCore) {
-        armillaryGroup = new THREE.Group();
-        const armillaryMaterial = new THREE.LineBasicMaterial({
-          color: palette.coreStroke,
-          transparent: true,
-          opacity: 0.34,
-          depthWrite: false,
-        });
-        const ringA = createCircleLine(n.radius * 1.5, 56, armillaryMaterial).line;
-        ringA.rotation.x = Math.PI * 0.36;
-        const ringB = createCircleLine(n.radius * 1.5, 56, armillaryMaterial).line;
-        ringB.rotation.y = Math.PI * 0.34;
-        ringB.rotation.x = -Math.PI * 0.2;
-        armillaryGroup.add(ringA, ringB);
-
-        if (n.limit && n.limit > 0) {
-          const ratio = Math.max(0.06, Math.min(1, n.limitUsageRatio || 0));
-          const capRadius = n.radius * 1.78;
-          const capPoints = [];
-          const segments = Math.max(8, Math.round(48 * ratio));
-          for (let index = 0; index <= segments; index += 1) {
-            const angle = (index / segments) * Math.PI * 2 * ratio;
-            capPoints.push(new THREE.Vector3(Math.cos(angle) * capRadius, Math.sin(angle) * capRadius, 0));
-          }
-          const capColor = n.overLimit ? palette.capOver : ratio >= 0.85 ? palette.capWarn : palette.capOk;
-          const capMaterial = new THREE.LineBasicMaterial({ color: capColor, transparent: true, opacity: 0.62 });
-          const capacityArc = new THREE.Line(new THREE.BufferGeometry().setFromPoints(capPoints), capMaterial);
-          capacityArc.rotation.x = Math.PI * 0.42;
-          armillaryGroup.add(capacityArc);
-        }
-        group.add(armillaryGroup);
-      } else if (isSkill) {
-        armillaryGroup = new THREE.Group();
-        const wireMat = new THREE.LineBasicMaterial({
-          color: palette.skillStroke,
-          transparent: true,
-          opacity: 0.62,
-        });
-        const wireOct = new THREE.LineSegments(octaEdgesGeo, wireMat);
-        wireOct.scale.setScalar(n.radius * 1.42);
-        armillaryGroup.add(wireOct);
-        group.add(armillaryGroup);
-      }
-
-      scene.add(group);
-      nodeEntries.set(n.id, {
-        node: n,
-        group,
-        discMesh,
-        fillMat,
-        accentDotMat,
-        strokeMat,
-        hlRingMat,
-        armillaryGroup,
-      });
-    }
-
-    // 4. 关联空间弧线 + 锐利矢量滑段动效
-    const edgeEntries = [];
-    const connectedMap = new Map();
-    const curveSamples = 36;
-    const pulseSamples = 8;
-    for (const e of edges) {
-      const s = layout.byId.get(e.source);
-      const t = layout.byId.get(e.target);
-      if (!s || !t) continue;
-
-      if (!connectedMap.has(e.source)) connectedMap.set(e.source, new Set());
-      if (!connectedMap.has(e.target)) connectedMap.set(e.target, new Set());
-      connectedMap.get(e.source).add(e.target);
-      connectedMap.get(e.target).add(e.source);
-
-      const p0 = new THREE.Vector3(s.x, s.y, s.z);
-      const p1 = new THREE.Vector3(t.x, t.y, t.z);
-      const midpoint = new THREE.Vector3().addVectors(p0, p1).multiplyScalar(0.5);
-      const distance = p0.distanceTo(p1);
-      midpoint.y += Math.min(12, distance * 0.1);
-      const curve = new THREE.QuadraticBezierCurve3(p0, midpoint, p1);
-      const geo = new THREE.BufferGeometry().setFromPoints(curve.getPoints(curveSamples));
-
-      const isIndex = e.kind === 'index';
-      const edgeWeight = Math.max(1, Number(e.count || e.weight) || 1);
-      const weightOpacity = Math.min(1.55, 1 + Math.log2(edgeWeight) * 0.08);
-      const mat = isIndex
-        ? new THREE.LineDashedMaterial({
-            color: palette.edgeBase,
-            transparent: true,
-            opacity: palette.edgeBaseOpacity * 0.85 * weightOpacity,
-            dashSize: 1.8,
-            gapSize: 1.6,
-          })
-        : new THREE.LineBasicMaterial({
-            color: palette.edgeBase,
-            transparent: true,
-            opacity: palette.edgeBaseOpacity * weightOpacity,
-          });
-      const line = new THREE.Line(geo, mat);
-      if (isIndex) line.computeLineDistances();
-      scene.add(line);
-      const strands = createNeuralStrands(
-        curve,
-        palette.edgeBase,
-        palette.edgeBaseOpacity,
-        hashStr(`${e.source}-${e.target}`) * Math.PI * 2,
-      );
-      strands.forEach(({ line: strand }) => scene.add(strand));
-
-      const pulseGeometry = new THREE.BufferGeometry();
-      pulseGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pulseSamples * 3), 3));
-      const pulseMaterial = new THREE.LineBasicMaterial({
-        color: palette.accentColor,
-        transparent: true,
-        opacity: 0,
-        depthWrite: false,
-      });
-      const pulseLine = new THREE.Line(pulseGeometry, pulseMaterial);
-      pulseLine.visible = false;
-      scene.add(pulseLine);
-
-      edgeEntries.push({
-        edge: e,
-        sourcePath: s.path,
-        targetPath: t.path,
-        curve,
-        line,
-        mat,
-        strands,
-        pulseLine,
-        pulseGeometry,
-        pulseMaterial,
-        speed: 0.34 + hashStr(`${e.source}-${e.target}`) * 0.14,
-        offset: hashStr(`${e.target}-${e.source}`),
-      });
-    }
-
-    // A drilled-in collection gets a non-spherical, invisible logical hub;
-    // its membership fibers converge there while true relation edges remain separate.
-    const branchEntries = [];
-    if (graph?.branchFocus && layout.nodes.length) {
-      const hub = layout.nodes.reduce((sum, node) => sum.add(new THREE.Vector3(node.x, node.y, node.z)), new THREE.Vector3())
-        .multiplyScalar(1 / layout.nodes.length);
-      hub.z -= Math.max(3, Math.min(9, layout.nodes.length * 0.18));
-      for (const node of layout.nodes) {
-        const endpoint = new THREE.Vector3(node.x, node.y, node.z);
-        const control = hub.clone().add(endpoint).multiplyScalar(0.5);
-        control.y += Math.min(8, hub.distanceTo(endpoint) * 0.14);
-        control.z += Math.min(7, hub.distanceTo(endpoint) * 0.1);
-        const curve = new THREE.QuadraticBezierCurve3(hub, control, endpoint);
-        const geometry = new THREE.BufferGeometry().setFromPoints(curve.getPoints(28));
-        const material = new THREE.LineBasicMaterial({
-          color: palette.wireColor,
-          transparent: true,
-          opacity: darkMode ? 0.23 : 0.2,
-          depthWrite: false,
-        });
-        scene.add(new THREE.Line(geometry, material));
-        const strands = createNeuralStrands(curve, palette.wireColor, darkMode ? 0.2 : 0.18, hashStr(node.id));
-        strands.forEach(({ line: strand }) => scene.add(strand));
-        branchEntries.push({ material, strands });
-      }
-    }
-
-    // 5. 分类名称实时跟随对应节点组的屏幕投影。
-    const vfLayer = viewfinderLayerRef.current;
-    const vfEntries = [];
-    if (vfLayer) {
-      vfLayer.innerHTML = '';
-      for (const cl of layout.groupClusters) {
-        const onlyNode = cl.nodeIds.length === 1 ? layout.byId.get(cl.nodeIds[0]) : null;
-        const nodeLabel = String(onlyNode?.label || onlyNode?.path || '').trim();
-        if (nodeLabel.toLocaleLowerCase() === cl.name.toLocaleLowerCase()) continue;
-
-        const box = document.createElement('div');
-        box.className = 'plm-vf-box';
-        for (const corner of ['tl', 'tr', 'bl', 'br']) {
-          const mark = document.createElement('span');
-          mark.className = `plm-vf-corner ${corner}`;
-          box.appendChild(mark);
-        }
-        const heading = document.createElement('span');
-        heading.className = 'plm-vf-head';
-        const code = document.createElement('span');
-        code.className = 'plm-vf-code';
-        code.textContent = cl.code;
-        const title = document.createElement('span');
-        title.textContent = cl.title;
-        heading.append(code, title);
-        box.appendChild(heading);
-        const count = document.createElement('span');
-        count.className = 'plm-vf-count';
-        count.textContent = String(cl.count).padStart(2, '0');
-        box.appendChild(count);
-        vfLayer.appendChild(box);
-        vfEntries.push({
-          cluster: cl,
-          el: box,
-          smooth: null, // { x, y, w, h } 阻尼平滑防抖
-        });
-      }
-    }
-
-    // 6. 高清 DOM 节点投影标签层
-    const labelLayer = labelLayerRef.current;
-    const labelEls = new Map();
-    const priorityLabelIds = layout.nodes
-      .filter((node) => (
-        node.id === selectedIdRef.current
-        || matchingSetRef.current.has(node.id)
-        || activeSetRef.current.has(node.path)
-      ))
-      .map((node) => node.id);
-    const staticLabelIds = selectGraphLabelIds(layout.nodes, {
-      budget: 180,
-      priorityIds: priorityLabelIds,
-    });
-    const createNodeLabel = (node) => {
-      const label = document.createElement('div');
-      label.className = `plm-3d-label ${node.tier === 'core' ? 'is-core' : ''} ${node.kind === 'aggregate' ? 'is-aggregate' : ''}`;
-      label.textContent = node.kind === 'aggregate'
-        ? `${node.label || '星域'}  ·  ${Number(node.aggregateCount || 0).toLocaleString()}`
-        : node.label || node.path || '未命名记忆';
-      label.title = node.kind === 'aggregate' ? `${node.aggregateCount || 0} 条关联记忆` : node.path || node.label || '';
-      labelLayer.appendChild(label);
-      labelEls.set(node.id, label);
-      return label;
-    };
-    if (labelLayer) {
-      labelLayer.innerHTML = '';
-      for (const n of layout.nodes) {
-        if (staticLabelIds.has(n.id)) createNodeLabel(n);
-      }
-    }
-    const selectionFrame = document.createElement("div");
-    selectionFrame.className = "spatial-selection-frame";
-    selectionFrame.setAttribute("aria-hidden", "true");
-    selectionFrame.dataset.state = "idle";
-    selectionFrame.style.opacity = "0";
-    if (labelLayer) labelLayer.appendChild(selectionFrame);
-
-    // 7. Raycaster 精确拾取
+    // 8. 指针拾取与平滑滚轮缩放
     const raycaster = new THREE.Raycaster();
-    const pointer = new THREE.Vector2(-99, -99);
-    let downPt = null;
-    let isDragging = false;
+    const pointer = new THREE.Vector2();
+    let pointerDownPos = null;
 
-    const updatePointer = (e) => {
+    const pickNodeAt = (clientX, clientY) => {
       const rect = renderer.domElement.getBoundingClientRect();
-      pointer.x = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
-      pointer.y = -((e.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
-    };
-
-    const onPointerDown = (e) => {
-      downPt = { x: e.clientX, y: e.clientY };
-      isDragging = true;
-      camTween = null;
-      controls.autoRotate = false;
+      if (!rect.width || !rect.height) return null;
+      pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(pickables, false);
+      return hits.length > 0 ? hits[0].object.userData.node : null;
     };
 
     const onPointerMove = (e) => {
-      updatePointer(e);
-      if (isDragging) return;
-      raycaster.setFromCamera(pointer, camera);
-      const hits = raycaster.intersectObjects(nodeHitMeshes, false);
-      const hitNode = hits[0]?.object?.userData?.node || null;
-      const nextId = hitNode ? hitNode.id : null;
+      const hit = pickNodeAt(e.clientX, e.clientY);
+      const nextId = hit?.id || '';
       if (nextId !== hoveredIdRef.current) {
         hoveredIdRef.current = nextId;
-        setHoveredNode(hitNode);
-        renderer.domElement.style.cursor = hitNode ? 'pointer' : 'grab';
-        if (!focusedIdRef.current) {
-          controls.autoRotate = !reducedMotion && autoRotateRef.current && !hitNode;
-        }
+        setHoveredNode(hit || null);
+        renderer.domElement.style.cursor = hit ? 'pointer' : 'grab';
       }
+    };
+
+    const onPointerDown = (e) => {
+      targetCamPos = null;
+      targetLookAt = null;
+      pointerDownPos = { x: e.clientX, y: e.clientY };
     };
 
     const onPointerUp = (e) => {
-      isDragging = false;
-      if (!downPt) return;
-      const moved = Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y);
-      downPt = null;
-
-      if (moved < 5) {
-        updatePointer(e);
-        raycaster.setFromCamera(pointer, camera);
-        const hits = raycaster.intersectObjects(nodeHitMeshes, false);
-        const hitNode = hits[0]?.object?.userData?.node || null;
-
-        if (hitNode) {
-          onSelectNodeRef.current?.(hitNode.id);
-        } else if (focusedIdRef.current) {
-          exitFocus();
-        }
-      }
-
-      if (!hoveredIdRef.current && !focusedIdRef.current) {
-        controls.autoRotate = !reducedMotion && autoRotateRef.current;
+      if (!pointerDownPos) return;
+      const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+      pointerDownPos = null;
+      if (moved > 5) return;
+      const hit = pickNodeAt(e.clientX, e.clientY);
+      if (hit) {
+        onSelectNodeRef.current?.(hit.id);
       }
     };
 
-    const onPointerLeave = () => {
-      isDragging = false;
-      hoveredIdRef.current = null;
-      setHoveredNode(null);
-      if (!focusedIdRef.current) {
-        controls.autoRotate = !reducedMotion && autoRotateRef.current;
+    const onDblClick = (e) => {
+      const hit = pickNodeAt(e.clientX, e.clientY);
+      if (hit && hit.kind !== 'aggregate' && hit.path) {
+        onOpenFileRef.current?.(hit.path);
       }
     };
 
-    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    const onWheel = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const factor = wheelZoomFactor(e.deltaY, e.deltaMode, container.clientHeight || 480);
+      zoomCamera(1 / factor);
+    };
+
     renderer.domElement.addEventListener('pointermove', onPointerMove);
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
-    renderer.domElement.addEventListener('pointerleave', onPointerLeave);
+    renderer.domElement.addEventListener('dblclick', onDblClick);
+    renderer.domElement.addEventListener('wheel', onWheel, { passive: false });
 
-    const resizeObserver = new ResizeObserver(() => {
-      if (!container) return;
-      const w = Math.max(200, container.clientWidth);
-      const h = Math.max(200, container.clientHeight);
+    // ResizeObserver 自适应画布尺寸
+    const ro = new ResizeObserver(() => {
+      const w = Math.max(container.clientWidth || 240, 240);
+      const h = Math.max(container.clientHeight || 240, 240);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
     });
-    resizeObserver.observe(container);
+    ro.observe(container);
 
-    // 8. 60fps 主循环（切后台/最小化自动暂停以节省 GPU 与电量，静止时不重复写 DOM）
+    // 9. 动画循环（白模状态着色、关联弧线显隐、等高脉冲与防重叠标签投影）
+    let rafId = 0;
     const projVec = new THREE.Vector3();
     const clock = new THREE.Clock();
-    let rafId = 0;
-    let disposed = false;
-    let rendererReady = false;
-    const minimumFrameInterval = layout.nodes.length > 400 ? 1000 / 30 : 0;
-    let lastRenderAt = 0;
 
     const animate = () => {
-      if (!rendererReady || disposed || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
-        rafId = 0;
-        return;
-      }
       rafId = requestAnimationFrame(animate);
-      const now = performance.now();
-      if (minimumFrameInterval && now - lastRenderAt < minimumFrameInterval) return;
-      lastRenderAt = now;
-      const elapsed = clock.getElapsedTime();
+      const t = clock.getElapsedTime();
 
-      // 统一时间轴镜头缓动（easeInOutCubic，极其丝滑）
-      if (camTween) {
-        const rawP = (now - camTween.startAt) / camTween.duration;
-        const k = easeInOutCubic(rawP);
-        camera.position.lerpVectors(camTween.fromPos, camTween.toPos, k);
-        controls.target.lerpVectors(camTween.fromTarget, camTween.toTarget, k);
-        if (rawP >= 1) camTween = null;
+      if (targetCamPos && targetLookAt) {
+        camera.position.lerp(targetCamPos, 0.1);
+        controls.target.lerp(targetLookAt, 0.1);
+        if (camera.position.distanceTo(targetCamPos) < 0.25) {
+          targetCamPos = null;
+          targetLookAt = null;
+        }
       }
 
+      controls.autoRotate = Boolean(autoRotateRef.current);
+      controls.autoRotateSpeed = 0.55;
       controls.update();
-      if (angleReadoutRef.current) {
-        const view = camera.position.clone().sub(controls.target);
-        const azimuth = (Math.atan2(view.x, view.z) * 180 / Math.PI + 360) % 360;
-        const elevation = Math.atan2(view.y, Math.hypot(view.x, view.z)) * 180 / Math.PI;
-        angleReadoutRef.current.textContent = `AZ ${String(Math.round(azimuth)).padStart(3, '0')}°  /  EL ${String(Math.round(elevation)).padStart(2, '0')}°`;
-      }
 
-      // 字符星球连续时间轴展开 / 错峰环带浮现 / 对称收回
-      if (activePlanet) {
-        const rawP = Math.min(1, (now - activePlanet.startAt) / activePlanet.duration);
-        const eased = easeOutQuart(rawP);
-        const t = activePlanet.opening
-          ? activePlanet.fromT + (1 - activePlanet.fromT) * eased
-          : activePlanet.fromT * (1 - eased);
-        activePlanet.t = t;
+      const focusId = hoveredIdRef.current || selectedIdRef.current;
+      const hlPaths = highlightedRef.current;
+      const actPaths = activityRef.current;
+      const matchIds = matchingRef.current;
 
-        // 经纬骨架在 0~0.55 先舒展到位
-        const cageScale = Math.max(0.01, easeOutQuart(Math.min(1, t / 0.6)));
-        activePlanet.holder.scale.setScalar(cageScale);
-
-        if (!reducedMotion) {
-          activePlanet.instance.cageGroup.rotation.y = elapsed * 0.036;
-        }
-        // 7 条文字环带错峰依次浮现与公转
-        for (const rb of activePlanet.instance.rotatingBands) {
-          const localP = Math.max(0, Math.min(1, (t - rb.cfg.delay) / (1 - rb.cfg.delay)));
-          rb.mat.opacity = easeOutQuart(localP) * rb.cfg.targetOp;
-          if (!reducedMotion) {
-            rb.mesh.rotation.y = elapsed * rb.cfg.speed;
-          }
-        }
-
-        if (!activePlanet.opening && rawP >= 1) {
-          disposePlanet();
+      // 计算与当前焦点直接相连的节点集合
+      const connected = new Set();
+      if (focusId) {
+        connected.add(focusId);
+        for (const ev of edgeVisuals) {
+          if (ev.edge.source === focusId) connected.add(ev.edge.target);
+          if (ev.edge.target === focusId) connected.add(ev.edge.source);
         }
       }
 
-      const focId = focusedIdRef.current;
-      const hovId = hoveredIdRef.current;
-      const leadId = hovId || focId || selectedIdRef.current || null;
-      const leadNeighbors = leadId ? connectedMap.get(leadId) : null;
-      const activePaths = activeSetRef.current;
-      const recallPaths = recallSetRef.current;
-      const matchingIds = matchingSetRef.current;
-      const cw = renderer.domElement.clientWidth;
-      const ch = renderer.domElement.clientHeight;
-      const allowOverviewLabels = layout.nodes.length <= 10 && cw >= 680 && ch >= 320;
+      // 更新白模材质与脉冲环
+      for (const [id, vis] of nodeVisuals.entries()) {
+        const isFocused = id === focusId;
+        const isChanged = hlPaths.has(vis.node.path) || hlPaths.has(id);
+        const isAct = actPaths.has(vis.node.path) || actPaths.has(id);
+        const isMatch = matchIds?.size > 0 && matchIds.has(id);
+        const isDimmed = Boolean(focusId && !connected.has(id) && !isChanged && !isMatch);
 
-      // 缓存各节点本帧屏幕坐标，供 2D 平面光学识别框实时精准包裹
-      const screenCoords = new Map();
+        vis.bodyMat.opacity = isDimmed ? 0.26 : 0.96;
+        vis.edgeMat.opacity = isDimmed ? 0.16 : isFocused || isChanged ? 1.0 : 0.78;
+        vis.edgeMat.color.setHex(
+          isFocused
+            ? palette.modelSelected
+            : isChanged || isAct
+              ? palette.modelChanged
+              : vis.baseEdgeColor,
+        );
 
-      for (const [id, ent] of nodeEntries.entries()) {
-        if (ent.armillaryGroup && ent.node.tier === 'core' && !reducedMotion) {
-          ent.armillaryGroup.rotation.y = elapsed * 0.018;
-        }
-
-        const isPlanetOwner = Boolean(activePlanet && activePlanet.nodeId === id);
-        const ownerFade = isPlanetOwner ? Math.max(0, 1 - activePlanet.t * 3.2) : 1;
-
-        const isLead = leadId === id;
-        const isNeighbor = Boolean(leadNeighbors && leadNeighbors.has(id));
-        const isDim = Boolean(leadId && !isLead && !isNeighbor && !matchingIds.has(id));
-        const isCalled = recallPaths.has(ent.node.path);
-        const isActive = activePaths.has(ent.node.path);
-        const isMatch = matchingIds.has(id);
-
-        ent.group.visible = ownerFade > 0.02;
-
-        // 纯黑白灰分级明度对比（绝不整球涂色）
-        const isCore = ent.node.tier === 'core';
-        const isSkill = ent.node.tier === 'skill';
-        if (isCore) {
-          ent.fillMat.color.setHex(isDim ? palette.coreFillDim : palette.coreFill);
-        } else if (isSkill) {
-          ent.fillMat.color.setHex(palette.skillFill);
+        if (isFocused || isChanged || isAct || isMatch) {
+          const pulse = 0.5 + 0.5 * Math.sin(t * 3.2);
+          vis.ringMat.color.setHex(isFocused ? palette.modelSelected : palette.modelChanged);
+          vis.ringMat.opacity = 0.35 + pulse * 0.45;
+          const s = 1 + pulse * 0.22;
+          vis.pulseRing.scale.set(s, s, 1);
+          vis.pulseRing.position.y = 0.25 + pulse * 0.45;
         } else {
-          ent.fillMat.color.setHex(isLead || isNeighbor || isCalled || isMatch ? palette.extFillLit : palette.extFill);
-        }
-
-        const baseOp = focId ? (isNeighbor ? 0.62 : 0.06) : isDim ? 0.22 : 1;
-        const targetOp = baseOp * ownerFade;
-        ent.fillMat.opacity += (targetOp - ent.fillMat.opacity) * 0.18;
-        if (ent.accentDotMat) ent.accentDotMat.opacity = targetOp * 0.95;
-        ent.strokeMat.opacity = (isDim ? 0.12 : isLead || isNeighbor ? 0.92 : 0.6) * ownerFade;
-        ent.hlRingMat.opacity = (isLead || isCalled || isMatch ? 0.8 : isNeighbor ? 0.28 : 0) * ownerFade;
-
-        // 计算投影屏幕坐标
-        projVec.copy(ent.group.position);
-        projVec.project(camera);
-        if (projVec.z >= -1 && projVec.z <= 1) {
-          const sx = (projVec.x * 0.5 + 0.5) * cw;
-          const sy = (-projVec.y * 0.5 + 0.5) * ch;
-          const nodeDistance = Math.max(1, camera.position.distanceTo(ent.group.position));
-          const projectedRadius = ent.node.radius * ch / (2 * Math.tan((camera.fov * Math.PI) / 360) * nodeDistance);
-          screenCoords.set(id, { sx, sy, rPx: Math.max(4, projectedRadius) });
-        }
-
-        // 节点高清投影标签
-        const labelEl = labelEls.get(id) || (isLead && labelLayer ? createNodeLabel(ent.node) : null);
-        if (labelEl) {
-          const showLabel =
-            !isPlanetOwner &&
-            (isLead || (!leadId && (isActive || allowOverviewLabels)));
-
-          if (!showLabel || isDim || !screenCoords.has(id)) {
-            labelEl.style.opacity = '0';
-          } else {
-            projVec.copy(ent.group.position);
-            projVec.y -= ent.node.radius + 1.85;
-            projVec.project(camera);
-            const lx = (projVec.x * 0.5 + 0.5) * cw;
-            const ly = (-projVec.y * 0.5 + 0.5) * ch;
-            labelEl.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0) translate(-50%, 0)`;
-            labelEl.style.opacity = isLead || isCalled || isMatch ? '1' : '0.82';
-            labelEl.classList.toggle('is-active', isLead || isCalled || isMatch);
-          }
+          vis.ringMat.opacity = 0;
         }
       }
 
-      // 根据节点投影更新分类名称的位置。
-      const framePoint = leadId ? screenCoords.get(leadId) : null;
-      if (framePoint) {
-        const frameSize = Math.max(46, Math.min(92, framePoint.rPx * 2.65));
-        selectionFrame.style.width = `${frameSize}px`;
-        selectionFrame.style.height = `${frameSize}px`;
-        selectionFrame.style.transform = `translate3d(${framePoint.sx.toFixed(1)}px, ${framePoint.sy.toFixed(1)}px, 0) translate(-50%, -50%)`;
-        selectionFrame.dataset.state = focusedIdRef.current || selectedIdRef.current === leadId ? "selected" : "hover";
-        selectionFrame.style.opacity = "1";
-      } else {
-        selectionFrame.dataset.state = "idle";
-        selectionFrame.style.opacity = "0";
-      }
-
-      for (const vf of vfEntries) {
-        if (focId) {
-          vf.el.style.opacity = '0';
-          continue;
-        }
-        let minX = Infinity;
-        let maxX = -Infinity;
-        let minY = Infinity;
-        let maxY = -Infinity;
-        let visibleCount = 0;
-
-        for (const nid of vf.cluster.nodeIds) {
-          if (screenCoords.has(nid)) visibleCount += 1;
-        }
-
-        if (visibleCount === 0) {
-          vf.el.style.opacity = '0';
-          continue;
-        }
-
-        let visibleCorners = 0;
-        for (const corner of vf.cluster.corners) {
-          projVec.set(corner.x, corner.y, corner.z).project(camera);
-          if (projVec.z < -1 || projVec.z > 1) continue;
-          const sx = (projVec.x * 0.5 + 0.5) * cw;
-          const sy = (-projVec.y * 0.5 + 0.5) * ch;
-          minX = Math.min(minX, sx);
-          maxX = Math.max(maxX, sx);
-          minY = Math.min(minY, sy);
-          maxY = Math.max(maxY, sy);
-          visibleCorners += 1;
-        }
-
-        if (visibleCorners === 0) {
-          vf.el.style.opacity = '0';
-          continue;
-        }
-
-        const padX = 5;
-        const padTop = 5;
-        const padBottom = 5;
-        const tx = minX - padX;
-        const ty = minY - padTop;
-        const tw = Math.max(72, maxX - minX + padX * 2);
-        const th = Math.max(58, maxY - minY + padTop + padBottom);
-
-        if (!vf.smooth) {
-          vf.smooth = { x: tx, y: ty, w: tw, h: th };
+      // 更新高空关联弧线（防毛线球核心策略：无焦点时极低透明度）
+      for (const ev of edgeVisuals) {
+        const isHit = Boolean(focusId && (ev.edge.source === focusId || ev.edge.target === focusId));
+        const sChanged = hlPaths.has(ev.edge.source);
+        const tChanged = hlPaths.has(ev.edge.target);
+        if (isHit) {
+          ev.mat.color.setHex(palette.edgeActive);
+          ev.mat.opacity = 0.85;
+        } else if (sChanged && tChanged) {
+          ev.mat.color.setHex(palette.edgeChanged);
+          ev.mat.opacity = 0.65;
         } else {
-          vf.smooth.x += (tx - vf.smooth.x) * 0.24;
-          vf.smooth.y += (ty - vf.smooth.y) * 0.24;
-          vf.smooth.w += (tw - vf.smooth.w) * 0.24;
-          vf.smooth.h += (th - vf.smooth.h) * 0.24;
-        }
-
-        const hasLeadInside = Boolean(leadId && vf.cluster.nodeIds.includes(leadId));
-        vf.el.style.transform = `translate3d(${vf.smooth.x.toFixed(1)}px, ${vf.smooth.y.toFixed(1)}px, 0)`;
-        vf.el.style.width = `${vf.smooth.w.toFixed(1)}px`;
-        vf.el.style.height = `${vf.smooth.h.toFixed(1)}px`;
-        vf.el.style.opacity = leadId ? (hasLeadInside ? '1' : '0.55') : '0.96';
-        vf.el.classList.toggle('is-active', hasLeadInside);
-      }
-
-      for (const branch of branchEntries) {
-        branch.material.opacity = focId ? 0.08 : (darkMode ? 0.23 : 0.2);
-        for (const strand of branch.strands) strand.material.opacity = focId ? 0.035 : (darkMode ? 0.105 : 0.09);
-      }
-
-      // Relationships stay quiet until interaction gives them a reason to surface.
-      for (const ee of edgeEntries) {
-        const isLeadEdge = Boolean(leadId && (ee.edge.source === leadId || ee.edge.target === leadId));
-        const isDimEdge = Boolean(leadId && !isLeadEdge);
-        const isActiveEdge = activePaths.has(ee.sourcePath) || activePaths.has(ee.targetPath);
-        const showFlow = (isLeadEdge || isActiveEdge) && !reducedMotion;
-
-        if (isLeadEdge || (isActiveEdge && !isDimEdge && !focId)) {
-          ee.mat.color.setHex(palette.accentColor);
-          ee.mat.opacity = isLeadEdge ? (focId ? 0.42 : palette.edgeActiveOpacity) : 0.42;
-        } else {
-          ee.mat.color.setHex(palette.edgeBase);
-          ee.mat.opacity = focId ? 0.025 : isDimEdge ? palette.edgeDimOpacity : palette.edgeBaseOpacity;
-        }
-        for (const strand of ee.strands) {
-          strand.material.color.setHex(isLeadEdge ? palette.accentColor : palette.edgeBase);
-          strand.material.opacity = ee.mat.opacity * (isLeadEdge ? 0.5 : 0.42);
-        }
-
-        if (showFlow) {
-          ee.pulseLine.visible = true;
-          const headT = (elapsed * ee.speed + ee.offset) % 1;
-          const position = ee.pulseGeometry.attributes.position;
-          for (let index = 0; index < pulseSamples; index += 1) {
-            const t = Math.max(0, Math.min(1, headT - (index / (pulseSamples - 1)) * 0.14));
-            const point = ee.curve.getPoint(t);
-            position.setXYZ(index, point.x, point.y, point.z);
-          }
-          position.needsUpdate = true;
-          ee.pulseMaterial.opacity = Math.sin(headT * Math.PI) * (isLeadEdge ? 0.42 : 0.28);
-        } else {
-          ee.pulseLine.visible = false;
+          ev.mat.color.setHex(palette.edgeIdle);
+          ev.mat.opacity = focusId ? 0.04 : (palette.isDark ? 0.13 : 0.16);
         }
       }
 
       renderer.render(scene, camera);
-    };
 
-    const onVisibilityChange = () => {
-      if (disposed) return;
-      if (document.visibilityState === 'hidden') {
-        if (rafId) {
-          cancelAnimationFrame(rafId);
-          rafId = 0;
+      // 更新右上角方位角读数
+      if (angleReadoutRef.current) {
+        const az = Math.round(((controls.getAzimuthalAngle() * 180) / Math.PI + 360) % 360);
+        const el = Math.round(90 - (controls.getPolarAngle() * 180) / Math.PI);
+        angleReadoutRef.current.textContent = `AZ ${String(az).padStart(3, '0')}° // EL ${String(el).padStart(2, '0')}°`;
+      }
+
+      const viewW = container.clientWidth || width;
+      const viewH = container.clientHeight || height;
+
+      // 投影分区编号牌
+      for (const sec of sectorElems) {
+        projVec.copy(sec.pos).project(camera);
+        if (projVec.z > 1) {
+          sec.el.style.opacity = '0';
+          continue;
         }
-      } else if (rendererReady && !rafId) {
-        animate();
+        const sx = (projVec.x * 0.5 + 0.5) * viewW;
+        const sy = (-projVec.y * 0.5 + 0.5) * viewH;
+        const inView = sx > 12 && sx < viewW - 80 && sy > 36 && sy < viewH - 36;
+        sec.el.style.opacity = inView ? '0.88' : '0';
+        sec.el.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0)`;
+      }
+
+      // 投影并防重叠排布节点标签
+      if (labelElems.size > 0) {
+        const priorityIds = selectGraphLabelIds(worldNodes, focusId);
+        const candidates = [];
+        for (const [id, vis] of nodeVisuals.entries()) {
+          const isImportant =
+            id === focusId ||
+            hlPaths.has(vis.node.path) ||
+            hlPaths.has(id) ||
+            actPaths.has(vis.node.path) ||
+            (matchIds && matchIds.has(id)) ||
+            priorityIds.has(id);
+
+          const el = labelElems.get(id);
+          if (!el) continue;
+
+          if (!isImportant) {
+            el.classList.add('is-dimmed');
+            continue;
+          }
+
+          projVec.copy(vis.topPos).project(camera);
+          if (projVec.z > 1) {
+            el.classList.add('is-dimmed');
+            continue;
+          }
+
+          const sx = (projVec.x * 0.5 + 0.5) * viewW;
+          const sy = (-projVec.y * 0.5 + 0.5) * viewH;
+          candidates.push({
+            id,
+            anchorX: sx,
+            anchorY: sy - 14,
+            width: Math.min(168, 42 + String(vis.node.label || vis.node.id).length * 7.2),
+            height: 22,
+            priority: id === focusId ? 0 : hlPaths.has(vis.node.path) ? 1 : vis.node.tier === 'core' ? 2 : 3,
+          });
+        }
+
+        const placedMap = resolveSceneLabelPositions(candidates, { width: viewW, height: viewH });
+
+        for (const [id, el] of labelElems.entries()) {
+          const pos = placedMap.get(id);
+          const vis = nodeVisuals.get(id);
+          if (!pos || !pos.visible || !vis) {
+            el.classList.add('is-dimmed');
+            continue;
+          }
+          el.classList.remove('is-dimmed');
+          el.classList.toggle('is-active', id === focusId);
+          el.classList.toggle('is-highlighted', hlPaths.has(vis.node.path) || hlPaths.has(id));
+          el.style.transform = `translate3d(${(pos.x - pos.width / 2).toFixed(1)}px, ${(pos.y - pos.height / 2).toFixed(1)}px, 0)`;
+        }
       }
     };
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityChange);
-    }
 
-    Promise.resolve()
-      .then(() => (typeof renderer.init === 'function' ? renderer.init() : undefined))
-      .then(() => {
-        if (disposed) return;
-        rendererReady = true;
-        container.dataset.renderer = renderer.backend?.isWebGPUBackend
-          ? 'webgpu'
-          : renderer.backend?.isWebGLBackend
-            ? 'webgl'
-            : renderer.isWebGPURenderer
-              ? 'webgpu'
-              : 'webgl';
-        animate();
-      })
-      .catch(() => {
-        if (disposed) return;
-        container.dataset.renderer = 'failed';
-        setWebglFailed(true);
-        onWebglFallbackRef.current?.();
-      });
+    animate();
 
     return () => {
-      disposed = true;
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibilityChange);
-      }
-      if (rafId) cancelAnimationFrame(rafId);
-      resizeObserver.disconnect();
-      disposePlanet();
-      selectionHandlerRef.current = null;
-      focusNodeHandlerRef.current = null;
-      if (graphControlsRef) graphControlsRef.current = null;
-      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      cancelAnimationFrame(rafId);
+      ro.disconnect();
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
-      renderer.domElement.removeEventListener('pointerleave', onPointerLeave);
+      renderer.domElement.removeEventListener('dblclick', onDblClick);
+      renderer.domElement.removeEventListener('wheel', onWheel);
       controls.dispose();
-
-      scene.traverse((obj) => {
-        if (obj.isInstancedMesh) obj.dispose();
-        if (obj.geometry) obj.geometry.dispose();
-        if (obj.material) {
-          if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-          else obj.material.dispose();
-        }
-      });
-      discGeo.dispose();
-      octaGeo.dispose();
-      octaEdgesGeo.dispose();
+      for (const d of disposables) d.dispose?.();
       renderer.dispose();
+      if (graphControlsRef) graphControlsRef.current = null;
     };
-  }, [topologySignature, darkMode]);
+  }, [worldData, graph, darkMode, graphControlsRef]);
 
-  useEffect(() => {
-    selectionHandlerRef.current?.(selectedNodeId);
-  }, [selectedNodeId]);
-
-  const zoomCamera = (factor) => {
-    const cam = cameraRef.current;
-    const ctr = controlsRef.current;
-    if (!cam || !ctr) return;
-    const offset = cam.position.clone().sub(ctr.target);
-    const minD = focusedNode ? 38 : 18;
-    const maxD = focusedNode ? 150 : 900;
-    const nextLen = Math.max(minD, Math.min(maxD, offset.length() * factor));
-    offset.setLength(nextLen);
-    cam.position.copy(ctr.target).add(offset);
-  };
-
-  if (webglFailed) return null;
+  // 当右侧选中某次 Commit 导致 highlightedPaths 变化，或选中节点变化时，无需重建场景
+  const hoveredMeta = hoveredNode ? fileMetaMap.get(hoveredNode.path) : null;
 
   return (
     <div className={`plm-space3d-wrap ${darkMode ? 'is-dark' : 'is-light'}`} data-visualization="world-shell">
-      <div ref={mountRef} className="plm-space3d-canvas" data-visualization="world-canvas" />
-      <div ref={viewfinderLayerRef} className="plm-3d-label-layer" aria-hidden="true" data-visualization="cluster-overlay" />
-      <div ref={labelLayerRef} className="plm-3d-label-layer" aria-hidden="true" data-visualization="node-overlay" />
+      <div ref={mountRef} data-visualization="world-canvas" />
+      <div ref={sectorLayerRef} data-visualization="cluster-overlay" />
+      <div ref={labelLayerRef} data-visualization="node-overlay" />
 
-      <span className="plm-reg-mark is-tl" aria-hidden="true">+</span>
-      <span className="plm-reg-mark is-tr" aria-hidden="true">+</span>
-      <span className="plm-reg-mark is-bl" aria-hidden="true">+</span>
-      <span className="plm-reg-mark is-br" aria-hidden="true">+</span>
-
-      <div className="plm-arch-hud" aria-label="图谱状态">
-        <span className="plm-arch-hud-dot" />
-        <span className="plm-arch-hud-tag">{focusedNode ? 'NODE FOCUS' : 'MEMORY FIELD'}</span>
-        <span className="plm-arch-hud-divider" aria-hidden="true" />
-        <span>核心 {stats.core}</span>
-        <span>技能 {stats.skill}</span>
-        <span>外部 {stats.external}</span>
-        <span>关联 {stats.edges}</span>
-        <span>事实 {factsCount}</span>
-        {activityPaths.length > 0 && <span className="plm-arch-hud-activity">活动 {activityPaths.length}</span>}
-      </div>
-
-      <div ref={angleReadoutRef} className="plm-angle-hud" aria-hidden="true">
-        AZ 000° / EL 19°
-      </div>
-
-      {/* 悬停浮卡 */}
-      {hoveredNode && !focusedNode && (
-        <div className="plm-tooltip" data-visualization="hover-readout">
-          <div style={{ fontWeight: 600, fontFamily: 'var(--plm-mono)', fontSize: 12 }}>{hoveredNode.label || hoveredNode.path || '记忆区域'}</div>
-          {hoveredNode.description && (
-            <div style={{ color: 'var(--memory-scene-fg-muted)', marginTop: 3 }}>{hoveredNode.description}</div>
-          )}
-          <div style={{ color: 'var(--memory-scene-fg-dim)', marginTop: 5, fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+      {/* 悬停节点精密参数卡 */}
+      {hoveredNode && (
+        <div className="plm-hover-card" data-visualization="hover-readout">
+          <div className="plm-hover-card-path">
+            {hoveredNode.path || hoveredNode.group}
+          </div>
+          <div className="plm-hover-card-title">{hoveredNode.label || hoveredNode.path}</div>
+          <div className="plm-hover-card-meta">
             {hoveredNode.kind === 'aggregate'
-              ? `${Number(hoveredNode.aggregateCount || 0).toLocaleString()} 条记忆 · ${Number(hoveredNode.aggregateChars || 0).toLocaleString()} 字`
-              : `${hoveredNode.tier === 'core' ? '核心记忆' : hoveredNode.tier === 'skill' ? '技能模块' : '外部记忆'} · ${hoveredNode.bodyChars ?? hoveredNode.chars} 字`}
-            {hoveredNode.limit ? ` / ${hoveredNode.limit} (${Math.round((hoveredNode.limitUsageRatio || 0) * 100)}%)` : ''}
-          </div>
-          <div style={{ color: 'var(--memory-scene-fg-muted)', marginTop: 4, fontSize: 10.5 }}>
-            {hoveredNode.kind === 'aggregate' ? '点击展开此区域' : '点击选中并查看节点详情'}
+              ? `聚合板块 · ${hoveredNode.aggregateCount || 0} 篇记忆（点击下钻）`
+              : `${hoveredMeta?.bodyChars ?? hoveredNode.chars ?? 0} 字${hoveredMeta?.limit ? ` / ${hoveredMeta.limit} 上限` : ''} · 双击打开`}
           </div>
         </div>
       )}
 
-      {!focusedNode && (
-        <div className="plm-legend-glass" aria-label="图谱图例">
-          <div className="plm-legend-col">
-            <span className="plm-legend-head">节点</span>
-            <span className="plm-legend-item"><i className="plm-legend-swatch is-core" />核心</span>
-            <span className="plm-legend-item"><i className="plm-legend-swatch is-skill" />技能</span>
-            <span className="plm-legend-item"><i className="plm-legend-swatch is-external" />外部</span>
-            <span className="plm-legend-item"><i className="plm-legend-swatch is-aggregate" />聚合</span>
+      {/* 左下角与 2D 统一的 Letta 三列比例图例 */}
+      <div className="plm-letta-legend" aria-label="3D 沙盘图例">
+        <div className="plm-letta-legend-col">
+          <div className="plm-letta-legend-head">节点</div>
+          <div className="plm-letta-legend-row">
+            <span className="plm-letta-dot-slot"><i className="plm-letta-dot" style={{ width: 10, height: 10, background: 'var(--memory-scene-core-fill)' }} /></span>
+            <span>核心</span>
           </div>
-          <div className="plm-legend-col">
-            <span className="plm-legend-head">关系</span>
-            <span className="plm-legend-item"><i className="plm-legend-line" />关联</span>
-            <span className="plm-legend-item"><i className="plm-legend-line is-index" />索引</span>
-            <span className="plm-legend-item"><i className="plm-legend-reticle" />分组框</span>
+          <div className="plm-letta-legend-row">
+            <span className="plm-letta-dot-slot"><i className="plm-letta-dot" style={{ width: 10, height: 10, background: 'var(--memory-scene-external-fill)' }} /></span>
+            <span>外部</span>
+          </div>
+          <div className="plm-letta-legend-row">
+            <span className="plm-letta-dot-slot"><i className="plm-letta-dot" style={{ width: 10, height: 10, background: 'var(--memory-scene-skill-fill)' }} /></span>
+            <span>技能</span>
           </div>
         </div>
-      )}
-
-      <div className="plm-zoom-stack" role="toolbar" aria-label="空间视图控制">
-        <button type="button" className="plm-zoom-btn is-mode" onClick={() => onSwitchTo2DRef.current?.()} title="切换为二维蓝图">2D</button>
-        {!focusedNode && (
-          <button
-            type="button"
-            className={`plm-zoom-btn ${autoRotate ? 'is-active' : ''}`}
-            aria-pressed={autoRotate}
-            onClick={() => onToggleAutoRotateRef.current?.()}
-            title={autoRotate ? '暂停缓慢旋转' : '开启缓慢旋转'}
-          >↻</button>
-        )}
-        <button type="button" className="plm-zoom-btn" onClick={() => zoomCamera(0.82)} aria-label="放大" title="放大">+</button>
-        <button type="button" className="plm-zoom-btn" onClick={() => zoomCamera(1.22)} aria-label="缩小" title="缩小">−</button>
-        <button type="button" className="plm-zoom-btn" onClick={() => resetCamRef.current?.()} aria-label="重置视角" title="重置视角">⌖</button>
+        <div className="plm-letta-legend-col">
+          <div className="plm-letta-legend-head">3D 编码</div>
+          <div className="plm-letta-legend-row"><span>柱高 = 文件长度</span></div>
+          <div className="plm-letta-legend-row"><span>等高线 = 记忆密度</span></div>
+        </div>
       </div>
 
-      {/* 特写态底部规格栏 */}
-      {focusedNode ? (
-        <div className="plm-planet-bar" data-visualization="focus-readout">
-          <div style={{ minWidth: 0 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontFamily: 'var(--plm-mono)', fontSize: 12.5, fontWeight: 600 }}>
-                {focusedNode.path}
-              </span>
-              {loadingPlanet && (
-                <span style={{ fontSize: 11, color: 'var(--memory-scene-fg-dim)' }}>载入全文…</span>
-              )}
-            </div>
-            <div style={{ fontSize: 11.2, color: 'var(--memory-scene-fg-dim)', marginTop: 2, fontVariantNumeric: 'tabular-nums' }}>
-              {focusedNode.bodyChars ?? focusedNode.chars} 字 · {focusedNeighborCount} 篇关联记忆 · 拖拽 360° 环视
-            </div>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            {focusedNode.isMarkdown && (
-              <button
-                type="button"
-                className="plm-btn plm-btn-primary plm-btn-sm"
-                onClick={() => onOpenFileRef.current?.(focusedNode.path)}
-              >
-                阅读全文
-              </button>
-            )}
-            <button
-              type="button"
-              className="plm-btn plm-btn-subtle plm-btn-sm"
-              onClick={() => exitFocusRef.current?.()}
-            >
-              返回星图 (Esc)
-            </button>
-          </div>
-        </div>
-      ) : null}
-
+      {/* 右下角极简视角控制栈 */}
+      <div className="plm-letta-zoom" role="group" aria-label="沙盘视角控制">
+        <button type="button" title="放大" onClick={() => graphControlsRef?.current?.zoomIn?.()}>+</button>
+        <button type="button" title="缩小" onClick={() => graphControlsRef?.current?.zoomOut?.()}>−</button>
+        <button
+          type="button"
+          className={`is-small-txt ${viewPreset === 'iso' ? 'is-active' : ''}`}
+          title="轴测沙盘视角"
+          onClick={() => graphControlsRef?.current?.isoView?.()}
+        >
+          ISO
+        </button>
+        <button
+          type="button"
+          className={`is-small-txt ${viewPreset === 'top' ? 'is-active' : ''}`}
+          title="垂直俯视测绘"
+          onClick={() => graphControlsRef?.current?.topView?.()}
+        >
+          TOP
+        </button>
+        <button
+          type="button"
+          className={`is-small-txt ${autoRotate ? 'is-active' : ''}`}
+          title="缓慢巡航旋转"
+          onClick={() => onToggleAutoRotate?.()}
+        >
+          ROT
+        </button>
+      </div>
     </div>
   );
 }

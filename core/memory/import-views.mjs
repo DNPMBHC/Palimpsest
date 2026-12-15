@@ -101,12 +101,36 @@ export async function buildCompleteEntityViews({ entities, events, facts, repo, 
         const other = byEntity.get(id);
         return other?.targetPath ? `[${String(label || other.name || other.mention).replace(/[\[\]]/g, '')}](${relativeLink(rel, other.targetPath)})` : label || '未解析主体';
       };
-      const connections = relatedFacts.map((fact) => {
+      const factConnections = relatedFacts.map((fact) => {
         const pending = ['unresolved', 'ambiguous', 'unverified'].includes(fact.resolution) || ['fictional', 'hypothetical', 'suggestion', 'denied', 'unknown'].includes(fact.contextKind);
         return `- ${linkedEntity(fact.subjectId, fact.subject)} — ${fact.predicate} — ${linkedEntity(fact.objectId, fact.object)}${pending ? '（待确认或非现实语境）' : ''}`;
       });
+      // 聚合同一事件中共现的其他人物/项目/主题，在导入落盘前期即建立真正的语义互链网络
+      const cooccurMap = new Map();
+      for (const ev of relatedEvents) {
+        for (const otherId of ev.entityIds || []) {
+          if (!otherId || otherId === entity.entityId) continue;
+          const other = byEntity.get(otherId);
+          if (!other?.targetPath || other.targetPath === rel) continue;
+          const prev = cooccurMap.get(otherId) || { other, count: 0, sampleEvents: [] };
+          prev.count += 1;
+          if (ev.title && prev.sampleEvents.length < 2 && !prev.sampleEvents.includes(ev.title)) {
+            prev.sampleEvents.push(ev.title);
+          }
+          cooccurMap.set(otherId, prev);
+        }
+      }
+      const cooccurConnections = [...cooccurMap.values()]
+        .sort((a, b) => b.count - a.count || a.other.targetPath.localeCompare(b.other.targetPath))
+        .slice(0, 12)
+        .map(({ other, count, sampleEvents }) => {
+          const link = linkedEntity(other.entityId, other.name || other.mention || other.role);
+          const hint = sampleEvents.length > 0 ? `（共同经历：${sampleEvents.join('、')}${count > sampleEvents.length ? ` 等 ${count} 次` : ''}）` : `（共同出现 ${count} 次）`;
+          return `- 共同经历关联：${link}${hint}`;
+        });
+      const connections = unique([...factConnections, ...cooccurConnections]);
       const body = [oldBody.trim(), start, `## ${entity.name || entity.mention || '未具名对象'} · 本次整合`,
-        `身份状态：${entity.resolution || 'unresolved'}`, summaries.sort((a, b) => a.index - b.index).map((s) => s.text).join('\n\n'), ...(connections.length ? ['### 关联人物与事物', ...unique(connections)] : []), '### 完整证据账本', ...unique(details), end].filter(Boolean).join('\n\n');
+        `身份状态：${entity.resolution || 'unresolved'}`, summaries.sort((a, b) => a.index - b.index).map((s) => s.text).join('\n\n'), ...(connections.length ? ['### 关联人物与事物', ...connections] : []), '### 完整证据账本', ...unique(details), end].filter(Boolean).join('\n\n');
       return { path: rel, content: serializeFrontmatter({ ...oldMeta, name: entity.name || entity.mention || '未具名对象', description: entity.role || '人物与事物的完整证据档案', entity_id: entity.entityId, summary_input: signature, aliases: entity.aliases || [], resolution: entity.resolution || 'unresolved' }, body + '\n') };
     });
   }

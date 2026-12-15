@@ -1,6 +1,7 @@
 import { hashValue, locateEvidence } from './import-store.mjs';
 
 const key = (value) => String(value || '').normalize('NFKC').trim().toLocaleLowerCase();
+const compactKey = (value) => key(value).replace(/[\s\-_·•./\\()（）【】[\]「」《》'"`]+/g, '');
 const unique = (values) => [...new Set(values.filter(Boolean))];
 export const identityPairKey = (a, b) => [a, b].sort().join('|');
 const generic = /^(他|她|它|他们|她们|对方|某人|一个人|朋友|同事|同学|人物|用户|未具名(?:人物|对象)?|unknown|unnamed|person|user|friend|colleague|he|she|they|someone|it)$/i;
@@ -76,7 +77,11 @@ export function planIdentityCandidates(objects, newIds) {
   };
   const terms = new Map();
   for (const object of objects) {
-    for (const name of identityNames(object)) add(`name:${name}`, object, 'name-or-alias', true);
+    for (const name of identityNames(object)) {
+      const compact = compactKey(name);
+      const bucketKey = compact && compact.length >= 3 && !generic.test(compact) ? compact : name;
+      add(`name:${bucketKey}`, object, compact !== name ? 'normalized-name' : 'name-or-alias', true);
+    }
     for (const term of structuredTerms(object)) {
       const token = `${identitySpace(object)}|${object.type}|${term}`;
       if (!terms.has(token)) terms.set(token, []);

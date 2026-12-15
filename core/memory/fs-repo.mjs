@@ -68,7 +68,7 @@ export function serializeFrontmatter(meta, body = '') {
 }
 
 /**
- * 提取 Markdown 内部的相对路径链接 [label](target.md)
+ * 提取 Markdown 内部的相对路径链接 [label](target.md#anchor)
  */
 export function extractMarkdownLinks(content, fromRelPath) {
   const links = [];
@@ -76,7 +76,10 @@ export function extractMarkdownLinks(content, fromRelPath) {
   const fromDir = path.posix.dirname(fromRelPath);
   let match;
   while ((match = regex.exec(content)) !== null) {
-    const rawTarget = match[2].split('#')[0].trim();
+    const rawHref = match[2].trim();
+    const hashIdx = rawHref.indexOf('#');
+    const rawTarget = (hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref).trim();
+    const anchor = hashIdx >= 0 ? rawHref.slice(hashIdx + 1).trim() : '';
     if (!rawTarget || /^(https?:|mailto:|data:|file:)/i.test(rawTarget)) continue;
     const resolved = path.posix.normalize(
       rawTarget.startsWith('/') ? rawTarget.slice(1) : path.posix.join(fromDir === '.' ? '' : fromDir, rawTarget)
@@ -84,11 +87,69 @@ export function extractMarkdownLinks(content, fromRelPath) {
     if (!resolved || resolved.startsWith('..')) continue;
     links.push({
       label: match[1].trim() || resolved,
+      href: rawHref,
       raw: rawTarget,
       target: resolved,
+      anchor,
     });
   }
   return links;
+}
+
+/**
+ * 依据记忆文件路径推断前端展示语义类别与推荐配色（零 AI 紫，死链由调用方统一标红）
+ */
+export function classifyLinkMeta(relPath = '') {
+  const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const lower = norm.toLowerCase();
+  if (/(^|\/)memory\.md$/i.test(lower)) return { kind: 'index', color: '#475569' };
+  if (/^(human|persona|style)\.md$/i.test(lower) || !lower.includes('/')) return { kind: 'core', color: '#1d4ed8' };
+  if (lower.startsWith('reference/people/')) return { kind: 'person', color: '#0f766e' };
+  if (lower.startsWith('projects/')) return { kind: 'project', color: '#0369a1' };
+  if (lower.startsWith('reference/episodes/')) return { kind: 'episode', color: '#b45309' };
+  if (lower.startsWith('reference/topics/')) return { kind: 'topic', color: '#15803d' };
+  if (lower.startsWith('relationship/')) return { kind: 'relationship', color: '#be123c' };
+  if (lower.startsWith('timeline/')) return { kind: 'timeline', color: '#a16207' };
+  if (lower.startsWith('reference/sources/')) return { kind: 'source', color: '#64748b' };
+  if (lower.startsWith('archive/')) return { kind: 'archive', color: '#78716c' };
+  return { kind: 'other', color: '#334155' };
+}
+
+function findAnchorLineNumber(lines = [], anchor = '') {
+  const clean = String(anchor || '').replace(/^#/, '').trim();
+  if (!clean) return null;
+  const idx = lines.findIndex(
+    (l) =>
+      l.includes(`id="${clean}"`) ||
+      l.includes(`id='${clean}'`) ||
+      l.includes(`[${clean}]`) ||
+      l.includes(`#${clean}`)
+  );
+  return idx >= 0 ? idx + 1 : null;
+}
+
+/**
+ * 文件迁移目录时（如归档 human.md -> archive/core-history/...），自动重写内部相对链接避免产生死链
+ */
+export function rewriteRelativeLinks(content = '', fromRelPath = '', toRelPath = '') {
+  const fromDir = path.posix.dirname(String(fromRelPath || '').replace(/\\/g, '/'));
+  const toDir = path.posix.dirname(String(toRelPath || '').replace(/\\/g, '/'));
+  if (fromDir === toDir) return String(content || '');
+  return String(content || '').replace(/\[([^\]]*)\]\(([^)\s]+)(\s+"[^"]*")?\)/g, (full, label, href, title = '') => {
+    const rawHref = String(href || '').trim();
+    if (!rawHref || rawHref.startsWith('#') || /^(https?:|mailto:|data:|file:)/i.test(rawHref)) return full;
+    const hashIdx = rawHref.indexOf('#');
+    const rawTarget = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+    const anchor = hashIdx >= 0 ? rawHref.slice(hashIdx) : '';
+    if (!rawTarget) return full;
+    const resolved = path.posix.normalize(
+      rawTarget.startsWith('/') ? rawTarget.slice(1) : path.posix.join(fromDir === '.' ? '' : fromDir, rawTarget)
+    );
+    if (!resolved || resolved.startsWith('..')) return full;
+    let nextRel = path.posix.relative(toDir === '.' ? '' : toDir, resolved);
+    if (!nextRel.startsWith('.')) nextRel = `./${nextRel}`;
+    return `[${label}](${nextRel}${anchor}${title || ''})`;
+  });
 }
 
 export function classifyMemoryFile(relPath) {
@@ -415,7 +476,89 @@ export class MemFsRepo {
     return results;
   }
 
-  readFile(relPath, { startLine, endLine, baseDir = this.memoryDir } = {}) {
+  /**
+   * 解析文档内任意相对链接的目标路径、存在性、锚点行号与前端语义着色信息
+   */
+  resolveLink(fromRelPath, href, { baseDir = this.memoryDir } = {}) {
+    if (baseDir === this.memoryDir && this._activeSnapshotDir) baseDir = this._activeSnapshotDir;
+    const rawHref = String(href || '').trim();
+    const hashIdx = rawHref.indexOf('#');
+    const rawTarget = (hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref).trim();
+    const anchor = hashIdx >= 0 ? rawHref.slice(hashIdx + 1).trim() : '';
+    const fromNorm = String(fromRelPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    const fromDir = path.posix.dirname(fromNorm);
+
+    if (!rawTarget && anchor) {
+      // 页内锚点跳转
+      const info = classifyMemoryFile(fromNorm);
+      const sem = classifyLinkMeta(fromNorm);
+      let anchorLine = null;
+      let exists = false;
+      try {
+        const { fullPath } = this.resolveSafePath(fromNorm, baseDir);
+        if (fs.existsSync(fullPath)) {
+          exists = true;
+          anchorLine = findAnchorLineNumber(fs.readFileSync(fullPath, 'utf8').split('\n'), anchor);
+        }
+      } catch { /* ignore */ }
+      return {
+        href: rawHref,
+        raw: '',
+        target: fromNorm,
+        anchor,
+        anchorLine,
+        exists,
+        kind: sem.kind,
+        tier: info.tier,
+        color: exists ? sem.color : '#dc2626',
+        description: '',
+      };
+    }
+
+    if (!rawTarget || /^(https?:|mailto:|data:|file:)/i.test(rawTarget)) {
+      return { href: rawHref, raw: rawTarget, target: '', anchor, anchorLine: null, exists: false, external: true, kind: 'external', tier: 'external', color: '#2563eb', description: '' };
+    }
+
+    const resolved = path.posix.normalize(
+      rawTarget.startsWith('/') ? rawTarget.slice(1) : path.posix.join(fromDir === '.' ? '' : fromDir, rawTarget)
+    );
+    if (!resolved || resolved.startsWith('..')) {
+      return { href: rawHref, raw: rawTarget, target: '', anchor, anchorLine: null, exists: false, kind: 'broken', tier: 'external', color: '#dc2626', description: '' };
+    }
+
+    const info = classifyMemoryFile(resolved);
+    const sem = classifyLinkMeta(resolved);
+    let exists = false;
+    let description = '';
+    let anchorLine = null;
+    try {
+      const { fullPath } = this.resolveSafePath(resolved, baseDir);
+      if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+        exists = true;
+        if (info.isMarkdown || /\.md$/i.test(resolved)) {
+          const targetRaw = fs.readFileSync(fullPath, 'utf8');
+          const { meta } = parseFrontmatter(targetRaw);
+          description = String(meta?.description || '').trim().slice(0, 120);
+          if (anchor) anchorLine = findAnchorLineNumber(targetRaw.split('\n'), anchor);
+        }
+      }
+    } catch { /* ignore */ }
+
+    return {
+      href: rawHref,
+      raw: rawTarget,
+      target: resolved,
+      anchor,
+      anchorLine,
+      exists,
+      kind: exists ? sem.kind : 'broken',
+      tier: info.tier,
+      color: exists ? sem.color : '#dc2626',
+      description,
+    };
+  }
+
+  readFile(relPath, { startLine, endLine, anchor = '', baseDir = this.memoryDir } = {}) {
     if (baseDir === this.memoryDir && this._activeSnapshotDir) baseDir = this._activeSnapshotDir;
     const { relPath: norm, fullPath } = this.resolveSafePath(relPath, baseDir);
     if (!fs.existsSync(fullPath)) {
@@ -426,6 +569,7 @@ export class MemFsRepo {
     const { hasFrontmatter, meta, body } = parseFrontmatter(raw);
     const info = classifyMemoryFile(norm);
     const stat = fs.statSync(fullPath);
+    const anchorLine = anchor ? findAnchorLineNumber(allLines, anchor) : null;
 
     let slice = raw;
     if (Number.isInteger(startLine) || Number.isInteger(endLine)) {
@@ -433,6 +577,38 @@ export class MemFsRepo {
       const e = Math.min(allLines.length, endLine || allLines.length);
       slice = allLines.slice(s - 1, e).map((line, idx) => `${s + idx}: ${line}`).join('\n');
     }
+
+    const links = extractMarkdownLinks(raw, norm);
+    // 批量解析本文内所有记忆链接的目标存在性、语义分类与推荐着色（同一目标复用缓存，O(unique targets)）
+    const metaCache = new Map();
+    const resolvedLinks = links.map((lnk) => {
+      if (!metaCache.has(lnk.target)) {
+        const targetInfo = classifyMemoryFile(lnk.target);
+        const sem = classifyLinkMeta(lnk.target);
+        let exists = false;
+        let description = '';
+        try {
+          const { fullPath: tFull } = this.resolveSafePath(lnk.target, baseDir);
+          if (fs.existsSync(tFull) && fs.statSync(tFull).isFile()) {
+            exists = true;
+            if (/\.md$/i.test(lnk.target)) {
+              const head = fs.readFileSync(tFull, 'utf8').slice(0, 1200);
+              description = String(parseFrontmatter(head).meta?.description || '').trim().slice(0, 120);
+            }
+          }
+        } catch { /* ignore */ }
+        metaCache.set(lnk.target, { exists, kind: exists ? sem.kind : 'broken', tier: targetInfo.tier, color: exists ? sem.color : '#dc2626', description });
+      }
+      const m = metaCache.get(lnk.target);
+      return {
+        label: lnk.label,
+        href: lnk.href,
+        raw: lnk.raw,
+        target: lnk.target,
+        anchor: lnk.anchor,
+        ...m,
+      };
+    });
 
     return {
       path: norm,
@@ -446,7 +622,9 @@ export class MemFsRepo {
       slice,
       chars: raw.length,
       lines: allLines.length,
-      links: extractMarkdownLinks(raw, norm),
+      anchorLine,
+      links,
+      resolvedLinks,
       updatedAt: stat.mtime.toISOString(),
     };
   }
@@ -884,9 +1062,41 @@ export class MemFsRepo {
       return `<memory_file path="${f.path}" chars="${f.chars}">\n${content}\n</memory_file>`;
     });
 
-    const treeLines = externalFiles.map(
-      (f) => `- ${f.path}${f.description ? `: ${f.description}` : ''} (${f.chars} chars)`
+    // 过滤机器导入日志与原始切片目录，避免无关元数据膨胀 System Prompt
+    const indexableExternal = externalFiles.filter(
+      (f) => !/^reference\/(imports|sources)\//i.test(f.path)
     );
+    const MAX_FLAT_TREE_FILES = 40;
+    let treeLines = [];
+    if (indexableExternal.length <= MAX_FLAT_TREE_FILES) {
+      treeLines = indexableExternal.map(
+        (f) => `- ${f.path}${f.description ? `: ${f.description}` : ''} (${f.chars} chars)`
+      );
+    } else {
+      // 超大记忆仓按二级目录聚合摘要，严格控制目录树 Token 上限（避免几百个碎片文件吃掉 16K+ Token）
+      const buckets = new Map();
+      for (const f of indexableExternal) {
+        if (/(^|\/)MEMORY\.md$/i.test(f.path)) continue;
+        const parts = f.path.split('/');
+        const bucketKey = parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+        if (!buckets.has(bucketKey)) buckets.set(bucketKey, []);
+        buckets.get(bucketKey).push(f);
+      }
+      const sortedBuckets = [...buckets.entries()].sort((a, b) => b[1].length - a[1].length);
+      for (const [dirKey, list] of sortedBuckets) {
+        const samples = [...list]
+          .sort((a, b) => (Date.parse(b.updatedAt || 0) || 0) - (Date.parse(a.updatedAt || 0) || 0))
+          .slice(0, 5)
+          .map((f) => path.posix.basename(f.path, '.md'))
+          .join('、');
+        const extra = list.length > 5 ? ` 等共 ${list.length} 份` : `（共 ${list.length} 份）`;
+        treeLines.push(`- ${dirKey}/：${samples}${extra}`);
+      }
+      const omittedSources = externalFiles.length - indexableExternal.length;
+      if (omittedSources > 0) {
+        treeLines.push(`- （另含 ${omittedSources} 份原始导入溯源与运行记录，已从前缀折叠以节省 Token，可按需检索）`);
+      }
+    }
 
     const stableSections = [
       `<system_instructions>\n${baseInstruction}\n</system_instructions>`,
@@ -914,46 +1124,6 @@ export class MemFsRepo {
     };
 
     return { stablePrefix, prefixHash, breakdown };
-  }
-
-  /**
-   * 构造当轮动态上下文 <system-reminder>（借鉴 deepseek-harness runtime-context.ts）
-   * 附着于当前最新 user 消息尾部，绝不破坏 system 与历史对话的 KV Prefix Cache
-   */
-  buildTurnReminder({ activeRecall = [], temporalFacts = [], references = [], memoryDeltaNotice = '' } = {}) {
-    const blocks = [];
-
-    if (memoryDeltaNotice) {
-      blocks.push(`<memory_delta>\n${memoryDeltaNotice}\n</memory_delta>`);
-    }
-
-    if (references.length > 0) {
-      const refBlocks = references.map((ref) => `<referenced_file kind="${ref.kind}" path="${ref.path}">\n${ref.content}\n</referenced_file>`);
-      blocks.push(`用户本轮显式引用的上下文：\n${refBlocks.join('\n\n')}`);
-    }
-
-    if (temporalFacts.length > 0) {
-      const factLines = temporalFacts.map(
-        (fact) =>
-          `- [${fact.subject} · ${fact.predicate}] ${fact.object} (有效自 ${fact.valid_from || fact.recorded_at.slice(0, 10)}，出处: ${fact.source_path})`
-      );
-      blocks.push(`<active_temporal_facts>\n当前有效结构化事实：\n${factLines.join('\n')}\n</active_temporal_facts>`);
-    }
-
-    if (activeRecall.length > 0) {
-      const recallBlocks = activeRecall.map(
-        (r, i) =>
-          `[${i + 1}] ${r.path}${r.heading ? ` > ${r.heading}` : ''} (L${r.lineStart}-L${r.lineEnd}, score=${r.rrfScore.toFixed(4)})\n${r.snippet}`
-      );
-      blocks.push(
-        `<active_recall>\n本轮三路混合检索引擎（FTS5 + 向量 + HippoRAG PPR）自动预取的相关片段：\n${recallBlocks.join('\n\n')}\n</active_recall>`
-      );
-    }
-
-    // 日期精确到分钟即可，作为尾部 reminder 绝不破坏历史前缀缓存
-    blocks.push(`<runtime_context>当前本地时间: ${new Date().toLocaleString('zh-CN', { hour12: false, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}</runtime_context>`);
-
-    return `<system-reminder>\n${blocks.join('\n\n')}\n</system-reminder>`;
   }
 
   /**

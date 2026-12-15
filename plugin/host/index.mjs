@@ -37,11 +37,13 @@ import {
   writeConversationToDshSession,
 } from '../../core/memory/chat-importer.mjs';
 import {
+  applyPersonaAuditReport,
   extractMemoriesFromConversations,
   importFromArchiveFolder,
   inspectArchiveFolder,
   listAuditReports,
   listAvailableWorkModels,
+  rejectPersonaAuditReport,
   resolveArchiveDirPath,
   runRootCausePersonaAudit,
 } from '../../core/memory/curator-engine.mjs';
@@ -738,7 +740,15 @@ export class PalimpsestRuntime {
       }
       case 'memory:read': {
         const inst = await this.resolveBody(bodyId);
-        return inst.repo.readFile(params.path, { startLine: params.startLine, endLine: params.endLine });
+        return inst.repo.readFile(params.path, {
+          startLine: params.startLine,
+          endLine: params.endLine,
+          anchor: params.anchor || '',
+        });
+      }
+      case 'memory:resolveLink': {
+        const inst = await this.resolveBody(bodyId);
+        return inst.repo.resolveLink(params.fromPath || '', params.href || '');
       }
       case 'memory:write': {
         const inst = await this.resolveBody(bodyId);
@@ -1153,6 +1163,7 @@ export class PalimpsestRuntime {
           const importedDshSessions = [];
           let importedStatelessCount = 0;
           let unattachedCount = 0;
+          let resolvedTargetWorkspaceCwd = '';
           if (toSaveDsh.length > 0) {
             job.stage = 'saving-sessions';
             job.message = `正在将 ${toSaveDsh.length} 条对话写入左侧历史对话列表…`;
@@ -1162,6 +1173,7 @@ export class PalimpsestRuntime {
               String(params.workspaceCwd || '').trim() ||
               firstValidWs?.path ||
               path.join(os.homedir(), 'Palimpsest-Imports');
+            resolvedTargetWorkspaceCwd = targetCwd;
             for (let i = 0; i < toSaveDsh.length; i += 1) {
               if (jobCtrl.signal.aborted) throw new Error('导入任务已取消');
               if (jobCtrl.pauseController.isPaused()) {
@@ -1246,6 +1258,15 @@ export class PalimpsestRuntime {
             reusedDshCount: importedDshSessions.filter((session) => session.reused).length,
             importedStatelessCount,
             unattachedCount,
+            targetWorkspaceCwd: importedDshSessions[0]?.cwd || resolvedTargetWorkspaceCwd || '',
+            importedDshSessions: importedDshSessions.map((s) => ({
+              sessionId: s.sessionId,
+              title: s.title || '',
+              cwd: s.cwd || '',
+              attached: Boolean(s.attached),
+              reused: Boolean(s.reused),
+              boundToBody: Boolean(s.boundToBody),
+            })),
             concurrencyUsed: memoryResult?.concurrencyUsed || 1,
             resumedSegments: memoryResult?.resumedSegments || 0,
             archivedSegmentsCount: memoryResult?.archivedSegmentsCount || job.archivedSegments || 0,
@@ -1275,7 +1296,7 @@ export class PalimpsestRuntime {
             modelUsed: memoryResult?.modelUsed || '',
             summary:
               memoryResult?.summary ||
-              `已处理 ${importedDshSessions.length} 条左侧历史对话（新增 ${importedDshSessions.filter((session) => !session.reused).length} 条，复用 ${importedDshSessions.filter((session) => session.reused).length} 条）${importedStatelessCount > 0 ? `，其中 ${importedStatelessCount} 条为独立无记忆会话` : ''}。`,
+              `已处理 ${importedDshSessions.length} 条左侧历史对话（新增 ${importedDshSessions.filter((session) => !session.reused).length} 条，复用 ${importedDshSessions.filter((session) => session.reused).length} 条）${importedStatelessCount > 0 ? `，其中 ${importedStatelessCount} 条为独立无记忆会话` : ''}${importedDshSessions[0]?.cwd || resolvedTargetWorkspaceCwd ? `，保存目录：${importedDshSessions[0]?.cwd || resolvedTargetWorkspaceCwd}` : ''}。`,
           };
         })()
           .then((result) => {
@@ -1539,22 +1560,51 @@ export class PalimpsestRuntime {
             }
           }
         }
+        const applyMode = params.applyMode === 'proposal' ? 'proposal' : 'auto';
         const report = await runRootCausePersonaAudit({
           hostServices: this.hostServices,
           bodyInstance: inst,
           userNote: String(params.userNote || '').trim(),
           feedbackItems: pendingFeedback,
           sampleConversations,
+          systemFrameworkPrompt: this.manager.buildSystemFrameworkInstructions(inst.meta.name),
           modelOverride: params.modelOverride || null,
           reportsFile: this.manager._auditReportsFile(inst),
+          applyMode,
+          trigger: 'manual',
         });
-        if (pendingFeedback.length > 0) {
+        if (applyMode !== 'proposal' && pendingFeedback.length > 0) {
           await this.manager.resolveFeedback(
             inst.meta.id,
             pendingFeedback.map((f) => f.id)
           );
         }
+        if (applyMode !== 'proposal' && report.writtenFiles?.length > 0) {
+          this.manager.broadcastDelta(inst.meta.id, {
+            summary: `无记忆根因诊疗已更新 ${report.writtenFiles.join(', ')}`,
+            paths: report.writtenFiles,
+          });
+        }
         return report;
+      }
+
+      case 'curator:applyAuditReport': {
+        const inst = await this.resolveBody(bodyId);
+        return applyPersonaAuditReport({
+          bodyInstance: inst,
+          reportId: String(params.reportId || ''),
+          reportsFile: this.manager._auditReportsFile(inst),
+          resolveFeedback: (ids) => this.manager.resolveFeedback(inst.meta.id, ids),
+          onDelta: (delta) => this.manager.broadcastDelta(inst.meta.id, delta),
+        });
+      }
+
+      case 'curator:rejectAuditReport': {
+        const inst = await this.resolveBody(bodyId);
+        return rejectPersonaAuditReport({
+          reportId: String(params.reportId || ''),
+          reportsFile: this.manager._auditReportsFile(inst),
+        });
       }
 
       default:
@@ -1625,7 +1675,15 @@ export function apply(ctx, config = {}) {
   }, 'palimpsest: runtime cleanup');
 
   // 1. 按会话注册冻结核心记忆前缀 + 每轮动态预取（无记忆工作模式严格返回空字符串，0 Token 污染）
-  let preStepActive = false;
+  const preStepSessions = new Set();
+  const markPreStepSession = (sid) => {
+    if (!sid) return;
+    preStepSessions.add(sid);
+    if (preStepSessions.size > 200) {
+      const oldest = preStepSessions.values().next().value;
+      preStepSessions.delete(oldest);
+    }
+  };
   const handledMessageIds = new Set();
   const rememberHandledId = (id) => {
     if (!id) return;
@@ -1655,9 +1713,9 @@ export function apply(ctx, config = {}) {
               order: 260,
               interpolate: false,
               text: (assembleCtx) => {
-                // 若 DSH agent/pre-step 已接管当轮实时预取，则避免在 runtime-context 中重复注入
-                if (preStepActive) return '';
+                // 若当前会话已由 DSH agent/pre-step 接管当轮实时预取，则避免在 runtime-context 中重复注入
                 const sid = resolveSessionId(assembleCtx);
+                if (preStepSessions.has(sid)) return '';
                 return runtime.getDynamicContextForSession(sid);
               },
             })
@@ -1672,11 +1730,11 @@ export function apply(ctx, config = {}) {
 
   // 2a. 主路径：拦截 DSH agent/pre-step，在当轮请求发给模型前同步完成三路混合预取并注入本轮记忆上下文
   ctx.on?.('agent/pre-step', async (preCtx, next) => {
-    preStepActive = true;
+    const sid = resolveSessionId(preCtx);
+    markPreStepSession(sid);
     const decision = await next();
     if (!decision || decision.kind === 'reject' || preCtx?.signal?.aborted) return decision;
 
-    const sid = resolveSessionId(preCtx);
     const incoming = Array.isArray(preCtx?.messages) ? preCtx.messages : [];
     const userTexts = [];
     let firstMsgId = '';
@@ -1764,7 +1822,7 @@ export function apply(ctx, config = {}) {
       const disposers = [
         registerRaw({
           name: 'palimpsest_memory_search',
-          description: '在当前记忆体的长期记忆库执行三路混合检索（SQLite FTS5 trigram + 语义向量 + HippoRAG 2 图谱多跳联想）。',
+          description: '在当前记忆体的长期记忆库执行混合检索（SQLite FTS5 trigram + CJK 稀疏向量 + HippoRAG 2 图谱多跳联想）。',
           parameters: {
             type: 'object',
             properties: {
@@ -2001,10 +2059,12 @@ export function apply(ctx, config = {}) {
           },
           async execute(args, exec) {
             const inst = await requireBody(exec);
+            const sid = resolveSessionId(exec);
             return runtime.manager.addFeedback(inst.meta.id, {
               issue: args.issue,
               context: args.context || '',
               source: 'chat',
+              sessionId: sid,
             });
           },
         }),

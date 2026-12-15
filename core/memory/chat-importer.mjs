@@ -560,17 +560,46 @@ function parseTextConversation(text, filename = 'chat.txt') {
   flush();
 
   if (messages.length === 0) return [];
-  const now = new Date().toISOString();
-  return [
-    {
-      id: crypto.createHash('sha1').update(filename + text).digest('hex').slice(0, 12),
-      title: path.basename(filename, path.extname(filename)),
-      source: 'file',
-      createdAt: '',
-      updatedAt: '',
-      messages,
-    },
-  ];
+  const baseTitle = path.basename(filename, path.extname(filename));
+  const totalChars = messages.reduce((sum, m) => sum + (m.text?.length || 0), 0);
+  // 超大纯文本/Markdown 单文件（> 250,000 字符）自动按 ~80,000 字符自然轮次拆分为多条逻辑对话，避免单条巨型会话卡顿
+  const MAX_SINGLE_TEXT_CONV_CHARS = 250000;
+  const TARGET_SPLIT_CONV_CHARS = 80000;
+  if (totalChars <= MAX_SINGLE_TEXT_CONV_CHARS) {
+    return [
+      {
+        id: crypto.createHash('sha1').update(filename + text).digest('hex').slice(0, 12),
+        title: baseTitle,
+        source: 'file',
+        createdAt: '',
+        updatedAt: '',
+        messages,
+      },
+    ];
+  }
+  const chunks = [];
+  let bucket = [];
+  let bucketChars = 0;
+  for (const msg of messages) {
+    const len = msg.text?.length || 0;
+    if (bucket.length > 0 && msg.role === 'user' && bucketChars >= TARGET_SPLIT_CONV_CHARS) {
+      chunks.push(bucket);
+      bucket = [];
+      bucketChars = 0;
+    }
+    bucket.push(msg);
+    bucketChars += len;
+  }
+  if (bucket.length > 0) chunks.push(bucket);
+  const baseHash = crypto.createHash('sha1').update(filename + text.slice(0, 4096) + text.length).digest('hex').slice(0, 10);
+  return chunks.map((msgs, idx) => ({
+    id: `${baseHash}-p${idx + 1}`,
+    title: `${baseTitle}（第 ${idx + 1}/${chunks.length} 部分）`,
+    source: 'file',
+    createdAt: '',
+    updatedAt: '',
+    messages: msgs,
+  }));
 }
 
 /**
@@ -867,7 +896,9 @@ export function openExportArchive(filePath, filename = path.basename(filePath)) 
  */
 export function summarizeConversation(conv, importedSet = new Set()) {
   const totalChars = (conv.messages || []).reduce((acc, m) => acc + (m.text?.length || 0), 0);
-  const segments = segmentSingleConversation(conv);
+  // 列表预览阶段使用 O(1) 轻量预算估算分段数，避免超大导出文件在首屏枚举时全量切分卡顿
+  const estTarget = Math.max(1000, estimateSegmentBudget().targetChars || 12000);
+  const estimatedChunks = Math.max(1, Math.ceil(totalChars / estTarget));
   const firstUser = (conv.messages || []).find((m) => m.role === 'user')?.text || '';
   return {
     id: conv.id,
@@ -879,8 +910,8 @@ export function summarizeConversation(conv, importedSet = new Set()) {
     messageCount: conv.messages?.length || 0,
     totalChars,
     attachmentCount: conv.attachmentCount || 0,
-    estimatedChunks: segments.length,
-    isLong: totalChars > 10000 || segments.length > 1,
+    estimatedChunks,
+    isLong: totalChars > 10000 || estimatedChunks > 1,
     alreadyImported: importedSet.has(conv.id),
     preview: firstUser.slice(0, 120),
     lazy: false,
@@ -911,6 +942,55 @@ export function isTrivialSegment(seg) {
 }
 
 /**
+ * 语义边界切分：优先按 Markdown 标题 -> 空行段落 -> 句末标点 -> 普通换行切分，避免拦腰截断完整语义
+ */
+export function findSemanticSplitIndex(text, start, capacity) {
+  let end = Math.min(text.length, start + capacity);
+  if (end >= text.length) return end;
+  const minCut = start + Math.floor(capacity * 0.5);
+  const slice = text.slice(minCut, end);
+
+  // 1. Markdown 标题边界（\n# / \n## / \n###）
+  const headingMatches = [...slice.matchAll(/\n#{1,3}\s+/g)];
+  if (headingMatches.length > 0) {
+    const last = headingMatches[headingMatches.length - 1];
+    end = minCut + last.index + 1;
+  } else {
+    // 2. 空行段落边界（\n\n）
+    const paraIdx = text.lastIndexOf('\n\n', end);
+    if (paraIdx >= minCut) {
+      end = paraIdx + 2;
+    } else {
+      // 3. 句末标点边界（中文句号/感叹/问号无需空格，英文标点后跟空白或行尾）
+      const sentMatches = [...slice.matchAll(/[。！？](?!["'”’）\)])|[!?](?=\s|$)|(?:\.\s+)/g)];
+      if (sentMatches.length > 0) {
+        const last = sentMatches[sentMatches.length - 1];
+        end = minCut + last.index + last[0].length;
+      } else {
+        // 4. 普通换行兜底
+        const nlIdx = text.lastIndexOf('\n', end);
+        if (nlIdx >= minCut) end = nlIdx + 1;
+      }
+    }
+  }
+  if (end > start && /[\uD800-\uDBFF]/.test(text[end - 1])) end -= 1;
+  return Math.max(start + 1, end);
+}
+
+/**
+ * 温和折叠送给提取模型的超长纯代码块（不改变原始消息偏移，仅用于降低提取阶段无效 Token 消耗）
+ */
+export function compactPromptWindowText(text = '') {
+  return String(text || '').replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (full, lang, body) => {
+    if (body.length <= 1600) return full;
+    const head = body.slice(0, 480).trimEnd();
+    const tail = body.slice(-260).trimStart();
+    const omitted = body.length - head.length - tail.length;
+    return `\`\`\`${lang}\n${head}\n...（中间约 ${omitted} 字符代码块已折叠以节省提取 Token）...\n${tail}\n\`\`\``;
+  });
+}
+
+/**
  * L1 · 智能分段算法：按时间断层（>4h）与完整问答轮次切分超长对话，段间保留 2 轮上下文重叠
  */
 export function segmentSingleConversation(conv, options = {}) {
@@ -932,12 +1012,7 @@ export function segmentSingleConversation(conv, options = {}) {
     const capacity = Math.max(100, hardMaxChars - 240);
     let start = 0;
     do {
-      let end = Math.min(m.text.length, start + capacity);
-      if (end < m.text.length) {
-        const boundary = m.text.lastIndexOf('\n', end);
-        if (boundary > start + capacity / 2) end = boundary + 1;
-        if (end > start && /[\uD800-\uDBFF]/.test(m.text[end - 1])) end -= 1;
-      }
+      const end = findSemanticSplitIndex(m.text, start, capacity);
       units.push({ ...m, turnId: `${conversationId}:turn-${turn}`, rangeStart: start, rangeEnd: end, text: m.text.slice(start, end), ownership: 'primary' });
       start = end;
     } while (start < m.text.length);
@@ -1313,6 +1388,7 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
   }
   if (pairs.length === 0) return null;
 
+  let firstUserSeq = null;
   for (let idx = 0; idx < pairs.length; idx += 1) {
     const turn = idx + 1;
     const step = 1;
@@ -1338,7 +1414,7 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
       });
     }
 
-    pushEv({
+    const userSeq = pushEv({
       type: 'user/message',
       data: {
         id: crypto.randomUUID(),
@@ -1348,6 +1424,7 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
       },
       surfaceOp: 'append',
     });
+    if (firstUserSeq === null) firstUserSeq = userSeq;
 
     if (assistant) {
       advanceTo(assistant.timestamp);
@@ -1385,11 +1462,13 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
       type: 'session/title',
       data: {
         title: String(conv.title).slice(0, 120),
-        messageSeqs: [],
+        messageSeqs: firstUserSeq !== null ? [firstUserSeq] : [],
         source: { kind: 'user' },
       },
     });
   }
+  curTime = Math.max(curTime, Date.now());
+  pushEv({ type: 'session/end-seed', data: {} });
 
   const header = {
     version: 4,
@@ -1399,7 +1478,8 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
     delegationDepth: 0,
   };
   const { persistImportedSession } = await import('./import-session-store.mjs');
-  const { sessionId, reused } = await persistImportedSession(hostServices, { conv, cwd: canonicalCwd, events, header, stateFile });
+  const archivedIds = getDshArchivedSessionIds(hostServices);
+  const { sessionId, reused } = await persistImportedSession(hostServices, { conv, cwd: canonicalCwd, events, header, stateFile, archivedIds });
 
   // A persisted session is not necessarily visible in the sidebar until the
   // workspace registry accounts for it. Fail visibly so a retry can reuse the

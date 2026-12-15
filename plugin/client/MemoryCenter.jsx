@@ -2,8 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { palimpsestRpc } from './rpc.js';
 import ImportWizardModal from './ImportWizardModal.jsx';
-import MemorySpace3D from './MemorySpace3D.jsx';
 import { GROUP_ORDER, computeGraphLayout } from './graph-layout.mjs';
+import { wheelZoomFactor } from './scene-interaction.mjs';
 import { buildGraphHierarchy, createGraphSceneView } from './graph-hierarchy.mjs';
 import {
   getActiveCenterBodyId,
@@ -41,12 +41,14 @@ function GraphCanvas({
   selectedNodeId = '',
   matchingNodeIds = new Set(),
   onSelectNode,
+  onOpenFile,
   graphControlsRef,
 }) {
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [hoveredId, setHoveredId] = useState(null);
   const dragRef = useRef(null);
+  const graphWrapRef = useRef(null);
 
   const highlightSet = useMemo(() => new Set(highlightedPaths || []), [highlightedPaths]);
   const edges = graph?.edges || [];
@@ -75,6 +77,19 @@ function GraphCanvas({
     setZoom(1);
     setPan({ x: 0, y: 0 });
   }, [layout]);
+
+  useEffect(() => {
+    const surface = graphWrapRef.current;
+    if (!surface) return undefined;
+    const onWheel = (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const factor = wheelZoomFactor(event.deltaY, event.deltaMode, surface.clientHeight);
+      setZoom((current) => Math.max(0.45, Math.min(2.6, Number((current * factor).toFixed(3)))));
+    };
+    surface.addEventListener('wheel', onWheel, { capture: true, passive: false });
+    return () => surface.removeEventListener('wheel', onWheel, true);
+  }, []);
 
   useEffect(() => {
     const node = selectedNodeId ? layout.nodeMap.get(selectedNodeId) : null;
@@ -133,6 +148,7 @@ function GraphCanvas({
   }, [layout.boxes]);
   return (
     <div
+      ref={graphWrapRef}
       className="plm-graph-wrap memory-graph-renderer"
     >
       <div
@@ -144,13 +160,15 @@ function GraphCanvas({
           preserveAspectRatio="xMidYMid meet"
           onPointerDown={(e) => {
             if (e.target.closest('g[data-node]')) return;
-            dragRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
+            const scale = e.currentTarget.getScreenCTM()?.a || 1;
+            dragRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y, scale };
+            e.currentTarget.setPointerCapture(e.pointerId);
           }}
           onPointerMove={(e) => {
             if (!dragRef.current) return;
             setPan({
-              x: dragRef.current.panX + (e.clientX - dragRef.current.x) / zoom,
-              y: dragRef.current.panY + (e.clientY - dragRef.current.y) / zoom,
+              x: dragRef.current.panX + (e.clientX - dragRef.current.x) / dragRef.current.scale,
+              y: dragRef.current.panY + (e.clientY - dragRef.current.y) / dragRef.current.scale,
             });
           }}
           onPointerUp={() => {
@@ -159,140 +177,70 @@ function GraphCanvas({
           onPointerLeave={() => {
             dragRef.current = null;
           }}
-          onWheel={(e) => {
-            e.preventDefault();
-            setZoom((z) => Math.max(0.45, Math.min(2.6, Number((z * (e.deltaY < 0 ? 1.12 : 0.89)).toFixed(3)))));
-          }}
+          onPointerCancel={() => { dragRef.current = null; }}
         >
-          <g className="memory-graph-orbit-guides" aria-hidden="true" pointerEvents="none">
-            {orbitGuides.map(({ tier, radius }) => (
-              <circle
-                key={`orbit-${tier}`}
-                className={`memory-graph-orbit is-${tier}`}
-                cx="0"
-                cy="0"
-                r={radius.toFixed(1)}
-                vectorEffect="non-scaling-stroke"
-              />
-            ))}
-          </g>
-
-          {/* 1. 底层（Z = 0）外部知识平面分组地坪框 */}
-          {externalBoxes.map((b) => (
-            <g key={`ext-${b.name}`}>
-              <polygon
+          {/* 1. 语义分区框（Letta 风格：极细 1px 实线矩形 + 外侧左上角全大写标题；点阵背景由外层容器静止承载） */}
+          {[...externalBoxes, ...coreBoxes].map((b) => (
+            <g key={`plate-${b.name}`}>
+              <rect
                 className="memory-graph-region"
-                points={b.points}
-                fill="var(--memory-scene-fill)"
-                stroke="var(--memory-scene-boundary)"
+                x={b.minX}
+                y={b.minY}
+                width={Math.max(24, b.maxX - b.minX)}
+                height={Math.max(24, b.maxY - b.minY)}
+                rx="2"
+                fill="none"
+                stroke={b.isCoreGroup ? 'var(--memory-scene-boundary)' : 'var(--memory-scene-boundary)'}
                 strokeWidth="1"
-                strokeDasharray="2 7"
               />
               <text
-                x={b.labelPos.x}
-                y={b.labelPos.y}
+                x={b.minX + 6}
+                y={b.minY - 8}
                 fill="var(--memory-scene-fg-dim)"
-                fontSize="10.5"
-                fontWeight="600"
-                letterSpacing="0.08em"
+                fontSize="11.5"
+                fontWeight="700"
+                letterSpacing="0.06em"
               >
                 {b.name}
               </text>
             </g>
           ))}
 
-          {/* 核心分类使用同样的分组框，节点位置由共享布局计算。 */}
-          {coreBoxes.map((b) => (
-            <g key={`core-plate-${b.name}`}>
-              <polygon
-                className="memory-graph-region"
-                points={b.points}
-                fill="var(--memory-scene-fill)"
-                stroke="var(--memory-scene-boundary)"
-                strokeWidth="1"
-                strokeDasharray="2 7"
-              />
-              <text
-                x={b.labelPos.x}
-                y={b.labelPos.y}
-                fill="var(--memory-scene-fg-dim)"
-                fontSize="10.5"
-                fontWeight="600"
-                letterSpacing="0.08em"
-              >
-                {b.name}
-              </text>
-            </g>
-          ))}
-
-          {/* 关联线保持低对比，焦点关系再加强显示。 */}
+          {/* 2. 关联引用线（0.85px 极轻连线，悬停节点时丝滑亮起） */}
           {edges.map((e, i) => {
             const s = layout.nodeMap.get(e.source);
             const t = layout.nodeMap.get(e.target);
             if (!s || !t) return null;
-            const hl = hoveredId && (e.source === hoveredId || e.target === hoveredId);
-            const dim = hoveredId && !hl;
-            const d = `M ${s.x.toFixed(1)} ${s.y.toFixed(1)} L ${t.x.toFixed(1)} ${t.y.toFixed(1)}`;
-
+            const focusId = hoveredId || selectedNodeId;
+            const hl = Boolean(focusId && (e.source === focusId || e.target === focusId));
+            const dim = Boolean(focusId && !hl);
             return (
-              <g key={i}>
-                <title>{e.count > 1 ? `${e.count} 条关联` : '关联'}</title>
-                <path
-                  d={d}
-                  fill="none"
-                  stroke={hl ? 'var(--memory-scene-accent)' : 'var(--memory-scene-boundary)'}
-                  strokeWidth={hl ? 1.7 : Math.min(1.8, 1 + Math.log2(e.count || 1) * 0.12)}
-                  strokeOpacity={dim ? 0.08 : hl ? 0.58 : Math.min(0.34, 0.18 + Math.log2(e.count || 1) * 0.025)}
-                  strokeDasharray={e.kind === 'index' ? '3 3' : undefined}
-                />
-                {hl && (
-                  <path
-                    d={d}
-                    fill="none"
-                    stroke="var(--memory-scene-accent)"
-                    strokeWidth="2.1"
-                    strokeLinecap="round"
-                    className="plm-edge-pulse"
-                  />
-                )}
-              </g>
+              <line
+                key={i}
+                x1={s.x.toFixed(1)}
+                y1={s.y.toFixed(1)}
+                x2={t.x.toFixed(1)}
+                y2={t.y.toFixed(1)}
+                stroke={hl ? 'var(--memory-scene-accent)' : 'var(--memory-scene-fg-dim)'}
+                strokeWidth={hl ? 1.4 : 0.85}
+                strokeOpacity={dim ? 0.06 : hl ? 0.72 : 0.22}
+                strokeLinecap="round"
+                pointerEvents="none"
+                style={{ transition: 'stroke 260ms cubic-bezier(0.22, 1, 0.36, 1), stroke-opacity 260ms cubic-bezier(0.22, 1, 0.36, 1), stroke-width 260ms cubic-bezier(0.22, 1, 0.36, 1)' }}
+              />
             );
           })}
 
-          {/* 记忆节点和容量标记 */}
+          {/* 3. 前景记忆节点（Letta 风格：白边描轮廓 + 比例圆 + 正下方干净无框标题） */}
           {[...layout.nodeMap.values()].map((n) => {
             const isHovered = hoveredId === n.id;
             const isCommitHit = highlightSet.has(n.path);
             const isSelected = selectedNodeId === n.id;
             const isSearchHit = matchingNodeIds.has(n.id);
-            const dim = connectedSet && !connectedSet.has(n.id) && !isSearchHit;
-            const label = String(n.label || n.path || '未命名记忆');
+            const dim = connectedSet && !connectedSet.has(n.id) && !isSearchHit && !isCommitHit;
+            const label = String(n.label || n.path || '未命名');
             const isAggregate = n.kind === 'aggregate';
-            const shortLabel = isAggregate
-              ? (label.length > 9 ? `${label.slice(0, 8)}…` : label)
-              : label.length > 5 ? `${label.slice(0, 4)}…` : label;
-            const showLabel = isAggregate || isHovered || isSelected
-              || (zoom >= 1.28 && layout.nodeMap.size <= 18);
-
-            // 核心节点真实容量弧环参数
-            const hasCap = Boolean(n.limit && n.limit > 0);
-            const capR = n.r + 4.5;
-            const capCirc = 2 * Math.PI * capR;
-            const capRatio = Math.max(0.03, Math.min(1, n.limitUsageRatio || 0));
-            const capColor = n.overLimit
-              ? 'var(--memory-scene-danger)'
-              : capRatio >= 0.85
-                ? 'var(--memory-scene-warning)'
-                : 'var(--memory-scene-accent)';
-
-            const frameHalf = Math.max(18, n.r + 9);
-            const frameArm = Math.min(9, frameHalf * 0.38);
-            const framePath = [
-              `M ${-frameHalf} ${-frameHalf + frameArm} V ${-frameHalf} H ${-frameHalf + frameArm}`,
-              `M ${frameHalf - frameArm} ${-frameHalf} H ${frameHalf} V ${-frameHalf + frameArm}`,
-              `M ${frameHalf} ${frameHalf - frameArm} V ${frameHalf} H ${frameHalf - frameArm}`,
-              `M ${-frameHalf + frameArm} ${frameHalf} H ${-frameHalf} V ${frameHalf - frameArm}`,
-            ].join(' ');
+            const shortLabel = label.length > 10 ? `${label.slice(0, 9)}…` : label;
 
             return (
               <g
@@ -302,9 +250,13 @@ function GraphCanvas({
                 transform={`translate(${n.x.toFixed(1)}, ${n.y.toFixed(1)})`}
                 role="button"
                 tabIndex={0}
-                aria-label={isAggregate ? `${label}，包含 ${n.aggregateCount} 条记忆，展开此区域` : `${label}，${n.path || ''}`}
+                aria-label={isAggregate ? `${label}，包含 ${n.aggregateCount} 条记忆` : `${label}，${n.path || ''}`}
                 aria-pressed={isSelected}
-                style={{ cursor: 'pointer', opacity: dim ? 0.24 : 1, transition: 'opacity 160ms ease' }}
+                style={{
+                  cursor: 'pointer',
+                  opacity: dim ? 0.22 : 1,
+                  transition: 'opacity 260ms cubic-bezier(0.22, 1, 0.36, 1)',
+                }}
                 onMouseEnter={() => setHoveredId(n.id)}
                 onMouseLeave={() => setHoveredId(null)}
                 onFocus={() => setHoveredId(n.id)}
@@ -316,108 +268,62 @@ function GraphCanvas({
                   }
                 }}
                 onClick={() => onSelectNode?.(n.id)}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  if (!isAggregate && n.path) onOpenFile?.(n.path);
+                }}
               >
-                <g>
-                  <title>{isAggregate ? `${label} · ${n.aggregateCount} 条记忆 · 选择展开` : `${label} · ${n.path || ''}`}</title>
-                  <circle r={Math.max(n.r, 13)} fill="transparent" pointerEvents="all" />
-                  {/* 右侧时间线联动脉冲波纹 */}
-                  {isCommitHit && (
-                    <circle
-                      r={n.r + 2}
-                      fill="none"
-                      stroke="var(--memory-scene-accent)"
-                      strokeWidth="1.5"
-                      className="plm-node-ping-ring"
-                    />
-                  )}
-
-                  {/* 悬停与联动状态使用细线环，不叠加发光色面 */}
-                  {(isHovered || isCommitHit) && (
-                    <circle
-                      r={n.r + (isHovered ? 7 : 5)}
-                      fill="none"
-                      stroke={nodeAccentColor(n.tier)}
-                      strokeWidth="1"
-                      strokeDasharray={isHovered ? undefined : '2 4'}
-                      opacity={isHovered ? 0.72 : 0.38}
-                    />
-                  )}
-
-                  {/* 核心记忆真实容量弧环（Capacity Gauge Ring） */}
-                  {hasCap && (
-                    <g transform="rotate(-90)">
-                      <circle
-                        r={capR}
-                        fill="none"
-                        stroke="var(--memory-scene-boundary)"
-                        strokeWidth="1.4"
-                        opacity="0.55"
-                      />
-                      <circle
-                        r={capR}
-                        fill="none"
-                        stroke={capColor}
-                        strokeWidth="1.8"
-                        strokeLinecap="round"
-                        strokeDasharray={`${(capCirc * capRatio).toFixed(1)} ${capCirc.toFixed(1)}`}
-                        opacity="0.88"
-                      />
-                    </g>
-                  )}
-
-                  {/* 平面节点以轮廓、轨道与尺寸区分层级 */}
-                  {isAggregate && (
-                    <circle
-                      r={n.r + 4}
-                      fill="none"
-                      stroke="var(--memory-scene-ring)"
-                      strokeWidth="1"
-                      strokeDasharray="2 3"
-                      opacity="0.82"
-                    />
-                  )}
+                <title>{isAggregate ? `${label} · ${n.aggregateCount} 条记忆（点击展开）` : `${label} · ${n.path || ''}（双击打开）`}</title>
+                <circle r={Math.max(n.r + 6, 16)} fill="transparent" pointerEvents="all" />
+                {isCommitHit && (
                   <circle
-                    r={n.r}
-                    fill={nodeFillColor(n.tier, isAggregate)}
-                    stroke={isSelected || isSearchHit ? 'var(--memory-scene-accent)' : 'var(--memory-scene-ring)'}
-                    strokeWidth={isSelected ? 2.4 : isSearchHit ? 2 : 1.4}
+                    r={n.r + 4}
+                    fill="none"
+                    stroke="var(--memory-scene-accent)"
+                    strokeWidth="1.5"
+                    className="plm-node-ping-ring"
                   />
-                  {isAggregate && (
-                    <text
-                      y="3.5"
-                      textAnchor="middle"
-                      fill="var(--memory-scene-fg)"
-                      fontSize="8"
-                      fontWeight="700"
-                      fontFamily="var(--plm-mono)"
-                      pointerEvents="none"
-                    >
-                      {formatAggregateCount(n.aggregateCount)}
-                    </text>
-                  )}
-
-                  {(isHovered || isSelected) && (
-                    <path
-                      d={framePath}
-                      className="memory-graph-selection-frame-svg"
-                      vectorEffect="non-scaling-stroke"
-                      aria-hidden="true"
-                    />
-                  )}
-
-                  {showLabel && (
-                    <text
-                      y={n.r + (hasCap ? 17 : 14)}
-                      textAnchor="middle"
-                      fill={isHovered || isCommitHit || isSelected || isSearchHit ? 'var(--memory-scene-fg)' : 'var(--memory-scene-fg-muted)'}
-                      fontWeight={isHovered || isCommitHit || isSelected || isSearchHit ? '600' : '400'}
-                      fontSize="9.5"
-                      fontFamily="var(--plm-mono)"
-                    >
-                      {shortLabel}
-                    </text>
-                  )}
-                </g>
+                )}
+                {(isHovered || isSelected) && (
+                  <circle
+                    r={n.r + 4}
+                    fill="none"
+                    stroke={nodeAccentColor(n.tier)}
+                    strokeWidth="1.2"
+                    opacity="0.72"
+                  />
+                )}
+                <circle
+                  r={n.r}
+                  fill={nodeFillColor(n.tier, isAggregate)}
+                  stroke={isSelected || isSearchHit ? 'var(--memory-scene-accent)' : 'var(--memory-scene-ring)'}
+                  strokeWidth={isSelected || isSearchHit ? 2 : 1}
+                  strokeDasharray={isAggregate ? '3 2' : undefined}
+                  style={{ transition: 'stroke 220ms ease, stroke-width 220ms ease' }}
+                />
+                {isAggregate && (
+                  <text
+                    y="3.5"
+                    textAnchor="middle"
+                    fill="var(--memory-scene-fg)"
+                    fontSize="8.5"
+                    fontWeight="700"
+                    fontFamily="var(--plm-mono)"
+                    pointerEvents="none"
+                  >
+                    {formatAggregateCount(n.aggregateCount)}
+                  </text>
+                )}
+                <text
+                  y={n.r + 12}
+                  textAnchor="middle"
+                  fill={isHovered || isCommitHit || isSelected || isSearchHit ? 'var(--memory-scene-fg)' : 'var(--memory-scene-fg-muted)'}
+                  fontWeight={isHovered || isCommitHit || isSelected ? '600' : '400'}
+                  fontSize="9"
+                  pointerEvents="none"
+                >
+                  {shortLabel}
+                </text>
               </g>
             );
           })}
@@ -425,30 +331,80 @@ function GraphCanvas({
       </div>
 
       {hovered && (
-        <div className="plm-tooltip memory-graph-legacy-tooltip">
-          <div style={{ fontWeight: 600, fontFamily: 'var(--plm-mono)', fontSize: 12 }}>{hovered.label || hovered.path || '记忆区域'}</div>
-          {hovered.description && <div style={{ color: 'var(--memory-scene-fg-muted)', marginTop: 3 }}>{hovered.description}</div>}
-          <div style={{ color: 'var(--memory-scene-fg-dim)', marginTop: 5, fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
+        <div className="plm-hover-card" data-visualization="hover-readout">
+          <div className="plm-hover-card-path">{hovered.path || hovered.group}</div>
+          <div className="plm-hover-card-title">{hovered.label || hovered.path || '记忆区域'}</div>
+          {hovered.description && (
+            <div style={{ color: 'var(--plm-topo-ink-2)', fontSize: 11, marginBottom: 3 }}>{hovered.description}</div>
+          )}
+          <div className="plm-hover-card-meta">
             {hovered.kind === 'aggregate'
-              ? `${formatAggregateCount(hovered.aggregateCount)} 条记忆 · ${formatAggregateCount(hovered.aggregateChars)} 字`
-              : `${hovered.tier === 'core' ? '核心常驻层 (Z+)' : hovered.tier === 'skill' ? '技能模块' : '外部知识层'} · ${hovered.bodyChars ?? hovered.chars} 字`}
-            {hovered.limit ? ` / ${hovered.limit} 上限 (${Math.round((hovered.limitUsageRatio || 0) * 100)}%)` : ''}
+              ? `${formatAggregateCount(hovered.aggregateCount)} 篇记忆 · 点击下钻`
+              : `${hovered.tier === 'core' ? '核心记忆' : hovered.tier === 'skill' ? '技能' : '外部记忆'} · ${hovered.bodyChars ?? hovered.chars} 字${hovered.limit ? ` / ${hovered.limit}` : ''} · 双击打开`}
           </div>
         </div>
       )}
 
+      {/* 左下角 Letta 同款三列比例图例 */}
+      <div className="plm-letta-legend" aria-label="图谱图例">
+        <div className="plm-letta-legend-col">
+          <div className="plm-letta-legend-head">节点</div>
+          <div className="plm-letta-legend-row">
+            <span className="plm-letta-dot-slot"><i className="plm-letta-dot" style={{ width: 10, height: 10, background: 'var(--memory-scene-core-fill)' }} /></span>
+            <span>核心</span>
+          </div>
+          <div className="plm-letta-legend-row">
+            <span className="plm-letta-dot-slot"><i className="plm-letta-dot" style={{ width: 10, height: 10, background: 'var(--memory-scene-external-fill)' }} /></span>
+            <span>外部</span>
+          </div>
+          <div className="plm-letta-legend-row">
+            <span className="plm-letta-dot-slot"><i className="plm-letta-dot" style={{ width: 10, height: 10, background: 'var(--memory-scene-skill-fill)' }} /></span>
+            <span>技能</span>
+          </div>
+        </div>
+        <div className="plm-letta-legend-col">
+          <div className="plm-letta-legend-head">文件长度</div>
+          <div className="plm-letta-legend-row">
+            <span className="plm-letta-dot-slot"><i className="plm-letta-dot" style={{ width: 18, height: 18, background: 'var(--memory-scene-external-fill)' }} /></span>
+            <span>10k</span>
+          </div>
+          <div className="plm-letta-legend-row">
+            <span className="plm-letta-dot-slot"><i className="plm-letta-dot" style={{ width: 14, height: 14, background: 'var(--memory-scene-external-fill)' }} /></span>
+            <span>5k</span>
+          </div>
+          <div className="plm-letta-legend-row">
+            <span className="plm-letta-dot-slot"><i className="plm-letta-dot" style={{ width: 10, height: 10, background: 'var(--memory-scene-external-fill)' }} /></span>
+            <span>0k</span>
+          </div>
+        </div>
+        <div className="plm-letta-legend-col">
+          <div className="plm-letta-legend-head">地图</div>
+          <div className="plm-letta-legend-row">
+            <span className="plm-letta-line-sample" />
+            <span>引用</span>
+          </div>
+          <div className="plm-letta-legend-row">
+            <span className="plm-letta-box-sample" />
+            <span>分组</span>
+          </div>
+        </div>
+      </div>
+
+      {/* 右下角 Letta 极简缩放按钮 */}
+      <div className="plm-letta-zoom" role="group" aria-label="图谱缩放">
+        <button type="button" title="放大" onClick={() => graphControlsRef?.current?.zoomIn?.()}>+</button>
+        <button type="button" title="缩小" onClick={() => graphControlsRef?.current?.zoomOut?.()}>−</button>
+        <button type="button" className="is-small-txt" title="适配画布" onClick={() => graphControlsRef?.current?.fit?.()}>FIT</button>
+      </div>
     </div>
   );
 }
 
-function GraphWorkspace({ bodyId, graph, files, factsCount, highlightedPaths, activityPaths, loadError, loading, onRetry, onOpenFile, onWebglFallback }) {
-  const [spaceView, setSpaceView] = useState('3d');
+function GraphWorkspace({ graph, files, highlightedPaths, loadError, loading, onRetry, onOpenFile }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState('all');
   const [expandedPath, setExpandedPath] = useState([]);
-  const [focusedBranchId, setFocusedBranchId] = useState('');
   const [selectedNodeId, setSelectedNodeId] = useState('');
-  const [autoRotate, setAutoRotate] = useState(false);
   const graphControlsRef = useRef(null);
 
   const groups = useMemo(() => {
@@ -475,18 +431,6 @@ function GraphWorkspace({ bodyId, graph, files, factsCount, highlightedPaths, ac
     () => createGraphSceneView(visibleGraph, hierarchy, expandedPath),
     [visibleGraph, hierarchy, expandedPath],
   );
-  const sceneGraph3D = useMemo(() => {
-    if (!focusedBranchId) return sceneGraph;
-    const childIds = new Set(hierarchy.childrenById.get(focusedBranchId) || []);
-    const nodes = sceneGraph.nodes.filter((node) => childIds.has(node.id));
-    const nodeIds = new Set(nodes.map((node) => node.id));
-    return {
-      ...sceneGraph,
-      nodes,
-      edges: sceneGraph.edges.filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target)),
-      branchFocus: hierarchy.itemById.get(focusedBranchId) || null,
-    };
-  }, [focusedBranchId, hierarchy, sceneGraph]);
   const fileMetaMap = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
   const graphLayout = useMemo(
     () => computeGraphLayout(sceneGraph.nodes, fileMetaMap),
@@ -501,9 +445,6 @@ function GraphWorkspace({ bodyId, graph, files, factsCount, highlightedPaths, ac
   }, [query, visibleGraph]);
   const matchingNodeIds = useMemo(() => new Set(matchingNodes.map((node) => node.id)), [matchingNodes]);
   const selectedNode = visibleGraph.nodes.find((node) => node.id === selectedNodeId) || null;
-  const currentAggregate = sceneGraph.expandedPath.length
-    ? hierarchy.itemById.get(sceneGraph.expandedPath.at(-1))
-    : null;
 
   useEffect(() => {
     const normalized = sceneGraph.expandedPath;
@@ -518,21 +459,15 @@ function GraphWorkspace({ bodyId, graph, files, factsCount, highlightedPaths, ac
     }
   }, [selectedNodeId, visibleGraph]);
 
-  useEffect(() => {
-    if (focusedBranchId && !hierarchy.aggregateIds.has(focusedBranchId)) setFocusedBranchId('');
-  }, [focusedBranchId, hierarchy]);
-
   const revealNode = (node) => {
     if (!node) return;
     setExpandedPath(hierarchy.pathByNodeId.get(node.id)?.slice(0, -1) || []);
-    setFocusedBranchId('');
     setSelectedNodeId(node.id);
   };
 
   const activateSceneNode = (nodeId) => {
     if (hierarchy.aggregateIds.has(nodeId)) {
       setExpandedPath([...sceneGraph.expandedPath, nodeId]);
-      setFocusedBranchId(spaceView === '3d' ? nodeId : '');
       setSelectedNodeId('');
       return;
     }
@@ -545,7 +480,6 @@ function GraphWorkspace({ bodyId, graph, files, factsCount, highlightedPaths, ac
     if (!normalized) {
       setSelectedNodeId('');
       setExpandedPath([]);
-      setFocusedBranchId('');
       return;
     }
     const firstMatch = visibleGraph.nodes.find((node) => [node.label, node.path, node.description]
@@ -554,158 +488,78 @@ function GraphWorkspace({ bodyId, graph, files, factsCount, highlightedPaths, ac
     else {
       setSelectedNodeId('');
       setExpandedPath([]);
-      setFocusedBranchId('');
     }
   };
 
   const returnToBreadcrumb = (index) => {
     setExpandedPath(sceneGraph.expandedPath.slice(0, index));
-    setFocusedBranchId(index > 0 ? sceneGraph.expandedPath[index - 1] || '' : '');
     setSelectedNodeId('');
-  };
-
-  const resetScene = () => {
-    setExpandedPath([]);
-    setFocusedBranchId('');
-    setSelectedNodeId('');
-    graphControlsRef.current?.reset?.();
   };
 
   return (
     <div className="plm-pane memory-graph-pane" data-visualization="graph-console">
-      <div className="memory-graph-toolbar" role="toolbar" aria-label="记忆图谱操作">
-        <div className="memory-graph-toolbar-main">
-          <label className="memory-graph-search">
-            <span className="memory-graph-visually-hidden">搜索记忆节点</span>
+      <div className="memory-graph-surface" data-visualization="view-stage">
+        {/* 画布顶部轻量悬浮搜索 / 分组筛选微条 */}
+        <div className="plm-canvas-float-top">
+          <div className="plm-canvas-float-group">
             <input
               type="search"
+              className="plm-float-input"
               value={searchQuery}
               onChange={(event) => updateSearch(event.target.value)}
-              placeholder="搜索记忆…"
+              placeholder="搜索记忆节点…"
               aria-label="搜索记忆节点"
             />
-          </label>
-          <select
-            className="memory-graph-filter"
-            value={groupFilter}
-            onChange={(event) => {
-              setGroupFilter(event.target.value);
-              setExpandedPath([]);
-              setFocusedBranchId('');
-              setSelectedNodeId('');
-            }}
-            aria-label="按分类筛选图谱"
-          >
-            <option value="all">全部分类</option>
-            {groups.map((group) => <option key={group} value={group}>{group}</option>)}
-          </select>
-          {spaceView === '2d' && (
-            <div className="memory-graph-view-switch" aria-label="图谱视图">
-              <button type="button" onClick={() => setSpaceView('3d')}>3D</button>
-              <button type="button" className="is-active" aria-pressed="true">2D</button>
-            </div>
-          )}
-        </div>
-        {spaceView === '2d' && (
-          <>
-            <div className="memory-graph-toolbar-actions">
-              <button type="button" className="memory-graph-icon-button" onClick={() => graphControlsRef.current?.zoomOut?.()} aria-label="缩小图谱" title="缩小">−</button>
-              <button type="button" className="memory-graph-icon-button" onClick={() => graphControlsRef.current?.zoomIn?.()} aria-label="放大图谱" title="放大">+</button>
-              <button type="button" className="memory-graph-tool-button" onClick={() => graphControlsRef.current?.fit?.()} title="显示当前层级">适配画布</button>
-              <button type="button" className="memory-graph-tool-button" onClick={resetScene} title="返回总览并清除选中">返回总览</button>
-            </div>
-            <div className="memory-graph-legend" role="list" aria-label="节点类型图例">
-              <span role="listitem"><i className="is-core" aria-hidden="true" />核心</span>
-              <span role="listitem"><i className="is-skill" aria-hidden="true" />技能</span>
-              <span role="listitem"><i className="is-external" aria-hidden="true" />外部</span>
-              <span role="listitem"><i className="is-aggregate" aria-hidden="true" />聚合星域</span>
-            </div>
-          </>
-        )}
-        <nav className={`memory-graph-breadcrumbs ${spaceView === '3d' && sceneGraph.breadcrumbs.length === 1 ? 'is-overview' : ''}`} aria-label="星图层级">
-          {sceneGraph.breadcrumbs.map((crumb, index) => (
-            <React.Fragment key={crumb.id || 'overview'}>
-              {index > 0 && <span className="memory-graph-breadcrumb-separator" aria-hidden="true">/</span>}
+            <select
+              className="plm-float-select"
+              value={groupFilter}
+              onChange={(event) => {
+                setGroupFilter(event.target.value);
+                setExpandedPath([]);
+                setSelectedNodeId('');
+              }}
+              aria-label="按分类筛选图谱"
+            >
+              <option value="all">全部分类</option>
+              {groups.map((group) => <option key={group} value={group}>{group}</option>)}
+            </select>
+            {selectedNode && (
               <button
                 type="button"
-                className={index === sceneGraph.breadcrumbs.length - 1 ? 'is-current' : ''}
-                aria-current={index === sceneGraph.breadcrumbs.length - 1 ? 'location' : undefined}
-                onClick={() => returnToBreadcrumb(index)}
+                className="plm-btn plm-btn-sm"
+                style={{ height: 28, background: 'color-mix(in srgb, var(--memory-scene-canvas) 92%, transparent)' }}
+                onClick={() => onOpenFile(selectedNode.path)}
               >
-                {crumb.label}
+                打开 {selectedNode.label || selectedNode.path}
               </button>
-            </React.Fragment>
-          ))}
-        </nav>
-        <div className={`memory-graph-selection ${spaceView === '3d' && !selectedNode && !currentAggregate && !query ? 'is-quiet' : ''}`} aria-live="polite">
-          <div className="memory-graph-selection-copy">
-            {selectedNode ? (
-              <>
-                <strong>{selectedNode.label || selectedNode.path}</strong>
-                <span>{selectedNode.path} · {selectedNode.chars || 0} 字</span>
-              </>
-            ) : currentAggregate ? (
-              <>
-                <strong>{currentAggregate.label}</strong>
-                <span>{formatAggregateCount(currentAggregate.aggregateCount)} 条记忆 · 当前显示 {sceneGraph.nodes.length} 个节点 / {sceneGraph.edges.length} 条聚合关联</span>
-              </>
-            ) : query ? (
-              <span>{matchingNodes.length ? `找到 ${matchingNodes.length} 条匹配记忆` : '没有匹配的记忆'}</span>
-            ) : (
-              <span>{visibleGraph.nodes.length} 个节点 · {visibleGraph.edges.length} 条关联 · {factsCount} 条事实</span>
             )}
           </div>
-          {selectedNode && (
-            <div className="memory-graph-selection-actions">
-              <button type="button" className="plm-btn plm-btn-sm" onClick={() => onOpenFile(selectedNode.path)}>打开文件</button>
-              {spaceView === '3d' && selectedNode.isMarkdown && (
-                <button type="button" className="plm-btn plm-btn-sm" onClick={() => graphControlsRef.current?.focus?.(selectedNode.id)}>展开阅读</button>
-              )}
-            </div>
-          )}
-          {matchingNodes.length > 1 && (
-            <select
-              className="memory-graph-search-result"
-              value={selectedNodeId}
-              onChange={(event) => revealNode(matchingNodes.find((node) => node.id === event.target.value))}
-              aria-label="选择搜索匹配项"
-            >
-              {matchingNodes.map((node) => (
-                <option key={node.id} value={node.id}>{node.label || node.path}</option>
-              ))}
-            </select>
-          )}
         </div>
-      </div>
-      <div className="memory-graph-surface" data-visualization="view-stage">
+
+        {/* 下钻面包屑（仅下钻时浮现） */}
+        {sceneGraph.breadcrumbs.length > 1 && (
+          <nav className="plm-float-crumb-bar" aria-label="图谱层级">
+            {sceneGraph.breadcrumbs.map((crumb, index) => (
+              <React.Fragment key={crumb.id || 'overview'}>
+                {index > 0 && <span aria-hidden="true">/</span>}
+                <button
+                  type="button"
+                  className={index === sceneGraph.breadcrumbs.length - 1 ? 'is-current' : ''}
+                  onClick={() => returnToBreadcrumb(index)}
+                >
+                  {crumb.label}
+                </button>
+              </React.Fragment>
+            ))}
+          </nav>
+        )}
+
         {visibleGraph.nodes.length === 0 ? (
           <div className="memory-graph-empty" role={loadError ? 'alert' : 'status'}>
             <strong>{loading ? '正在加载记忆图谱' : loadError ? '图谱加载失败' : '还没有可展示的记忆'}</strong>
             <span>{loading ? '正在整理节点与最近更改…' : loadError || '添加或导入记忆后，分类图谱会显示在这里。'}</span>
             {!loading && loadError && <button type="button" className="plm-btn plm-btn-sm" onClick={onRetry}>重试</button>}
           </div>
-        ) : spaceView === '3d' ? (
-          <MemorySpace3D
-            bodyId={bodyId}
-            graph={sceneGraph3D}
-            graphLayout={graphLayout}
-            files={files}
-            factsCount={factsCount}
-            highlightedPaths={highlightedPaths}
-            matchingNodeIds={matchingNodeIds}
-            selectedNodeId={selectedNodeId}
-            autoRotate={autoRotate}
-            graphControlsRef={graphControlsRef}
-            onSelectNode={activateSceneNode}
-            onOpenFile={onOpenFile}
-            onSwitchTo2D={() => setSpaceView('2d')}
-            onToggleAutoRotate={() => setAutoRotate((current) => !current)}
-            activityPaths={activityPaths}
-            onWebglFallback={() => {
-              setSpaceView('2d');
-              onWebglFallback?.();
-            }}
-          />
         ) : (
           <GraphCanvas
             graph={sceneGraph}
@@ -714,6 +568,7 @@ function GraphWorkspace({ bodyId, graph, files, factsCount, highlightedPaths, ac
             matchingNodeIds={matchingNodeIds}
             selectedNodeId={selectedNodeId}
             onSelectNode={activateSceneNode}
+            onOpenFile={onOpenFile}
             graphControlsRef={graphControlsRef}
           />
         )}
@@ -722,8 +577,308 @@ function GraphWorkspace({ bodyId, graph, files, factsCount, highlightedPaths, ac
   );
 }
 
-function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, onCommitFilesChange }) {
+function normalizePosixPath(rawPath = '') {
+  const parts = String(rawPath || '').replace(/\\/g, '/').split('/');
+  const out = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (out.length > 0) out.pop();
+    } else {
+      out.push(part);
+    }
+  }
+  return out.join('/');
+}
+
+function resolveMemoryLinkTarget(rawHref = '', fromPath = '', fileMetaMap = null) {
+  const trimmed = String(rawHref || '').trim();
+  const hashIdx = trimmed.indexOf('#');
+  const rawTarget = (hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed).trim();
+  const anchor = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : '';
+  if (!rawTarget) return { resolved: '', exists: false, tier: 'external', anchor };
+
+  const fromNorm = normalizePosixPath(fromPath);
+  const fromDir = fromNorm.includes('/') ? fromNorm.slice(0, fromNorm.lastIndexOf('/')) : '';
+  const combined = rawTarget.startsWith('/')
+    ? normalizePosixPath(rawTarget.slice(1))
+    : normalizePosixPath(fromDir ? `${fromDir}/${rawTarget}` : rawTarget);
+  const rootFallback = normalizePosixPath(rawTarget.replace(/^\.?\//, ''));
+
+  const candidates = [combined];
+  if (!combined.endsWith('.md')) candidates.push(`${combined}.md`);
+  if (rootFallback && rootFallback !== combined) {
+    candidates.push(rootFallback);
+    if (!rootFallback.endsWith('.md')) candidates.push(`${rootFallback}.md`);
+  }
+
+  if (fileMetaMap && fileMetaMap.size > 0) {
+    for (const c of candidates) {
+      const hit = fileMetaMap.get(c);
+      if (hit) {
+        return { resolved: hit.path, exists: true, tier: hit.tier || 'external', anchor };
+      }
+    }
+  }
+  return { resolved: combined || rootFallback, exists: false, tier: 'external', anchor };
+}
+
+function formatDiffHunkLabel(hunkText = '') {
+  const m = String(hunkText || '').match(/@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@/);
+  if (!m) return String(hunkText || '').trim();
+  const startLine = Number(m[1] || 1);
+  if (startLine <= 1) return 'File start';
+  return `${startLine - 1} unmodified lines`;
+}
+
+function renderDiffLineText(text, currentFilePath, fileMetaMap, onOpenFile) {
+  const str = String(text ?? '');
+  const regex = /(\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|\[\[([^\]]+)\]\]|\*\*[^*]+\*\*)/g;
+  const parts = [];
+  let last = 0;
+  let m;
+  let k = 0;
+  while ((m = regex.exec(str)) !== null) {
+    if (m.index > last) parts.push(str.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith('**')) {
+      parts.push(<span key={k++} className="plm-diff-bold">{tok}</span>);
+    } else if (m[4]) {
+      const [rawT] = m[4].split('|');
+      const info = resolveMemoryLinkTarget(rawT, currentFilePath, fileMetaMap);
+      const cls = `plm-diff-link ${info.exists ? (info.tier === 'core' ? 'is-core' : '') : 'is-missing'}`;
+      parts.push(
+        <button
+          key={k++}
+          type="button"
+          className={cls}
+          title={info.exists ? `跳转到 ${info.resolved}` : `未找到记忆文件：${info.resolved}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (info.resolved) onOpenFile?.(info.resolved);
+          }}
+        >
+          {tok}
+        </button>,
+      );
+    } else {
+      const href = m[3];
+      if (/^(https?:|mailto:)/i.test(href)) {
+        parts.push(tok);
+      } else {
+        const info = resolveMemoryLinkTarget(href, currentFilePath, fileMetaMap);
+        const cls = `plm-diff-link ${info.exists ? (info.tier === 'core' ? 'is-core' : '') : 'is-missing'}`;
+        parts.push(
+          <button
+            key={k++}
+            type="button"
+            className={cls}
+            title={info.exists ? `跳转到 ${info.resolved}` : `未找到记忆文件：${info.resolved}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (info.resolved) onOpenFile?.(info.resolved);
+            }}
+          >
+            {tok}
+          </button>,
+        );
+      }
+    }
+    last = m.index + tok.length;
+  }
+  if (last === 0) return str;
+  if (last < str.length) parts.push(str.slice(last));
+  return parts;
+}
+
+function classifyCommitSource(commit = {}) {
+  const msg = String(commit.message || '').toLowerCase();
+  if (msg.startsWith('dream') || msg.includes('reflection') || msg.includes('梦境')) {
+    return { key: 'dream', label: 'Dreaming', cls: 'is-dream' };
+  }
+  if (msg.startsWith('scribe') || msg.includes('潜意识') || msg.includes('微沉淀')) {
+    return { key: 'scribe', label: 'Scribe', cls: 'is-scribe' };
+  }
+  if (msg.startsWith('import') || msg.includes('导入') || msg.includes('归并')) {
+    return { key: 'import', label: 'Import', cls: 'is-import' };
+  }
+  if (msg.startsWith('rollback') || msg.includes('恢复') || msg.includes('回滚')) {
+    return { key: 'rollback', label: 'Rollback', cls: 'is-rollback' };
+  }
+  return { key: 'manual', label: 'Manual', cls: '' };
+}
+
+function renderDiffFilesList({
+  files = [],
+  fileMetaMap = null,
+  expandedFiles,
+  toggleFileExpand,
+  onOpenFile,
+  onRollbackFile,
+  rollbackHash,
+  rollingBack,
+  setRollingBack,
+  onQuickFeedback,
+}) {
+  const [correctingPath, setCorrectingPath] = useState('');
+  const [correctNote, setCorrectNote] = useState('');
+  const [submittingNote, setSubmittingNote] = useState(false);
+
+  return (files || []).map((f) => {
+    const open = expandedFiles.has(f.path);
+    const isCorrecting = correctingPath === f.path;
+    return (
+      <div key={f.path} className="plm-diff-item">
+        <div className="plm-diff-item-head" onClick={() => toggleFileExpand(f.path)}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flex: 1 }}>
+            <span style={{ fontSize: 10, color: 'var(--plm-topo-ink-3)', width: 10, flexShrink: 0 }}>
+              {open ? '▾' : '▸'}
+            </span>
+            <span className="plm-diff-path" title={f.path}>{f.path}</span>
+          </div>
+          <div className="plm-diff-head-actions">
+            <span style={{ display: 'inline-flex', gap: 5, marginRight: 4, fontSize: 11, fontFamily: 'var(--plm-mono)', fontVariantNumeric: 'tabular-nums' }}>
+              {f.additions > 0 && <span style={{ color: 'var(--plm-topo-ok)' }}>+{f.additions}</span>}
+              {f.deletions > 0 && <span style={{ color: 'var(--plm-topo-alert)' }}>−{f.deletions}</span>}
+            </span>
+            {onOpenFile && (
+              <button
+                type="button"
+                className="plm-diff-act-btn"
+                title="打开并编辑此文件"
+                aria-label="编辑文件"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenFile(f.path);
+                }}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+                </svg>
+              </button>
+            )}
+            {f.status !== 'deleted' && onRollbackFile && rollbackHash && (
+              <button
+                type="button"
+                className="plm-diff-act-btn"
+                title={rollingBack === f.path ? '正在恢复…' : '回滚此文件到当前版本'}
+                aria-label="回滚此文件"
+                disabled={rollingBack === f.path}
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  setRollingBack(f.path);
+                  try {
+                    await onRollbackFile(f.path, rollbackHash);
+                  } finally {
+                    setRollingBack('');
+                  }
+                }}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M3 7v6h6" />
+                  <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" />
+                </svg>
+              </button>
+            )}
+            {onQuickFeedback && (
+              <button
+                type="button"
+                className={`plm-diff-act-btn ${isCorrecting ? 'is-active' : ''}`}
+                title="针对此改动记录一条矫正规则"
+                aria-label="记录矫正规则"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCorrectingPath(isCorrecting ? '' : f.path);
+                  setCorrectNote('');
+                }}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                </svg>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {isCorrecting && (
+          <form
+            className="plm-inline-correct"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!correctNote.trim()) return;
+              setSubmittingNote(true);
+              try {
+                await onQuickFeedback(correctNote.trim(), `文件 ${f.path}`);
+                setCorrectNote('');
+                setCorrectingPath('');
+              } finally {
+                setSubmittingNote(false);
+              }
+            }}
+          >
+            <input
+              placeholder={`指出 ${f.path} 哪里写偏了，沉淀为矫正规则…`}
+              value={correctNote}
+              onChange={(e) => setCorrectNote(e.target.value)}
+              autoFocus
+            />
+            <button type="submit" className="plm-btn plm-btn-primary plm-btn-sm" disabled={submittingNote || !correctNote.trim()}>
+              {submittingNote ? '保存…' : '记入规则'}
+            </button>
+          </form>
+        )}
+
+        {open && (
+          <div className="plm-diff-body">
+            {(f.lines || []).slice(0, 180).map((ln, idx) => (
+              <div key={idx} className={`plm-diff-line ${ln.type}`}>
+                {ln.type === 'hunk' ? (
+                  <span>{formatDiffHunkLabel(ln.text)}</span>
+                ) : (
+                  <>
+                    <span className="plm-ln">{ln.newNum ?? ln.oldNum ?? ''}</span>
+                    <span style={{ flex: 1, minWidth: 0 }}>
+                      {renderDiffLineText(ln.text, f.path, fileMetaMap, onOpenFile)}
+                    </span>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  });
+}
+
+function DiffFilesList(props) {
+  return renderDiffFilesList(props);
+}
+
+function HistoryPanel({
+  bodyId,
+  history,
+  fileMetaMap = null,
+  dreams = [],
+  feedbackList = [],
+  overLimitFiles = [],
+  onRefresh,
+  onOpenFile,
+  onRollbackFile,
+  onCommitFilesChange,
+  onApproveDream,
+  onRejectDream,
+  onRunDream,
+  onAddFeedback,
+  onDeleteFeedback,
+  onOpenAuditModal,
+}) {
   const commits = history?.commits || [];
+  const pendingDreams = useMemo(() => dreams.filter((d) => d.status === 'pending_review'), [dreams]);
+
+  const [deckTab, setDeckTab] = useState('history'); // history | pending | rules
+  const [selectedDate, setSelectedDate] = useState('');
   const [selectedHash, setSelectedHash] = useState(commits[0]?.hash || '');
   const [diff, setDiff] = useState(null);
   const [expandedFiles, setExpandedFiles] = useState(() => new Set());
@@ -732,23 +887,59 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
   const [diffRequest, setDiffRequest] = useState(0);
   const [diffState, setDiffState] = useState('idle');
 
+  const [selectedDreamId, setSelectedDreamId] = useState('');
+  const [dreamExpandedFiles, setDreamExpandedFiles] = useState(() => new Set());
+  const [dreamBusyId, setDreamBusyId] = useState('');
+  const [newRuleText, setNewRuleText] = useState('');
+  const [savingRule, setSavingRule] = useState(false);
+
+  const filteredCommits = useMemo(() => {
+    if (!selectedDate) return commits;
+    return commits.filter((c) => String(c.date || c.isoDate || '').startsWith(selectedDate));
+  }, [commits, selectedDate]);
+
   useEffect(() => {
-    if (commits.length > 0 && (!selectedHash || !commits.some((c) => c.hash === selectedHash))) {
-      setSelectedHash(commits[0].hash);
-    } else if (commits.length === 0) {
+    const list = filteredCommits.length > 0 ? filteredCommits : commits;
+    if (list.length > 0 && (!selectedHash || !list.some((c) => c.hash === selectedHash))) {
+      setSelectedHash(list[0].hash);
+    } else if (list.length === 0) {
       setSelectedHash('');
       setDiff(null);
       setDiffState('idle');
+      if (deckTab === 'history') onCommitFilesChange?.([]);
+    }
+  }, [commits, filteredCommits, selectedHash, deckTab]);
+
+  useEffect(() => {
+    if (pendingDreams.length > 0 && (!selectedDreamId || !pendingDreams.some((d) => d.id === selectedDreamId))) {
+      setSelectedDreamId(pendingDreams[0].id);
+      const firstPath = pendingDreams[0]?.files?.[0]?.path;
+      setDreamExpandedFiles(firstPath ? new Set([firstPath]) : new Set());
+    } else if (pendingDreams.length === 0) {
+      setSelectedDreamId('');
+    }
+  }, [pendingDreams, selectedDreamId]);
+
+  const activeDream = pendingDreams.find((d) => d.id === selectedDreamId) || pendingDreams[0] || null;
+
+  // 切换到待审矫正时，左侧 3D 沙盘同步高亮待审 Dream PR 涉及的文件
+  useEffect(() => {
+    if (deckTab === 'pending') {
+      const paths = (activeDream?.files || []).map((f) => f.path);
+      onCommitFilesChange?.(paths);
+    } else if (deckTab === 'history') {
+      const paths = (diff?.files || []).map((f) => f.path);
+      onCommitFilesChange?.(paths);
+    } else {
       onCommitFilesChange?.([]);
     }
-  }, [commits, selectedHash]);
+  }, [deckTab, activeDream, diff]);
 
   useEffect(() => {
     if (!selectedHash) return;
     let active = true;
     setDiff(null);
     setDiffState('loading');
-    onCommitFilesChange?.([]);
     palimpsestRpc('memory:commitDiff', { bodyId, hash: selectedHash })
       .then((res) => {
         if (!active) return;
@@ -756,8 +947,7 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
         setDiffState('ready');
         setCopiedHash(false);
         const changedPaths = (res?.files || []).map((f) => f.path);
-        onCommitFilesChange?.(changedPaths);
-        // 默认只展开第 1 个变动文件，避免多个文件同时摊开显得杂乱
+        if (deckTab === 'history') onCommitFilesChange?.(changedPaths);
         const firstPath = changedPaths[0];
         setExpandedFiles(firstPath ? new Set([firstPath]) : new Set());
       })
@@ -766,7 +956,7 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
         setDiff(null);
         setDiffState('error');
         setExpandedFiles(new Set());
-        onCommitFilesChange?.([]);
+        if (deckTab === 'history') onCommitFilesChange?.([]);
       });
     return () => {
       active = false;
@@ -775,6 +965,15 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
 
   const toggleFileExpand = (filePath) => {
     setExpandedFiles((prev) => {
+      const next = new Set(prev);
+      if (next.has(filePath)) next.delete(filePath);
+      else next.add(filePath);
+      return next;
+    });
+  };
+
+  const toggleDreamFileExpand = (filePath) => {
+    setDreamExpandedFiles((prev) => {
       const next = new Set(prev);
       if (next.has(filePath)) next.delete(filePath);
       else next.add(filePath);
@@ -815,206 +1014,609 @@ function HistoryPanel({ bodyId, history, onRefresh, onOpenFile, onRollbackFile, 
     });
   }, [history]);
 
+  const diffSource = diff ? classifyCommitSource(diff) : null;
+  const pendingTotal = pendingDreams.length + overLimitFiles.length;
+
   return (
-    <div className="plm-history-root">
-      <div className="plm-heatmap-section memory-history-activity">
-        <div className="memory-history-activity-heading">活动概览</div>
-        <div className="plm-stat-row">
-          <div className="plm-stat-group">
-            <span className="plm-stat-big">{history?.totalLast6Months ?? commits.length}</span>
-            <span className="plm-stat-caption">近 6 个月记忆演化</span>
-          </div>
-          <button className="plm-btn plm-btn-sm" onClick={onRefresh}>刷新</button>
+    <div className="plm-deck-pane">
+      {/* 顶部工作台切换栏（Letta 风格紧凑标题 + 待审矫正/规则切换 + 刷新图标） */}
+      <div className="plm-deck-tabs">
+        <div className="plm-deck-tab-group" role="tablist" aria-label="记忆演化与矫正">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={deckTab === 'history'}
+            className={`plm-deck-tab ${deckTab === 'history' ? 'is-active' : ''}`}
+            onClick={() => setDeckTab('history')}
+          >
+            <span>最近的内存更改</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={deckTab === 'pending'}
+            className={`plm-deck-tab ${deckTab === 'pending' ? 'is-active' : ''}`}
+            onClick={() => setDeckTab('pending')}
+          >
+            <span>待审矫正</span>
+            {pendingTotal > 0 && <span className="plm-deck-count is-alert">{pendingTotal}</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={deckTab === 'rules'}
+            className={`plm-deck-tab ${deckTab === 'rules' ? 'is-active' : ''}`}
+            onClick={() => setDeckTab('rules')}
+          >
+            <span>矫正规则</span>
+            {feedbackList.length > 0 && <span className="plm-deck-count">{feedbackList.length}</span>}
+          </button>
         </div>
-        <div className="plm-heatmap-grid">
-          {/* 左侧 Mon / Wed / Fri 星期坐标轴 */}
-          <div className="plm-heatmap-days" aria-hidden="true">
-            {['', 'Mon', '', 'Wed', '', 'Fri', ''].map((day, idx) => (
-              <span key={idx} className="plm-heatmap-day-label">{day}</span>
-            ))}
-          </div>
-          <div style={{ display: 'flex', gap: 3 }}>
-            {weeks.map((w, i) => (
-              <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                <span style={{ height: 14, fontSize: 10, color: 'var(--plm-fg-3)', fontFamily: 'var(--plm-mono)', whiteSpace: 'nowrap' }}>{w.label}</span>
-                {w.cells.map((c) => (
-                  <div key={c.date} className={`plm-heatmap-cell l${c.level}`} title={`${c.date}：${c.count} 次演化`} />
-                ))}
-              </div>
-            ))}
-          </div>
-        </div>
-        <div className="plm-heatmap-foot">
-          <span>活跃分布</span>
-          <span className="plm-heatmap-scale">
-            <span>少</span>
-            <span className="plm-heatmap-cell" />
-            <span className="plm-heatmap-cell l1" />
-            <span className="plm-heatmap-cell l2" />
-            <span className="plm-heatmap-cell l3" />
-            <span className="plm-heatmap-cell l4" />
-            <span>多</span>
-          </span>
-        </div>
+        <button type="button" className="plm-deck-icon-btn" onClick={onRefresh} title="刷新演化记录" aria-label="刷新">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+        </button>
       </div>
 
-      <div className="plm-history-split">
-        <div className="plm-commits">
-          <div className="memory-history-commit-heading">提交记录</div>
-          {commits.length === 0 ? (
-            <div style={{ fontSize: 12.5, color: 'var(--plm-fg-3)', padding: '12px 4px' }}>暂无历史记录</div>
-          ) : (
-            commits.map((c) => (
-              <button
-                key={c.hash}
-                className={`plm-commit-row ${selectedHash === c.hash ? 'active' : ''}`}
-                onClick={() => setSelectedHash(c.hash)}
-              >
-                <div style={{ fontSize: 12.5, fontWeight: selectedHash === c.hash ? 600 : 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {c.message}
-                </div>
-                <div style={{ fontSize: 11, color: 'var(--plm-fg-3)' }}>{c.relativeTime}</div>
-              </button>
-            ))
-          )}
-        </div>
-
-        <div className="plm-diff-pane">
-          <div className="memory-history-diff-heading">差异详情</div>
-          {diff ? (
-            <>
-              <div className="plm-diff-meta">
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 600, fontSize: 13.5, lineHeight: 1.4 }}>{diff.message}</div>
-                  <div style={{ fontSize: 11.8, color: 'var(--plm-fg-3)', marginTop: 2 }}>
-                    {diff.author} · {diff.relativeTime} · {(diff.files || []).length} 个文件
-                  </div>
-                </div>
+      <div className="plm-deck-body">
+        {/* === Tab 1: 历史演化（Letta 纯 SVG 热力图 + 双圈靶心提交列表 + 语法着色 Diff） === */}
+        {deckTab === 'history' && (
+          <>
+            {pendingDreams.length > 0 && (
+              <div className="plm-pending-banner">
+                <span>
+                  检测到 <strong>{pendingDreams.length}</strong> 条梦境待审变更等待确认
+                </span>
                 <button
                   type="button"
-                  className="plm-copy-hash-btn"
-                  onClick={copyHash}
-                  title="复制提交版本号"
+                  className="plm-btn plm-btn-sm"
+                  onClick={() => setDeckTab('pending')}
                 >
-                  <span>{copiedHash ? '已复制' : diff.shortHash}</span>
-                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
-                    {copiedHash ? (
-                      <path d="M3.5 8.5L6.5 11.5L12.5 4.5" />
-                    ) : (
-                      <>
-                        <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
-                        <path d="M10.5 5.5V3.5a1 1 0 00-1-1h-6a1 1 0 00-1 1v6a1 1 0 001 1h2" />
-                      </>
-                    )}
-                  </svg>
+                  前往审核 Diff →
                 </button>
               </div>
+            )}
 
-              {(diff.files || []).map((f) => {
-                const open = expandedFiles.has(f.path);
+            <div className="plm-deck-heatmap">
+              {(() => {
+                const cellSize = 11;
+                const gap = 3;
+                const step = cellSize + gap;
+                const leftPad = 30;
+                const topPad = 16;
+                const svgW = Math.max(380, leftPad + weeks.length * step + 4);
+                const svgH = topPad + 7 * step + 2;
+                const heatFills = [
+                  'var(--plm-heat-0)',
+                  'var(--plm-heat-1)',
+                  'var(--plm-heat-2)',
+                  'var(--plm-heat-3)',
+                  'var(--plm-heat-4)',
+                ];
                 return (
-                  <div key={f.path} className="plm-diff-item">
-                    <div className="plm-diff-item-head" onClick={() => toggleFileExpand(f.path)}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                        <span style={{ fontSize: 10, color: 'var(--plm-fg-3)', width: 10, flexShrink: 0 }}>
-                          {open ? '▾' : '▸'}
-                        </span>
-                        <span className="plm-diff-path">{f.path}</span>
-                      </div>
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexShrink: 0, fontSize: 11.5, fontVariantNumeric: 'tabular-nums' }}>
-                        {f.additions > 0 && <span style={{ color: 'var(--plm-success)' }}>+{f.additions}</span>}
-                        {f.deletions > 0 && <span style={{ color: 'var(--plm-danger)' }}>−{f.deletions}</span>}
-                        <button
-                          type="button"
-                          className="plm-btn plm-btn-sm"
-                          style={{ padding: '2px 6px', fontSize: 11 }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenFile?.(f.path);
-                          }}
-                        >
-                          查看
-                        </button>
-                        {f.status !== 'deleted' && onRollbackFile && (
-                          <button
-                            type="button"
-                            className="plm-btn plm-btn-sm"
-                            style={{ padding: '2px 6px', fontSize: 11 }}
-                            disabled={rollingBack === f.path}
-                            onClick={async (e) => {
-                              e.stopPropagation();
-                              setRollingBack(f.path);
-                              try {
-                                await onRollbackFile(f.path, diff.hash);
-                              } finally {
-                                setRollingBack('');
-                              }
+                  <svg className="plm-heatmap-svg" viewBox={`0 0 ${svgW} ${svgH}`} role="img" aria-label="近 6 个月记忆演化热力图">
+                    {weeks.map((w, wi) => w.label ? (
+                      <text
+                        key={`m-${wi}`}
+                        x={leftPad + wi * step}
+                        y={11}
+                        fontSize="10"
+                        fill="var(--plm-topo-ink-2)"
+                      >
+                        {w.label}
+                      </text>
+                    ) : null)}
+                    {[
+                      [1, 'Mon'],
+                      [3, 'Wed'],
+                      [5, 'Fri'],
+                    ].map(([row, lbl]) => (
+                      <text
+                        key={lbl}
+                        x={leftPad - 5}
+                        y={topPad + row * step + 9}
+                        textAnchor="end"
+                        fontSize="10"
+                        fill="var(--plm-topo-ink-2)"
+                      >
+                        {lbl}
+                      </text>
+                    ))}
+                    {weeks.map((w, wi) =>
+                      w.cells.map((c) => {
+                        const row = Number.isInteger(c.dow) ? c.dow : 0;
+                        const isSel = selectedDate === c.date;
+                        return (
+                          <rect
+                            key={c.date}
+                            x={leftPad + wi * step}
+                            y={topPad + row * step}
+                            width={cellSize}
+                            height={cellSize}
+                            rx="2"
+                            fill={heatFills[Math.max(0, Math.min(4, c.level || 0))]}
+                            stroke={isSel ? 'var(--plm-topo-ink)' : 'none'}
+                            strokeWidth={isSel ? 1.4 : 0}
+                            className={c.count > 0 ? 'is-clickable' : undefined}
+                            onClick={() => {
+                              if (c.count > 0) setSelectedDate((prev) => (prev === c.date ? '' : c.date));
                             }}
                           >
-                            {rollingBack === f.path ? '恢复中…' : '恢复'}
-                          </button>
-                        )}
+                            <title>{`${c.date}：${c.count} 次记忆更改`}</title>
+                          </rect>
+                        );
+                      })
+                    )}
+                  </svg>
+                );
+              })()}
+
+              <div className="plm-heatmap-foot">
+                <span>
+                  {selectedDate ? (
+                    <>
+                      已筛选 {selectedDate}{' '}
+                      <button
+                        type="button"
+                        style={{ border: 0, background: 'none', color: 'var(--plm-topo-amber)', cursor: 'pointer', padding: 0, fontSize: 11 }}
+                        onClick={() => setSelectedDate('')}
+                      >
+                        清除
+                      </button>
+                    </>
+                  ) : (
+                    `${history?.totalLast6Months ?? commits.length} changes in the last 6 months`
+                  )}
+                </span>
+                <span className="plm-heatmap-scale">
+                  <span>Less</span>
+                  <span className="plm-heatmap-swatch" style={{ background: 'var(--plm-heat-0)' }} />
+                  <span className="plm-heatmap-swatch" style={{ background: 'var(--plm-heat-1)' }} />
+                  <span className="plm-heatmap-swatch" style={{ background: 'var(--plm-heat-2)' }} />
+                  <span className="plm-heatmap-swatch" style={{ background: 'var(--plm-heat-3)' }} />
+                  <span className="plm-heatmap-swatch" style={{ background: 'var(--plm-heat-4)' }} />
+                  <span>More</span>
+                </span>
+              </div>
+            </div>
+
+            <div className="plm-history-split">
+              <div className="plm-commits">
+                {filteredCommits.length === 0 ? (
+                  <div style={{ fontSize: 12, color: 'var(--plm-topo-ink-3)', padding: '14px 8px' }}>
+                    {selectedDate ? `${selectedDate} 暂无提交记录` : '暂无演化记录'}
+                  </div>
+                ) : (
+                  filteredCommits.map((c) => {
+                    const isActive = selectedHash === c.hash;
+                    return (
+                      <button
+                        key={c.hash}
+                        type="button"
+                        className={`plm-commit-row ${isActive ? 'active' : ''}`}
+                        onClick={() => setSelectedHash(c.hash)}
+                      >
+                        <span className="plm-commit-dot-wrap" aria-hidden="true">
+                          {isActive ? <span className="plm-commit-bullseye" /> : <span className="plm-commit-idle-dot" />}
+                        </span>
+                        <div className="plm-commit-content">
+                          <div className="plm-commit-msg" style={{ fontWeight: isActive ? 500 : 400 }}>
+                            {c.message}
+                          </div>
+                          <div className="plm-commit-meta">
+                            <span>{c.relativeTime}</span>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="plm-diff-pane">
+                {diff ? (
+                  <>
+                    <div className="plm-diff-meta">
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 600, fontSize: 12.5, lineHeight: 1.4 }}>{diff.message}</div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4, flexWrap: 'wrap' }}>
+                          {diffSource && <span className={`plm-src-badge ${diffSource.cls}`}>{diffSource.label}</span>}
+                          <span style={{ fontSize: 11, color: 'var(--plm-topo-ink-3)', fontFamily: 'var(--plm-mono)' }}>
+                            {diff.relativeTime} · {(diff.files || []).length} files
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="plm-copy-hash-btn"
+                        onClick={copyHash}
+                        title="复制提交版本号"
+                      >
+                        <span>{copiedHash ? 'COPIED' : diff.shortHash}</span>
+                      </button>
+                    </div>
+
+                    <DiffFilesList
+                      files={diff.files || []}
+                      fileMetaMap={fileMetaMap}
+                      expandedFiles={expandedFiles}
+                      toggleFileExpand={toggleFileExpand}
+                      onOpenFile={onOpenFile}
+                      onRollbackFile={onRollbackFile}
+                      rollbackHash={diff.hash}
+                      rollingBack={rollingBack}
+                      setRollingBack={setRollingBack}
+                      onQuickFeedback={onAddFeedback}
+                    />
+                  </>
+                ) : diffState === 'loading' ? (
+                  <div className="memory-history-message" role="status">正在读取差异详情…</div>
+                ) : diffState === 'error' ? (
+                  <div className="memory-history-message" role="alert">
+                    <span>差异读取失败。</span>
+                    <button type="button" className="plm-btn plm-btn-sm" onClick={() => setDiffRequest((n) => n + 1)}>重试</button>
+                  </div>
+                ) : (
+                  <div className="memory-history-message">选择一条提交记录查看文件差异。</div>
+                )}
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* === Tab 2: 待审矫正（Pending Dream PR Diff + 批准/驳回 + 超限文件治理） === */}
+        {deckTab === 'pending' && (
+          <div className="plm-review-panel">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>待审核的记忆整理（Worktree PR）</div>
+                <div style={{ fontSize: 11, color: 'var(--plm-topo-ink-3)', fontFamily: 'var(--plm-mono)' }}>
+                  APPROVE TO MERGE // REJECT TO DISCARD SANDBOX
+                </div>
+              </div>
+              {onRunDream && (
+                <button
+                  type="button"
+                  className="plm-btn plm-btn-sm"
+                  disabled={dreamBusyId === '__run__'}
+                  onClick={async () => {
+                    setDreamBusyId('__run__');
+                    try {
+                      await onRunDream();
+                    } finally {
+                      setDreamBusyId('');
+                    }
+                  }}
+                >
+                  {dreamBusyId === '__run__' ? '整理中…' : '触发一次整理'}
+                </button>
+              )}
+            </div>
+
+            {pendingDreams.length === 0 ? (
+              <div style={{ padding: '18px 12px', border: '1px dashed var(--plm-topo-line)', fontSize: 12, color: 'var(--plm-topo-ink-3)' }}>
+                当前没有待审核的梦境整理 PR。所有离线反思与规范整理均已落盘，可在「历史演化」中追溯。
+              </div>
+            ) : (
+              pendingDreams.map((d) => {
+                const isSelected = activeDream?.id === d.id;
+                return (
+                  <div
+                    key={d.id}
+                    className="plm-review-card"
+                    onClick={() => setSelectedDreamId(d.id)}
+                  >
+                    <div className="plm-review-card-head">
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span className="plm-src-badge is-dream">PENDING DREAM</span>
+                          <span style={{ fontSize: 10.5, fontFamily: 'var(--plm-mono)', color: 'var(--plm-topo-ink-3)' }}>
+                            {(d.files || []).length} 个文件变更
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12.5, fontWeight: 600, marginTop: 4 }}>{d.summary || d.id}</div>
+                      </div>
+                      <div className="plm-review-actions">
+                        <button
+                          type="button"
+                          className="plm-btn plm-btn-danger plm-btn-sm"
+                          disabled={dreamBusyId === d.id}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            setDreamBusyId(d.id);
+                            try {
+                              await onRejectDream?.(d.id);
+                            } finally {
+                              setDreamBusyId('');
+                            }
+                          }}
+                        >
+                          驳回
+                        </button>
+                        <button
+                          type="button"
+                          className="plm-btn plm-btn-primary plm-btn-sm"
+                          disabled={dreamBusyId === d.id}
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            setDreamBusyId(d.id);
+                            try {
+                              await onApproveDream?.(d.id);
+                            } finally {
+                              setDreamBusyId('');
+                            }
+                          }}
+                        >
+                          {dreamBusyId === d.id ? '合并中…' : '批准合并'}
+                        </button>
                       </div>
                     </div>
 
-                    {open && (
-                      <div className="plm-diff-body">
-                        {f.lines.slice(0, 160).map((ln, idx) => (
-                          <div key={idx} className={`plm-diff-line ${ln.type}`}>
-                            {ln.type === 'hunk' ? (
-                              <span>{ln.text}</span>
-                            ) : (
-                              <>
-                                <span className="plm-ln">{ln.oldNum ?? ''}</span>
-                                <span className="plm-ln">{ln.newNum ?? ''}</span>
-                                <span style={{ width: 14, textAlign: 'center', flexShrink: 0 }}>
-                                  {ln.type === 'add' ? '+' : ln.type === 'del' ? '−' : ' '}
-                                </span>
-                                <span style={{ flex: 1, minWidth: 0 }}>{ln.text}</span>
-                              </>
-                            )}
-                          </div>
-                        ))}
+                    {isSelected && (d.files || []).length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
+                        <DiffFilesList
+                          files={d.files}
+                          fileMetaMap={fileMetaMap}
+                          expandedFiles={dreamExpandedFiles}
+                          toggleFileExpand={toggleDreamFileExpand}
+                          onOpenFile={onOpenFile}
+                          onQuickFeedback={onAddFeedback}
+                        />
                       </div>
                     )}
                   </div>
                 );
-              })}
-            </>
-          ) : diffState === 'loading' ? (
-            <div className="memory-history-message" role="status">正在读取所选提交的差异…</div>
-          ) : diffState === 'error' ? (
-            <div className="memory-history-message" role="alert">
-              <span>差异读取失败。</span>
-              <button type="button" className="plm-btn plm-btn-sm" onClick={() => setDiffRequest((current) => current + 1)}>重试</button>
+              })
+            )}
+
+            {overLimitFiles.length > 0 && (
+              <div style={{ borderTop: '1px solid var(--plm-topo-line)', paddingTop: 10 }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--plm-topo-amber)', marginBottom: 8 }}>
+                  容量超限待精简（{overLimitFiles.length}）
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {overLimitFiles.map((f) => (
+                    <div
+                      key={f.path}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '6px 9px',
+                        border: '1px solid var(--plm-topo-line)',
+                        background: 'var(--plm-topo-bg)',
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div className="plm-diff-path">{f.path}</div>
+                        <div style={{ fontSize: 10.5, fontFamily: 'var(--plm-mono)', color: 'var(--plm-topo-alert)' }}>
+                          {f.bodyChars ?? f.chars} / {f.limit} 字
+                        </div>
+                      </div>
+                      <button type="button" className="plm-btn plm-btn-sm" onClick={() => onOpenFile?.(f.path)}>
+                        去精简
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* === Tab 3: 矫正规则（Curator 反馈列表与快速写入） === */}
+        {deckTab === 'rules' && (
+          <div className="plm-review-panel">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>记忆矫正反馈（Curator Rules）</div>
+                <div style={{ fontSize: 11, color: 'var(--plm-topo-ink-3)' }}>
+                  记录 AI 写偏、过度固化或语气生硬的线索，供无记忆工作模型反查根因
+                </div>
+              </div>
+              {onOpenAuditModal && (
+                <button type="button" className="plm-btn plm-btn-primary plm-btn-sm" onClick={onOpenAuditModal}>
+                  执行根因诊断
+                </button>
+              )}
             </div>
-          ) : (
-            <div className="memory-history-message">选择一条提交查看文件差异。</div>
-          )}
-        </div>
+
+            <form
+              style={{ display: 'flex', gap: 6 }}
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!newRuleText.trim()) return;
+                setSavingRule(true);
+                try {
+                  await onAddFeedback?.(newRuleText.trim(), '手动添加矫正规则');
+                  setNewRuleText('');
+                } finally {
+                  setSavingRule(false);
+                }
+              }}
+            >
+              <input
+                className="plm-input"
+                style={{ padding: '6px 9px', fontSize: 12 }}
+                placeholder="例如：不要把随口吐槽的短期情绪写进长期人设…"
+                value={newRuleText}
+                onChange={(e) => setNewRuleText(e.target.value)}
+              />
+              <button type="submit" className="plm-btn plm-btn-sm" disabled={savingRule || !newRuleText.trim()}>
+                {savingRule ? '写入…' : '添加'}
+              </button>
+            </form>
+
+            {feedbackList.length === 0 ? (
+              <div style={{ padding: '18px 12px', border: '1px dashed var(--plm-topo-line)', fontSize: 12, color: 'var(--plm-topo-ink-3)' }}>
+                暂无待处理的矫正规则。你也可以在「历史演化」的任意文件 Diff 右上角点击「矫正」直接绑定线索。
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {feedbackList.map((fb) => (
+                  <div
+                    key={fb.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      padding: '8px 10px',
+                      border: '1px solid var(--plm-topo-line)',
+                      background: 'var(--plm-topo-bg)',
+                    }}
+                  >
+                    <div style={{ minWidth: 0, fontSize: 12.2 }}>
+                      <div>{fb.issue}</div>
+                      {fb.context && (
+                        <div style={{ fontSize: 10.5, fontFamily: 'var(--plm-mono)', color: 'var(--plm-topo-ink-3)', marginTop: 3 }}>
+                          CTX // {fb.context}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="plm-btn plm-btn-sm"
+                      onClick={() => onDeleteFeedback?.(fb.id)}
+                    >
+                      移除
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
-function renderInlineMd(text) {
+function renderInlineMd(text, linkCtx = null) {
   const parts = [];
-  const regex = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+  const regex = /(\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)|\[\[([^\]]+)\]\]|`[^`]+`|\*\*[^*]+\*\*)/g;
   let last = 0;
   let m;
   let k = 0;
+  const resolvedByHref = linkCtx?.resolvedByHref || null;
+  const resolvedByTarget = linkCtx?.resolvedByTarget || null;
+
   while ((m = regex.exec(text)) !== null) {
     if (m.index > last) parts.push(text.slice(last, m.index));
     const tok = m[0];
-    if (tok.startsWith('`')) parts.push(<code key={k++}>{tok.slice(1, -1)}</code>);
-    else if (tok.startsWith('**')) parts.push(<strong key={k++}>{tok.slice(2, -2)}</strong>);
+    if (m[2] !== undefined && m[3] !== undefined) {
+      const label = m[2];
+      const href = m[3];
+      if (/^(https?:|mailto:)/i.test(href)) {
+        parts.push(
+          <a
+            key={k++}
+            className="plm-md-link is-external"
+            href={href}
+            target="_blank"
+            rel="noreferrer noopener"
+            title={href}
+          >
+            {label} ↗
+          </a>,
+        );
+      } else {
+        const localInfo = resolveMemoryLinkTarget(href, linkCtx?.currentPath, linkCtx?.fileMetaMap);
+        const backendHit = resolvedByHref?.get(href) || resolvedByTarget?.get(localInfo.resolved) || null;
+        const exists = backendHit ? Boolean(backendHit.exists) : localInfo.exists;
+        const target = backendHit?.target || localInfo.resolved;
+        const anchor = backendHit?.anchor ?? localInfo.anchor;
+        const tier = backendHit?.tier || localInfo.tier;
+        const kind = backendHit?.kind || (exists ? tier : 'broken');
+        const color = backendHit?.color || '';
+        const desc = backendHit?.description || '';
+        const cls = `plm-md-link ${exists ? (tier === 'core' ? 'is-core' : '') : 'is-missing'}`;
+        const style = color ? { '--plm-link-accent': color } : undefined;
+        const tip = exists
+          ? `[${String(kind).toUpperCase()}] ${target}${anchor ? `#${anchor}` : ''}${desc ? ` — ${desc}` : ''}`
+          : `死链 / 未找到目标文件：${target || href}`;
+        const showHint = target && label !== target && !label.includes('/');
+        parts.push(
+          <button
+            key={k++}
+            type="button"
+            className={cls}
+            style={style}
+            title={tip}
+            onClick={() => linkCtx?.onNavigateLink?.(href, { resolved: target, exists, tier, kind, anchor })}
+          >
+            {kind && kind !== 'other' && exists && (
+              <span className="plm-md-link-kind">{kind}</span>
+            )}
+            <span>{label}</span>
+            {showHint && <span className="plm-md-link-path">({target}{anchor ? `#${anchor}` : ''})</span>}
+          </button>,
+        );
+      }
+    } else if (m[4] !== undefined) {
+      const [rawTarget, alias] = m[4].split('|');
+      const label = (alias || rawTarget || '').trim();
+      const localInfo = resolveMemoryLinkTarget(rawTarget, linkCtx?.currentPath, linkCtx?.fileMetaMap);
+      const backendHit = resolvedByTarget?.get(localInfo.resolved) || null;
+      const exists = backendHit ? Boolean(backendHit.exists) : localInfo.exists;
+      const target = backendHit?.target || localInfo.resolved;
+      const tier = backendHit?.tier || localInfo.tier;
+      const color = backendHit?.color || '';
+      const cls = `plm-md-link ${exists ? (tier === 'core' ? 'is-core' : '') : 'is-missing'}`;
+      const style = color ? { '--plm-link-accent': color } : undefined;
+      parts.push(
+        <button
+          key={k++}
+          type="button"
+          className={cls}
+          style={style}
+          title={exists ? `跳转到记忆文件：${target}` : `未找到目标记忆文件：${target || rawTarget}`}
+          onClick={() => linkCtx?.onNavigateLink?.(rawTarget, { resolved: target, exists, tier, anchor: localInfo.anchor })}
+        >
+          {label}
+        </button>,
+      );
+    } else if (tok.startsWith('`')) {
+      parts.push(<code key={k++}>{tok.slice(1, -1)}</code>);
+    } else if (tok.startsWith('**')) {
+      parts.push(<strong key={k++}>{tok.slice(2, -2)}</strong>);
+    }
     last = m.index + tok.length;
   }
   if (last < text.length) parts.push(text.slice(last));
   return parts;
 }
 
-function SimpleMarkdownPreview({ text }) {
+function SimpleMarkdownPreview({
+  text,
+  currentPath = '',
+  fileMetaMap = null,
+  resolvedLinks = [],
+  activeAnchor = null,
+  onNavigateLink = null,
+}) {
+  const containerRef = useRef(null);
+  const linkCtx = useMemo(() => {
+    const resolvedByHref = new Map();
+    const resolvedByTarget = new Map();
+    for (const item of resolvedLinks || []) {
+      if (item?.href) resolvedByHref.set(item.href, item);
+      if (item?.target) resolvedByTarget.set(item.target, item);
+    }
+    return { currentPath, fileMetaMap, resolvedByHref, resolvedByTarget, onNavigateLink };
+  }, [currentPath, fileMetaMap, resolvedLinks, onNavigateLink]);
+
+  useEffect(() => {
+    if (!activeAnchor?.anchor || !containerRef.current) return;
+    const hitEl = containerRef.current.querySelector('[data-anchor-hit="true"]');
+    if (hitEl) {
+      hitEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [activeAnchor, text]);
+
   const blocks = useMemo(() => {
     let raw = String(text || '');
     let frontmatter = '';
@@ -1087,17 +1689,26 @@ function SimpleMarkdownPreview({ text }) {
     return out;
   }, [text]);
 
+  const anchorNeedle = String(activeAnchor?.anchor || '').trim().toLowerCase();
+  const isAnchorBlock = (block) => {
+    if (!anchorNeedle) return false;
+    const hay = block.type === 'ul' ? (block.items || []).join('\n') : String(block.text || '');
+    return hay.toLowerCase().includes(anchorNeedle);
+  };
+
   return (
-    <div className="plm-md-preview">
+    <div ref={containerRef} className="plm-md-preview">
       {blocks.map((b, idx) => {
+        const hit = isAnchorBlock(b);
+        const hitProps = hit ? { 'data-anchor-hit': 'true', className: 'plm-md-anchor-hit' } : {};
         if (b.type === 'fm') return <div key={idx} className="plm-fm-box">{b.text}</div>;
-        if (b.type === 'h1') return <h1 key={idx}>{renderInlineMd(b.text)}</h1>;
-        if (b.type === 'h2') return <h2 key={idx}>{renderInlineMd(b.text)}</h2>;
-        if (b.type === 'h3') return <h3 key={idx}>{renderInlineMd(b.text)}</h3>;
-        if (b.type === 'code') return <pre key={idx}><code>{b.text}</code></pre>;
-        if (b.type === 'quote') return <blockquote key={idx}>{renderInlineMd(b.text)}</blockquote>;
-        if (b.type === 'ul') return <ul key={idx}>{b.items.map((it, j) => <li key={j}>{renderInlineMd(it)}</li>)}</ul>;
-        return <p key={idx}>{renderInlineMd(b.text)}</p>;
+        if (b.type === 'h1') return <h1 key={idx} {...hitProps}>{renderInlineMd(b.text, linkCtx)}</h1>;
+        if (b.type === 'h2') return <h2 key={idx} {...hitProps}>{renderInlineMd(b.text, linkCtx)}</h2>;
+        if (b.type === 'h3') return <h3 key={idx} {...hitProps}>{renderInlineMd(b.text, linkCtx)}</h3>;
+        if (b.type === 'code') return <pre key={idx} {...hitProps}><code>{b.text}</code></pre>;
+        if (b.type === 'quote') return <blockquote key={idx} {...hitProps}>{renderInlineMd(b.text, linkCtx)}</blockquote>;
+        if (b.type === 'ul') return <ul key={idx} {...hitProps}>{b.items.map((it, j) => <li key={j}>{renderInlineMd(it, linkCtx)}</li>)}</ul>;
+        return <p key={idx} {...hitProps}>{renderInlineMd(b.text, linkCtx)}</p>;
       })}
     </div>
   );
@@ -1209,11 +1820,15 @@ export default function MemoryCenter() {
   // 页头记忆 AI 下拉切换器 & 3D 星辰空间 / 2D 蓝图切换 + 实时调用活动信号
   const switcherRef = useRef(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [limitsOpen, setLimitsOpen] = useState(false);
   const [activeCommitPaths, setActiveCommitPaths] = useState([]);
   const [recentActivity, setRecentActivity] = useState({ paths: [], kind: 'idle', at: 0 });
 
   // 文件编辑状态
   const [selectedPath, setSelectedPath] = useState('');
+  const [fileNavHistory, setFileNavHistory] = useState([]);
+  const [activeFileLinks, setActiveFileLinks] = useState([]);
+  const [activeAnchorInfo, setActiveAnchorInfo] = useState(null);
   const [content, setContent] = useState('');
   const [savedContent, setSavedContent] = useState('');
   const [fileFilter, setFileFilter] = useState('');
@@ -1333,6 +1948,9 @@ export default function MemoryCenter() {
 
   useEffect(() => {
     setSelectedPath('');
+    setFileNavHistory([]);
+    setActiveFileLinks([]);
+    setActiveAnchorInfo(null);
     setRecallRes(null);
     setActiveCommitPaths([]);
     setRecentActivity({ paths: [], kind: 'idle', at: 0 });
@@ -1359,15 +1977,69 @@ export default function MemoryCenter() {
     };
   }, [activeBodyId, mode]);
 
-  const openFile = async (relPath, switchTab = true, bid = activeBodyId) => {
-    setSelectedPath(relPath);
+  const fileMetaMap = useMemo(() => new Map((files || []).map((f) => [f.path, f])), [files]);
+
+  const openFile = async (relPath, switchTab = true, bid = activeBodyId, options = {}) => {
+    const rawStr = String(relPath || '');
+    const hashIdx = rawStr.indexOf('#');
+    const pathPart = hashIdx >= 0 ? rawStr.slice(0, hashIdx) : rawStr;
+    const anchor = options.anchor ?? (hashIdx >= 0 ? rawStr.slice(hashIdx + 1) : '');
+    const cleanPath = normalizePosixPath(pathPart);
+    if (!cleanPath) return;
+    if (options.pushHistory && selectedPath && selectedPath !== cleanPath) {
+      setFileNavHistory((prev) => [...prev.slice(-19), selectedPath]);
+    }
+    setSelectedPath(cleanPath);
     if (switchTab) setMode('files');
     try {
-      const data = await palimpsestRpc('memory:read', { bodyId: bid, path: relPath });
+      const data = await palimpsestRpc('memory:read', {
+        bodyId: bid,
+        path: cleanPath,
+        anchor: anchor || undefined,
+      });
       setContent(data.raw);
       setSavedContent(data.raw);
+      setActiveFileLinks(Array.isArray(data.resolvedLinks) ? data.resolvedLinks : []);
+      setActiveAnchorInfo(anchor ? { anchor, anchorLine: data.anchorLine || null } : null);
     } catch {
-      // ignore non-markdown
+      if (options.fromLink) {
+        setError(`未找到目标记忆文件：${cleanPath}`);
+      }
+    }
+  };
+
+  const navigateMemoryLink = async (rawHref, fallbackInfo = null) => {
+    try {
+      const res = await palimpsestRpc('memory:resolveLink', {
+        bodyId: activeBodyId,
+        fromPath: selectedPath,
+        href: rawHref,
+      });
+      if (res?.external) return;
+      if (!res?.exists || !res?.target) {
+        setError(`死链 / 目标记忆文件不存在：${res?.target || fallbackInfo?.resolved || rawHref}`);
+        return;
+      }
+      if (res.target === selectedPath && res.anchor) {
+        setActiveAnchorInfo({ anchor: res.anchor, anchorLine: res.anchorLine || null });
+        return;
+      }
+      await openFile(res.target, true, activeBodyId, {
+        pushHistory: true,
+        fromLink: true,
+        anchor: res.anchor || '',
+      });
+    } catch {
+      const fallbackPath = fallbackInfo?.resolved;
+      if (!fallbackPath || !fallbackInfo?.exists) {
+        setError(`目标记忆文件不存在：${fallbackPath || rawHref}`);
+        return;
+      }
+      await openFile(fallbackPath, true, activeBodyId, {
+        pushHistory: true,
+        fromLink: true,
+        anchor: fallbackInfo?.anchor || '',
+      });
     }
   };
 
@@ -1408,64 +2080,80 @@ export default function MemoryCenter() {
         </div>
       ) : (
         <>
-          {/* 单层极简页头 + 无框下划线 Tab */}
+          {/* Letta 风格单行轻量页头 */}
           <header className="plm-page-header">
             <div className="plm-page-top">
               <div className="plm-identity">
-                <div>
-                  <button
-                    ref={switcherRef}
-                    type="button"
-                    className="plm-body-switcher"
-                    onClick={() => setSwitcherOpen((v) => !v)}
-                    title="切换或管理记忆 AI"
+                <button
+                  ref={switcherRef}
+                  type="button"
+                  className="plm-body-switcher"
+                  onClick={() => setSwitcherOpen((v) => !v)}
+                  title="切换或管理记忆 AI"
+                >
+                  <span className="plm-dsh-dot" style={{ width: 8, height: 8, background: currentBodyColor }} />
+                  <h1 className="plm-page-title">{status?.agentName || '默认记忆助手'}</h1>
+                  <svg
+                    className="plm-switcher-caret"
+                    width="13"
+                    height="13"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
                   >
-                    <span className="plm-dsh-dot" style={{ width: 9, height: 9, background: currentBodyColor }} />
-                    <h1 className="plm-page-title">{status?.agentName || '默认记忆助手'}</h1>
-                    <svg
-                      className="plm-switcher-caret"
-                      width="14"
-                      height="14"
-                      viewBox="0 0 16 16"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.6"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M4.5 6.5L8 10l3.5-3.5" />
-                    </svg>
-                  </button>
-                </div>
+                    <path d="M4.5 6.5L8 10l3.5-3.5" />
+                  </svg>
+                </button>
 
                 <div className="plm-page-meta">
                   <span>{status?.filesCount || 0} 篇记忆</span>
                   <span>·</span>
                   <span>{status?.factsStats?.active || 0} 条事实</span>
-                  {status?.overLimitCount > 0 && (
-                    <>
-                      <span>·</span>
-                      <span style={{ color: 'var(--plm-warning)' }}>{status.overLimitCount} 篇待精简</span>
-                    </>
-                  )}
-                  {status?.tagline && (
-                    <>
-                      <span>·</span>
-                      <span style={{ color: 'var(--plm-fg-2)' }}>{status.tagline}</span>
-                    </>
-                  )}
                 </div>
               </div>
 
               <div className="plm-page-actions">
                 <button
-                  className="plm-btn"
+                  type="button"
+                  className={`plm-header-limit-chip ${status?.overLimitCount > 0 ? 'is-warn' : ''}`}
+                  onClick={() => setLimitsOpen((v) => !v)}
+                  title="查看各记忆文件字数上限"
+                >
+                  <span>Memory limits</span>
+                  {status?.overLimitCount > 0 && <strong>({status.overLimitCount})</strong>}
+                </button>
+
+                <nav className="plm-seg-tabs" aria-label="记忆视图">
+                  {[
+                    ['graph', '图谱'],
+                    ['files', '文件'],
+                    ['facts', '事实'],
+                    ['recall', '搜索'],
+                  ].map(([k, label]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={`plm-seg-tab ${mode === k ? 'active' : ''}`}
+                      onClick={() => setMode(k)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </nav>
+
+                <button
+                  type="button"
+                  className="plm-header-limit-chip"
                   onClick={() => openManageModal('list')}
                 >
                   管理 AI
                 </button>
                 <button
-                  className="plm-btn"
+                  type="button"
+                  className="plm-header-limit-chip"
                   onClick={async () => {
                     setOrganizeTab('audit');
                     setModal('organize');
@@ -1479,29 +2167,11 @@ export default function MemoryCenter() {
                   {(feedbackList.length > 0 || pendingDreams.length > 0) && <span className="plm-badge-dot" />}
                   <span>整理</span>
                 </button>
-                <button className="plm-btn plm-btn-primary" onClick={() => setModal('import')}>
-                  导入聊天记录
+                <button type="button" className="plm-btn plm-btn-primary plm-btn-sm" onClick={() => setModal('import')}>
+                  导入
                 </button>
               </div>
             </div>
-
-            <nav className="plm-tabs" aria-label="记忆视图">
-              {[
-                ['graph', '总览'],
-                ['files', '记忆文件'],
-                ['facts', '关键事实'],
-                ['recall', '搜索'],
-              ].map(([k, label]) => (
-                <button
-                  key={k}
-                  type="button"
-                  className={`plm-tab ${mode === k ? 'active' : ''}`}
-                  onClick={() => setMode(k)}
-                >
-                  {label}
-                </button>
-              ))}
-            </nav>
           </header>
 
           {switcherOpen && (
@@ -1518,39 +2188,111 @@ export default function MemoryCenter() {
             />
           )}
 
+          {limitsOpen && (
+            <div className="plm-memory-limits-drawer" role="dialog" aria-label="Memory limits">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+                <strong style={{ fontSize: 12, fontFamily: 'var(--plm-mono)', letterSpacing: '0.06em' }}>MEMORY LIMITS</strong>
+                <button type="button" className="plm-btn plm-btn-sm" onClick={() => setLimitsOpen(false)}>关闭</button>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {files.filter((f) => f.limit).length === 0 ? (
+                  <div style={{ fontSize: 12, color: 'var(--plm-topo-ink-3)' }}>当前暂无带字数上限的核心记忆块。</div>
+                ) : (
+                  files
+                    .filter((f) => f.limit)
+                    .sort((a, b) => (b.limitUsageRatio || 0) - (a.limitUsageRatio || 0))
+                    .map((f) => (
+                      <div key={f.path} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: 11.5, fontFamily: 'var(--plm-mono)' }}>
+                          <button
+                            type="button"
+                            style={{ background: 'none', border: 0, padding: 0, color: 'var(--plm-topo-ink)', cursor: 'pointer', textAlign: 'left', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                            onClick={() => {
+                              setLimitsOpen(false);
+                              openFile(f.path, true);
+                            }}
+                          >
+                            {f.path}
+                          </button>
+                          <span style={{ color: f.overLimit ? 'var(--plm-topo-alert)' : 'var(--plm-topo-ink-3)', flexShrink: 0 }}>
+                            {f.bodyChars ?? f.chars} / {f.limit}
+                          </span>
+                        </div>
+                        <div className="plm-cap-bar">
+                          <div
+                            className={`plm-cap-fill ${f.overLimit ? 'over' : (f.limitUsageRatio || 0) >= 0.85 ? 'warn' : ''}`}
+                            style={{ width: `${Math.min(100, Math.round((f.limitUsageRatio || 0) * 100))}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))
+                )}
+              </div>
+            </div>
+          )}
+
           {/* 主工作区 */}
           <main className="plm-stage">
             {mode === 'graph' && (
               <div className="plm-overview-grid" data-visualization-layout="primary">
                 <GraphWorkspace
-                  bodyId={activeBodyId}
                   graph={graph}
                   files={files}
-                  factsCount={status?.factsStats?.active || 0}
                   highlightedPaths={activeCommitPaths}
-                  activityPaths={recentActivity?.paths || []}
                   loadError={error}
                   loading={graphLoading}
                   onRetry={() => loadAll(activeBodyId)}
                   onOpenFile={(p) => openFile(p, true)}
-                  onWebglFallback={() => {
-                    setNotice('当前设备无法启动 3D 渲染器，已切换到 2D 图谱。');
+                />
+                <HistoryPanel
+                  bodyId={activeBodyId}
+                  history={history}
+                  fileMetaMap={fileMetaMap}
+                  dreams={dreams}
+                  feedbackList={feedbackList}
+                  overLimitFiles={files.filter((f) => f.overLimit)}
+                  onRefresh={() => loadAll(activeBodyId)}
+                  onOpenFile={(p) => openFile(p, true)}
+                  onCommitFilesChange={setActiveCommitPaths}
+                  onRollbackFile={async (filePath, hash) => {
+                    const res = await palimpsestRpc('memory:rollbackFile', { bodyId: activeBodyId, path: filePath, hash });
+                    setNotice(`已恢复 ${filePath} 至版本 ${res.restoredFrom}`);
+                    await loadAll(activeBodyId);
+                  }}
+                  onApproveDream={async (runId) => {
+                    await palimpsestRpc('dream:approve', { bodyId: activeBodyId, runId });
+                    setNotice('已批准并合并梦境整理变更');
+                    await loadAll(activeBodyId);
+                  }}
+                  onRejectDream={async (runId) => {
+                    await palimpsestRpc('dream:reject', { bodyId: activeBodyId, runId });
+                    setNotice('已驳回并清理该梦境沙箱');
+                    await loadAll(activeBodyId);
+                  }}
+                  onRunDream={async () => {
+                    await palimpsestRpc('dream:run', { bodyId: activeBodyId, forceLintOnly: true, mergePolicy: 'manual' });
+                    setNotice('已生成新的待审整理结果');
+                    await loadAll(activeBodyId);
+                  }}
+                  onAddFeedback={async (issue, context) => {
+                    await palimpsestRpc('curator:addFeedback', { bodyId: activeBodyId, issue, context });
+                    setNotice('已记入记忆矫正规则');
+                    await loadAll(activeBodyId);
+                  }}
+                  onDeleteFeedback={async (id) => {
+                    await palimpsestRpc('curator:deleteFeedback', { bodyId: activeBodyId, id });
+                    setNotice('已移除该矫正规则');
+                    await loadAll(activeBodyId);
+                  }}
+                  onOpenAuditModal={() => {
+                    setOrganizeTab('audit');
+                    setModal('organize');
+                    palimpsestRpc('curator:listModels').then(setModelsInfo).catch(() => {});
+                    palimpsestRpc('import:listDshSessions', { bodyId: activeBodyId })
+                      .then((r) => setDshSessions((r.sessions || []).slice(0, 12)))
+                      .catch(() => {});
                   }}
                 />
-                <div className="plm-pane">
-                  <HistoryPanel
-                    bodyId={activeBodyId}
-                    history={history}
-                    onRefresh={() => loadAll(activeBodyId)}
-                    onOpenFile={(p) => openFile(p, true)}
-                    onCommitFilesChange={setActiveCommitPaths}
-                    onRollbackFile={async (filePath, hash) => {
-                      const res = await palimpsestRpc('memory:rollbackFile', { bodyId: activeBodyId, path: filePath, hash });
-                      setNotice(`已恢复 ${filePath} 至版本 ${res.restoredFrom}`);
-                      await loadAll(activeBodyId);
-                    }}
-                  />
-                </div>
               </div>
             )}
 
@@ -1660,9 +2402,30 @@ export default function MemoryCenter() {
 
                 <div className="plm-file-reader">
                   <div className="plm-file-toolbar">
-                    <span style={{ fontFamily: 'var(--plm-mono)', fontWeight: 600, fontSize: 13 }}>
-                      {selectedPath || '未选择文件'}
-                    </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      {fileNavHistory.length > 0 && (
+                        <button
+                          type="button"
+                          className="plm-btn plm-btn-sm"
+                          title={`返回 ${fileNavHistory[fileNavHistory.length - 1]}`}
+                          onClick={() => {
+                            const prevPath = fileNavHistory[fileNavHistory.length - 1];
+                            setFileNavHistory((stack) => stack.slice(0, -1));
+                            if (prevPath) openFile(prevPath, false);
+                          }}
+                        >
+                          ← 返回
+                        </button>
+                      )}
+                      <span style={{ fontFamily: 'var(--plm-mono)', fontWeight: 600, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {selectedPath || '未选择文件'}
+                      </span>
+                      {activeAnchorInfo?.anchor && (
+                        <span className="plm-src-badge is-import" title="已定位锚点">
+                          #{activeAnchorInfo.anchor}{activeAnchorInfo.anchorLine ? ` · L${activeAnchorInfo.anchorLine}` : ''}
+                        </span>
+                      )}
+                    </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                       <button
                         className={`plm-btn plm-btn-sm ${fileView === 'preview' ? 'plm-btn-subtle' : ''}`}
@@ -1698,7 +2461,14 @@ export default function MemoryCenter() {
                     </div>
                   </div>
                   {fileView === 'preview' ? (
-                    <SimpleMarkdownPreview text={content} />
+                    <SimpleMarkdownPreview
+                      text={content}
+                      currentPath={selectedPath}
+                      fileMetaMap={fileMetaMap}
+                      resolvedLinks={activeFileLinks}
+                      activeAnchor={activeAnchorInfo}
+                      onNavigateLink={navigateMemoryLink}
+                    />
                   ) : (
                     <textarea
                       className="plm-textarea plm-textarea-mono"

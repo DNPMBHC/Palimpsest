@@ -1,8 +1,19 @@
 const MAX_VISIBLE_CHILDREN = 36;
 const MAX_VISIBLE_EDGES = 480;
-const CORE_NODE_LIMIT = 3;
-const INLINE_GROUP_LIMIT = 6;
+const CORE_NODE_LIMIT = 6;
+const DIRECT_OVERVIEW_LIMIT = 120;
+const MID_SCALE_LIMIT = 400;
+const DEEP_DIR_FOLD_THRESHOLD = 12;
+const INLINE_GROUP_LIMIT = 16;
 const TIER_ORDER = ['core', 'skill', 'external'];
+
+function pathSegments(node = {}) {
+  return String(node?.path || node?.id || '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .split('/')
+    .filter(Boolean);
+}
 
 function tierOf(node) {
   return TIER_ORDER.includes(node?.tier) ? node.tier : 'external';
@@ -145,9 +156,122 @@ function buildGraphHierarchy(graph = {}) {
   const groups = [...groupsByKey.values()]
     .map((entry) => ({ ...entry, nodes: entry.nodes.sort(compareNodes) }))
     .sort(compareGroups);
-  const inlineGroupLimit = nodes.length <= MAX_VISIBLE_CHILDREN
-    ? MAX_VISIBLE_CHILDREN
-    : INLINE_GROUP_LIMIT;
+
+  // 1. 常规规模（<= 120 篇）：直接展示全部真实记忆文件，让用户清楚看到所有聊天沉淀与记忆节点
+  if (nodes.length <= DIRECT_OVERVIEW_LIMIT) {
+    for (const entry of groups) {
+      for (const node of entry.nodes) {
+        roots.push(node.id);
+        pathByNodeId.set(node.id, [node.id]);
+      }
+    }
+    return {
+      roots,
+      itemById,
+      childrenById,
+      pathByNodeId,
+      aggregateIds,
+      sourceNodes: nodes,
+      sourceEdges: edges,
+    };
+  }
+
+  // 2. 中大规模（121 ~ 400 篇）：根目录永远直出；2 级目录 <= 24 篇直出，3 级及更深子目录 <= 12 篇直出，超出部分按真实目录名温和收纳
+  if (nodes.length <= MID_SCALE_LIMIT) {
+    const buildDirChildren = (parentId, members, depth, keyPrefix, parentPath) => {
+      if (members.length <= MAX_VISIBLE_CHILDREN) {
+        childrenById.set(parentId, members.map((n) => n.id));
+        for (const n of members) pathByNodeId.set(n.id, [...parentPath, n.id]);
+        return;
+      }
+      const chunks = splitIntoChunks(members, MAX_VISIBLE_CHILDREN);
+      const childIds = [];
+      chunks.forEach((chunk, index) => {
+        const ordinal = index + 1;
+        const childId = aggregateId('cluster', members[0]?.tier || 'external', `${keyPrefix}:${ordinal}`);
+        const childAgg = makeAggregate({
+          id: childId,
+          label: `${keyPrefix.split('/').pop() || '分组'} #${String(ordinal).padStart(2, '0')}`,
+          tier: members[0]?.tier || 'external',
+          group: members[0]?.group || 'OTHER',
+          children: [],
+          members: chunk,
+          kind: 'cluster',
+          depth,
+        });
+        itemById.set(childId, childAgg);
+        aggregateIds.add(childId);
+        childIds.push(childId);
+        for (const n of chunk) pathByNodeId.set(n.id, [...parentPath, childId, n.id]);
+        buildDirChildren(childId, chunk, depth + 1, `${keyPrefix}:${ordinal}`, [...parentPath, childId]);
+      });
+      childrenById.set(parentId, childIds);
+    };
+
+    for (const entry of groups) {
+      const rootLevel = [];
+      const dirBuckets = new Map();
+      for (const node of entry.nodes) {
+        const segs = pathSegments(node);
+        if (segs.length <= 1) {
+          rootLevel.push(node);
+        } else if (segs.length === 2) {
+          const dirKey = segs[0];
+          if (!dirBuckets.has(dirKey)) dirBuckets.set(dirKey, { depth: 2, nodes: [] });
+          dirBuckets.get(dirKey).nodes.push(node);
+        } else {
+          const dirKey = segs.slice(0, 2).join('/');
+          if (!dirBuckets.has(dirKey)) dirBuckets.set(dirKey, { depth: 3, nodes: [] });
+          dirBuckets.get(dirKey).nodes.push(node);
+        }
+      }
+
+      for (const node of rootLevel) {
+        roots.push(node.id);
+        pathByNodeId.set(node.id, [node.id]);
+      }
+
+      for (const [dirKey, bucket] of [...dirBuckets.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        const limit = bucket.depth === 2 ? 24 : DEEP_DIR_FOLD_THRESHOLD;
+        if (bucket.nodes.length <= limit) {
+          for (const node of bucket.nodes) {
+            roots.push(node.id);
+            pathByNodeId.set(node.id, [node.id]);
+          }
+          continue;
+        }
+        const dirName = dirKey.split('/').pop() || dirKey;
+        const dirId = aggregateId('dir', entry.tier, `${entry.group}:${dirKey}`);
+        const dirAgg = makeAggregate({
+          id: dirId,
+          label: `${dirName}/`,
+          tier: entry.tier,
+          group: entry.group,
+          children: [],
+          members: bucket.nodes,
+          kind: 'group',
+          depth: bucket.depth - 1,
+        });
+        itemById.set(dirId, dirAgg);
+        aggregateIds.add(dirId);
+        roots.push(dirId);
+        for (const node of bucket.nodes) pathByNodeId.set(node.id, [dirId, node.id]);
+        buildDirChildren(dirId, bucket.nodes, 1, dirKey, [dirId]);
+      }
+    }
+    return {
+      roots,
+      itemById,
+      childrenById,
+      pathByNodeId,
+      aggregateIds,
+      sourceNodes: nodes,
+      sourceEdges: edges,
+    };
+  }
+
+  // 3. 超大规模（> 400 篇）：按大类聚合总览并逐级分簇下钻，保障极端规模下的流畅度
+  const inlineGroupLimit = INLINE_GROUP_LIMIT;
 
   for (const entry of groups) {
     if (entry.nodes.length <= inlineGroupLimit) {
@@ -186,7 +310,7 @@ function buildGraphHierarchy(graph = {}) {
         const childId = aggregateId('cluster', entry.tier, `${entry.group}:${prefix}:${ordinal}`);
         const childAggregate = makeAggregate({
           id: childId,
-          label: `${['星域', '星群', '星簇'][Math.min(depth - 1, 2)]} ${String(ordinal).padStart(2, '0')}`,
+          label: `${entry.group} #${String(ordinal).padStart(2, '0')}`,
           tier: entry.tier,
           group: entry.group,
           children: [],

@@ -19,6 +19,7 @@ import { TemporalFactsStore } from './temporal-facts.mjs';
 import { recoverImportPublications } from './import-publisher.mjs';
 import { DreamEngine } from './dream-engine.mjs';
 import { createHostDreamModelCaller, isTrivialChatter, runMicroScribe } from './micro-scribe.mjs';
+import { listAuditReports, runRootCausePersonaAudit } from './curator-engine.mjs';
 
 const REFERENTIAL_RE = /(它|他|她|那个|这个|刚才|上次|那件事|后来|然后呢|展开说说|继续讲|怎么样了|结果呢)/;
 
@@ -139,9 +140,12 @@ export class MemoryBodyManager {
     this.recallCooldownBySession = new Map();
     // 潜意识微沉淀并发互斥锁 & 最近记录
     this.microScribeInFlight = new Set();
+    this.autoPersonaAuditInFlight = new Set();
     this.lastScribeByBody = new Map();
     this.scribeDebounceMs = Number(options.scribeDebounceMs ?? 15000);
-    this.autoDreamScribeThreshold = Number(options.autoDreamScribeThreshold ?? 5);
+    // 若显式传入 autoDreamScribeThreshold（如单测）则优先使用；否则与用户配置的 autoDreamStepInterval 联动
+    this.autoDreamScribeThreshold =
+      options.autoDreamScribeThreshold !== undefined ? Number(options.autoDreamScribeThreshold) : null;
     // 宿主服务提供者与日志（由 PalimpsestRuntime 绑定，供后台微沉淀与深层梦境调用真实 LLM）
     this.hostServicesProvider = typeof options.hostServicesProvider === 'function' ? options.hostServicesProvider : null;
     this.logger = options.logger || null;
@@ -178,9 +182,11 @@ export class MemoryBodyManager {
           ? existing.defaultBodyId
           : existing.bodies[0]?.id || null,
         defaultMergePolicy: existing.defaultMergePolicy || 'auto',
+        autoPrefetch: existing.autoPrefetch !== false,
         prefetchTopK: Number(existing.prefetchTopK ?? 5),
         prefetchTokenBudget: Number(existing.prefetchTokenBudget ?? 1500),
         autoDreamStepInterval: Number(existing.autoDreamStepInterval ?? 12),
+        personaAuditThreshold: Number(existing.personaAuditThreshold ?? 3),
         bodies: existing.bodies,
       };
     }
@@ -196,9 +202,11 @@ export class MemoryBodyManager {
       defaultMode: options.defaultMode || 'body',
       defaultBodyId: 'default',
       defaultMergePolicy: options.dreamMode || 'auto',
+      autoPrefetch: options.autoPrefetch !== undefined ? Boolean(options.autoPrefetch) : legacy.autoPrefetch !== false,
       prefetchTopK: Number(options.prefetchTopK ?? legacy.prefetchTopK ?? 5),
       prefetchTokenBudget: Number(options.prefetchTokenBudget ?? legacy.prefetchTokenBudget ?? 1500),
       autoDreamStepInterval: Number(options.dreamAutoStepInterval ?? legacy.dreamAutoStepInterval ?? 12),
+      personaAuditThreshold: Number(options.personaAuditThreshold ?? legacy.personaAuditThreshold ?? 3),
       bodies: [
         {
           id: 'default',
@@ -332,22 +340,80 @@ export class MemoryBodyManager {
     return includeResolved ? items : items.filter((f) => f.status !== 'resolved');
   }
 
-  async addFeedback(bodyId, { issue, context = '', source = 'chat' } = {}) {
+  /**
+   * 抓拍对话中触发不适反馈时的“案发现场证据”（近期真实双边对话 + 当轮动态召回文件 + 冻结前缀哈希）
+   */
+  captureFeedbackSnapshot(inst, sessionId = '') {
+    const sid = String(sessionId || '').trim();
+    if (!inst || !sid) return null;
+    const sessLog = inst.sessionTranscripts?.get(sid);
+    const turns = sessLog?.turns?.length
+      ? sessLog.turns.slice(-4).map((t) => ({ role: t.role, text: String(t.text || '').slice(0, 500), at: t.at || '' }))
+      : (inst.transcripts || []).slice(-4).map((t) => ({ role: t.role, text: String(t.content || '').slice(0, 500), at: t.timestamp || '' }));
+    const lastRecall = this.lastRecallBySession.get(sid);
+    const recalledPaths =
+      lastRecall && lastRecall.bodyId === inst.meta.id
+        ? [...new Set([...(lastRecall.results || []).map((r) => r.path), ...(lastRecall.facts || []).map((f) => f.source_path?.split('#')[0])].filter(Boolean))].slice(0, 8)
+        : [];
+    const frozen = this.frozenPrefixBySession.get(sid);
+    return {
+      sessionId: sid,
+      capturedAt: new Date().toISOString(),
+      prefixHash: frozen?.bodyId === inst.meta.id ? frozen.hash : '',
+      recalledPaths,
+      turns,
+    };
+  }
+
+  async addFeedback(bodyId, { issue, context = '', source = 'chat', sessionId = '', evidenceSnapshot = null } = {}) {
     const cleanIssue = String(issue || '').trim();
     if (!cleanIssue) throw new Error('反馈内容不能为空');
     const inst = await this.getBodyInstance(bodyId);
     const file = this._feedbackFile(inst);
     const items = readJsonSafe(file, []);
+    const snapshot = evidenceSnapshot || (sessionId ? this.captureFeedbackSnapshot(inst, sessionId) : null);
     const item = {
       id: `fb-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
       issue: cleanIssue.slice(0, 500),
       context: String(context || '').trim().slice(0, 800),
       source,
       status: 'pending',
+      ...(snapshot ? { evidenceSnapshot: snapshot } : {}),
       createdAt: new Date().toISOString(),
     };
     items.unshift(item);
     writeJsonAtomic(file, items.slice(0, 100));
+
+    // 攒满阈值后自动异步触发“无记忆独立根因诊疗提案（proposal）”，不直接覆写人设，待用户审阅 Diff 后一键采纳或驳回
+    const threshold = Number(this.config.personaAuditThreshold ?? 3);
+    const pendingItems = items.filter((f) => f.status !== 'resolved');
+    if (threshold > 0 && pendingItems.length >= threshold && !this.autoPersonaAuditInFlight.has(inst.meta.id)) {
+      const hostServices = this.hostServicesProvider ? this.hostServicesProvider() : null;
+      const existingReports = listAuditReports(this._auditReportsFile(inst));
+      const hasPendingProposal = existingReports.some((r) => r.status === 'pending_review');
+      if (hostServices?.llm && !hasPendingProposal) {
+        this.autoPersonaAuditInFlight.add(inst.meta.id);
+        Promise.resolve()
+          .then(() =>
+            runRootCausePersonaAudit({
+              hostServices,
+              bodyInstance: inst,
+              feedbackItems: pendingItems,
+              systemFrameworkPrompt: this.buildSystemFrameworkInstructions(inst.meta.name),
+              reportsFile: this._auditReportsFile(inst),
+              applyMode: 'proposal',
+              trigger: 'auto_threshold',
+            })
+          )
+          .catch((err) => {
+            this.logger?.warn?.('[palimpsest] 攒满反馈自动根因诊疗失败:', err?.message || err);
+          })
+          .finally(() => {
+            this.autoPersonaAuditInFlight.delete(inst.meta.id);
+          });
+      }
+    }
+
     return item;
   }
 
@@ -556,6 +622,9 @@ export class MemoryBodyManager {
     if (Number.isFinite(Number(patch.autoDreamStepInterval))) {
       this.config.autoDreamStepInterval = Math.max(3, Number(patch.autoDreamStepInterval));
     }
+    if (Number.isFinite(Number(patch.personaAuditThreshold))) {
+      this.config.personaAuditThreshold = Math.max(0, Math.floor(Number(patch.personaAuditThreshold)));
+    }
     this._saveRegistry();
     return this.getOverview();
   }
@@ -719,6 +788,16 @@ export class MemoryBodyManager {
     return this.getBodyInstance(st.bodyId);
   }
 
+  buildSystemFrameworkInstructions(agentName = '记忆助手') {
+    return [
+      `你当前作为拥有长期记忆的个人 AI「${agentName}」与用户对话。`,
+      '请保持自然、真诚与记忆连续性，优先依据下方核心记忆、目录索引与每轮自动关联的相关记忆作答。',
+      '【写记忆松绑】：日常对话中流露的生活细节、人际关系、情绪时刻与未完挂念会由后台潜意识引擎自动沉淀，你无需在正常聊天中频繁调用写文件工具，请专注自然对话本身；仅当用户明确要求“立刻记一下”或需要深入查阅特定历史文件时，再按需调用记忆工具。',
+      '【情感分寸感（Silent Grounding）】：记忆是你自然了解用户的底色，而不是炫耀或审讯档案——请将记住的细节自然融入关心与接话，不要生硬地报日期、文件路径或背诵档案，更不要在无关的轻松场合突兀揭开用户未主动提及的脆弱往事。',
+      '【风格反馈原则】：如果用户在对话中表达“这样说话我不舒服 / 太说教 / 语气太硬”等风格或情感反馈，请先自然顺应调整当下回复，并调用 `palimpsest_record_feedback` 记录这条反馈与语境——切勿直接往 `persona.md` 里追加“不要做 XX”的禁令补丁（后续将由客观整理 AI 从根因上为人设松绑）。',
+    ].join('\n');
+  }
+
   /**
    * 为指定会话渲染冻结核心记忆前缀（无记忆模式返回空字符串，0 Token 注入）
    * 同一会话内字节级冻结，确保 KV Prefix Cache 命中率最大化；中途写入通过 <memory_delta> 增量同步。
@@ -734,13 +813,7 @@ export class MemoryBodyManager {
     }
 
     const { stablePrefix, prefixHash } = inst.repo.compileFrozenSystemPrefix({
-      systemInstructions: [
-        `你当前作为拥有长期记忆的个人 AI「${inst.meta.name}」与用户对话。`,
-        '请保持自然、真诚与记忆连续性，优先依据下方核心记忆、目录索引与每轮自动关联的相关记忆作答。',
-        '【写记忆松绑】：日常对话中流露的生活细节、人际关系、情绪时刻与未完挂念会由后台潜意识引擎自动沉淀，你无需在正常聊天中频繁调用写文件工具，请专注自然对话本身；仅当用户明确要求“立刻记一下”或需要深入查阅特定历史文件时，再按需调用记忆工具。',
-        '【情感分寸感（Silent Grounding）】：记忆是你自然了解用户的底色，而不是炫耀或审讯档案——请将记住的细节自然融入关心与接话，不要生硬地报日期、文件路径或背诵档案，更不要在无关的轻松场合突兀揭开用户未主动提及的脆弱往事。',
-        '【风格反馈原则】：如果用户在对话中表达“这样说话我不舒服 / 太说教 / 语气太硬”等风格或情感反馈，请先自然顺应调整当下回复，并调用 `palimpsest_record_feedback` 记录这条反馈与语境——切勿直接往 `persona.md` 里追加“不要做 XX”的禁令补丁（后续将由客观整理 AI 从根因上为人设松绑）。',
-      ].join('\n'),
+      systemInstructions: this.buildSystemFrameworkInstructions(inst.meta.name),
       agentName: inst.meta.name,
     });
     this.frozenPrefixBySession.set(sid, {
@@ -805,6 +878,11 @@ export class MemoryBodyManager {
             `\n</open_loops>`
         );
       }
+    }
+
+    // 防线 0：尊重用户全局关闭自动预取（autoPrefetch === false 时仅交付增量变更与首轮未完挂念）
+    if (this.config.autoPrefetch === false) {
+      return parts.join('\n\n');
     }
 
     // 防线 1：纯寒暄/极短确认直接跳过检索，绝不硬凑噪声
@@ -968,7 +1046,7 @@ export class MemoryBodyManager {
         bodyInstance: inst,
         turns: deltaTurns,
         modelOverride,
-        addFeedback: (fb) => this.addFeedback(inst.meta.id, fb),
+        addFeedback: (fb) => this.addFeedback(inst.meta.id, { ...fb, sessionId: st.sessionId }),
         onDelta: (delta) => this.broadcastDelta(inst.meta.id, delta),
       });
 
@@ -983,9 +1061,13 @@ export class MemoryBodyManager {
           this.recordActivity(inst.meta.id, { paths: res.writtenPaths, kind: 'write', query: '潜意识微沉淀' });
         }
         inst.microScribeCountSinceDream += 1;
+        const effectiveDreamThreshold =
+          this.autoDreamScribeThreshold !== null
+            ? this.autoDreamScribeThreshold
+            : Number(this.config.autoDreamStepInterval ?? 12);
         if (
-          this.autoDreamScribeThreshold > 0 &&
-          inst.microScribeCountSinceDream >= this.autoDreamScribeThreshold &&
+          effectiveDreamThreshold > 0 &&
+          inst.microScribeCountSinceDream >= effectiveDreamThreshold &&
           !inst.dream.isRunning()
         ) {
           inst.microScribeCountSinceDream = 0;
@@ -1063,6 +1145,8 @@ export class MemoryBodyManager {
       coreFilesCount: coreFiles.length,
       overLimitCount: coreFiles.filter((f) => f.overLimit).length,
       pendingDreamCount: inst.dream.getPendingReviews().length,
+      pendingFeedbackCount: readJsonSafe(this._feedbackFile(inst), []).filter((f) => f.status !== 'resolved').length,
+      pendingAuditProposalCount: listAuditReports(this._auditReportsFile(inst)).filter((r) => r.status === 'pending_review').length,
       openLoopsCount: inst.facts.listOpenLoops({ status: 'open', limit: 10 }).length,
       lastScribe: this.lastScribeByBody.get(inst.meta.id) || null,
       indexStats: inst.index.getStats(),
@@ -1075,6 +1159,7 @@ export class MemoryBodyManager {
         autoPrefetch: this.config.autoPrefetch,
         prefetchTopK: this.config.prefetchTopK,
         autoDreamStepInterval: this.config.autoDreamStepInterval,
+        personaAuditThreshold: this.config.personaAuditThreshold,
       },
       bodies: this.listBodies(),
     };
@@ -1088,6 +1173,7 @@ export class MemoryBodyManager {
       autoPrefetch: this.config.autoPrefetch,
       prefetchTopK: this.config.prefetchTopK,
       autoDreamStepInterval: this.config.autoDreamStepInterval,
+      personaAuditThreshold: this.config.personaAuditThreshold,
       bodies: this.listBodies(),
     };
   }

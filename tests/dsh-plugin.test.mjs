@@ -123,7 +123,7 @@ test('DSH Manifest 契约与零运行时依赖校验', () => {
   assert.equal(pkg.name, 'palimpsest');
   assert.equal(pkg.license, 'GPL-3.0-only');
   assert.equal(pkg.dependencies, undefined, '插件不应声明任何外部运行时 dependencies');
-  assert.ok(pkg.engines?.dsh?.includes('0.2.0'));
+  assert.equal(pkg.engines?.dsh, '>=0.2.0-0 <0.3.0 || >=0.3.0-0 <0.4.0', '预发布 0.3 客户端也必须满足插件兼容范围');
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml');
   assert.equal(pkg.dsh?.client?.platform, 'web');
   assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-conversation'));

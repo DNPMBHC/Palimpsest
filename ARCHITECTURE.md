@@ -9,7 +9,7 @@ DeepSeek Harness Host (Node 24 / Cordis)
 ├── lib/index.js  <-- plugin/host/index.mjs + core/memory/* (零外部运行时依赖)
 │   ├── ctx.systemPrompt.section('palimpsest:core-memory')   # 冻结核心记忆 + 外部索引树（锁定 Prefix Cache）
 │   ├── ctx.on('session/event') -> ctx.systemPrompt.context  # 每轮用户消息自动三路混合预取 + 双时态事实
-│   ├── ctx.tools.register(...)                              # 7 个原生记忆工具（支持 Native / PTC / 并行只读）
+│   ├── ctx.tools.register(...)                              # 8 个原生记忆工具（支持 Native / PTC / 并行只读）
 │   └── ctx.connection.fetch.register('/api/palimpsest/rpc') # 受鉴权保护的精确 Fetch 通道（绝不占用 /api 共享拦截器）
 │
 DeepSeek Harness Client (Browser / Electron Renderer)
@@ -26,7 +26,7 @@ DeepSeek Harness Client (Browser / Electron Renderer)
    - `compileFrozenSystemPrefix()` 严格分离静态核心记忆与动态上下文，确保同一会话内 System Prefix 字节级不变，最大化 Prompt Cache 命中率。
 2. **L2 · `hybrid-index.mjs`（三路混合检索）**：
    - 使用 Node 22+/24 内置 `node:sqlite`，零外部原生编译依赖。
-   - 融合 **FTS5 `trigram`（含 2 字中文降级匹配）** + **CJK Bigram TF-IDF / 可选稠密向量** + **HippoRAG 2 Personalized PageRank（15 次迭代，阻尼系数 0.85）**，通过 Reciprocal Rank Fusion (RRF) 排序并按 Token 预算截断。
+   - 融合 **FTS5 `trigram`（含 2 字中文降级匹配）** + **内置 CJK Bigram TF-IDF 稀疏向量（预留可选 `embedder` 稠密向量接口，默认未接外部 Embedding 模型）** + **HippoRAG 2 Personalized PageRank（15 次迭代，阻尼系数 0.85，已排除原始导入切片枢纽防污染）**，通过 Reciprocal Rank Fusion (RRF) 排序并按 Token 预算截断。
 3. **L3 · `temporal-facts.mjs`（双时态事实层）**：
    - 维护 `(subject, predicate, object, valid_from, valid_to, recorded_at, status, superseded_by, source_path, source_quote)`。
    - 同主题冲突事实时自动将旧记录置为 `superseded`，支持完整演化链追溯与 JSON 备份恢复。

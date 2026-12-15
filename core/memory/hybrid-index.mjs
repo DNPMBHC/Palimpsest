@@ -409,7 +409,8 @@ export class HybridMemoryIndex {
    */
   async syncFromRepo(repo, { embedder = null, forceRebuild = false } = {}) {
     const t0 = Date.now();
-    const files = repo.listFiles({ includeAssets: false });
+    // 排除 reference/imports/ 机器运行日志，防止数 MB 的导入台账膨胀 SQLite chunks 并拖慢检索
+    const files = repo.listFiles({ includeAssets: false }).filter((f) => !/^reference\/imports\//i.test(f.path));
     const existingRows = this.db.prepare('SELECT path, content_hash FROM memory_files').all();
     const existingMap = new Map(existingRows.map((r) => [r.path, r.content_hash]));
     const currentSet = new Set(files.map((f) => f.path));
@@ -581,11 +582,11 @@ export class HybridMemoryIndex {
       let usedTokens = 0;
       const candidates = [];
       for (const file of repo.listFiles({ includeAssets: false })) {
-        if (!file.isMarkdown || ignored.has(file.path) || /(^|\/)MEMORY\.md$/i.test(file.path)) continue;
+        if (!file.isMarkdown || ignored.has(file.path) || /(^|\/)MEMORY\.md$/i.test(file.path) || /^reference\/imports\//i.test(file.path)) continue;
         for (const chunk of chunkMarkdown(repo.readFile(file.path).raw, file.path)) {
           const text = `${chunk.content} ${chunk.docDescription}`.toLowerCase();
           const score = terms.reduce((n, term) => n + (text.includes(term) ? 1 : 0), 0);
-          if (score) candidates.push({ ...chunk, id: chunk.contentHash, score, via: 'active-version', tokens: Math.ceil(chunk.content.length / 2) });
+          if (score) candidates.push({ ...chunk, id: chunk.contentHash, score, via: 'active-version', tokens: estimateTokens(chunk.content) });
         }
       }
       const results = [];
@@ -759,11 +760,12 @@ export class HybridMemoryIndex {
       chunksByPath.get(c.path).push(c);
     }
     const isDirIndexPath = (p) => /(^|\/)MEMORY\.md$/i.test(String(p || ''));
+    const isRawSourcePath = (p) => /^reference\/sources\//i.test(String(p || ''));
     const minPprFloor = strictMode ? 0.08 : 0;
     for (const [p, pScore] of pprRankedFiles.slice(0, 10)) {
       if (pScore < minPprFloor) continue;
-      // 目录索引 MEMORY.md 已常驻系统前缀目录树，不应借图谱度数挤占动态召回位
-      if (isDirIndexPath(p)) continue;
+      // 目录索引 MEMORY.md 与原始导入切片 reference/sources/ 不应借图谱度数挤占动态召回位
+      if (isDirIndexPath(p) || isRawSourcePath(p)) continue;
       const list = chunksByPath.get(p);
       if (list && list.length > 0) {
         // 超大汇总/时间轴枢纽文件（如 timeline/events.md）绝不盲塞首段标题，只有真实命中 FTS/向量才入选
@@ -824,7 +826,7 @@ export class HybridMemoryIndex {
     for (const id of candidateIds) {
       const c = chunkMap.get(id);
       if (!c) continue;
-      if (strictMode && isDirIndexPath(c.path)) continue;
+      if (strictMode && (isDirIndexPath(c.path) || isRawSourcePath(c.path))) continue;
       const item = toResultItem(c);
       // 严格模式下的敏感记忆语境克制：敏感记忆必须有直接强命中（不得靠弱图谱扩散意外翻出）
       if (strictMode && item.sensitive && item.viaGraphAssociation) continue;
@@ -968,6 +970,10 @@ export class HybridMemoryIndex {
     };
 
     for (const e of edges) {
+      // 排除原始导入窗口切片（reference/sources/）与导入日志作为 PPR 中继节点，避免星型枢纽污染图谱扩散
+      if (/^reference\/(sources|imports)\//i.test(e.source) || /^reference\/(sources|imports)\//i.test(e.target)) {
+        continue;
+      }
       // 正向引用权 1.0，反向引用权 0.65，使关联双向可联想
       addEdge(e.source, e.target, e.weight);
       addEdge(e.target, e.source, e.weight * 0.65);

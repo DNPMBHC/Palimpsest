@@ -32,16 +32,23 @@ export function isTrivialChatter(text = '') {
 }
 
 /**
- * 优先选择便宜快速的 Flash / Mini / Haiku 模型，找不到则回退宿主默认模型
+ * 优先选择便宜快速的轻量非推理模型（Flash / Mini / Haiku / Lite / deepseek-chat 等），
+ * 尽量避开高成本慢速推理模型（reasoner / r1 / o1 / o3 / thinking），找不到则回退宿主默认模型
  */
+const FAST_MODEL_RE = /flash|mini|haiku|lite|deepseek-chat|turbo|small/i;
+const SLOW_REASONING_RE = /reasoner|\br1\b|\bo1\b|\bo3\b|thinking/i;
+
 export async function pickFastModelRoute(hostServices = {}, modelOverride = null) {
   if (modelOverride?.provider && modelOverride?.model) return modelOverride;
   const { defaultSelection, options } = await listAvailableWorkModels(hostServices);
-  if (defaultSelection && /flash|mini|haiku|lite/i.test(defaultSelection.model)) {
+  if (defaultSelection && FAST_MODEL_RE.test(defaultSelection.model) && !SLOW_REASONING_RE.test(defaultSelection.model)) {
     return defaultSelection;
   }
-  const fast = (options || []).find((o) => /flash|mini|haiku|lite/i.test(o.model));
+  const fast = (options || []).find((o) => FAST_MODEL_RE.test(o.model) && !SLOW_REASONING_RE.test(o.model));
   if (fast) return { provider: fast.provider, model: fast.model };
+  const nonReasoning = (options || []).find((o) => !SLOW_REASONING_RE.test(o.model));
+  if (defaultSelection && !SLOW_REASONING_RE.test(defaultSelection.model)) return defaultSelection;
+  if (nonReasoning) return { provider: nonReasoning.provider, model: nonReasoning.model };
   return defaultSelection || (options?.[0] ? { provider: options[0].provider, model: options[0].model } : null);
 }
 
@@ -204,6 +211,7 @@ export async function runMicroScribe({
     modelOverride: route,
     maxTokens: 2048,
     temperature: 0.15,
+    reasoningEffort: 'low',
   });
 
   const parsed = extractJsonObject(text);
@@ -324,6 +332,23 @@ export async function runMicroScribe({
         bodyInstance.repo.writeFile(targetPath, doc, { autoCommit: false });
         writtenPaths.add(targetPath);
         deltaSummaries.push(`新建总结：${targetPath}`);
+        // 自动维护所属子目录 MEMORY.md 索引，防止新沉淀文件沦为孤岛或触发 MISSING_DIR_INDEX
+        const dir = path.posix.dirname(targetPath);
+        if (dir && dir !== '.') {
+          const dirIndexPath = `${dir}/MEMORY.md`;
+          const baseName = path.posix.basename(targetPath);
+          const entryLine = `- [${title.replace(/[\[\]]/g, '')}](${baseName}) — ${desc}`;
+          let idxRaw = '';
+          try {
+            idxRaw = bodyInstance.repo.readFile(dirIndexPath).raw;
+          } catch {
+            idxRaw = `# ${dir}\n\n自动维护的目录索引：\n`;
+          }
+          if (!idxRaw.includes(`(${baseName})`)) {
+            bodyInstance.repo.writeFile(dirIndexPath, `${idxRaw.trimEnd()}\n${entryLine}\n`, { autoCommit: false });
+            writtenPaths.add(dirIndexPath);
+          }
+        }
       } else if (upd.mode === 'update' && upd.old_snippet && existingRaw.includes(String(upd.old_snippet))) {
         const replaced = existingRaw.replace(String(upd.old_snippet), content);
         bodyInstance.repo.writeFile(targetPath, replaced, { autoCommit: false });
@@ -440,10 +465,16 @@ export async function createHostDreamModelCaller(hostServices, { modelOverride =
 
   return async ({ messages = [], tools = [] }) => {
     const sysMsg = messages.find((m) => m.role === 'system')?.content || '';
-    const historyText = messages
-      .filter((m) => m.role !== 'system')
-      .map((m) => {
-        if (m.role === 'tool') return `[tool_result:${m.tool_call_id || ''}]\n${m.content}`;
+    const nonSys = messages.filter((m) => m.role !== 'system');
+    // 对早于最近 2 条的 tool 返回体做摘要截断，避免多轮循环将大文件全文反复重传（O(N^2) Token 膨胀）
+    const recentCutoff = Math.max(1, nonSys.length - 2);
+    const historyText = nonSys
+      .map((m, idx) => {
+        if (m.role === 'tool') {
+          const raw = String(m.content || '');
+          const body = idx < recentCutoff && raw.length > 420 ? `${raw.slice(0, 360)}\n...（前轮工具返回共 ${raw.length} 字符，已折叠以节省 Token）` : raw;
+          return `[tool_result:${m.tool_call_id || ''}]\n${body}`;
+        }
         if (m.role === 'assistant' && m.tool_calls?.length) {
           return `[assistant_tool_calls]\n${JSON.stringify(m.tool_calls)}`;
         }
@@ -452,14 +483,21 @@ export async function createHostDreamModelCaller(hostServices, { modelOverride =
       .join('\n\n');
 
     const toolDesc = tools
-      .map((t) => `- ${t.function.name}: ${t.function.description} 参数: ${JSON.stringify(t.function.parameters?.required || [])}`)
+      .map((t) => {
+        const props = t.function.parameters?.properties || {};
+        const reqSet = new Set(t.function.parameters?.required || []);
+        const paramList = Object.entries(props)
+          .map(([k, v]) => `${k}${reqSet.has(k) ? '*' : '?'}(${v?.type || 'string'}${v?.description ? `: ${v.description}` : ''})`)
+          .join(', ');
+        return `- ${t.function.name}: ${t.function.description} 参数: { ${paramList} }`;
+      })
       .join('\n');
 
     const systemPrompt = `${sysMsg}
 
 额外执行协议（严格遵守）：
 1. 严禁修改 persona.md（人设由独立反馈反查流程维护）。
-2. 你当前可用的沙箱工具如下：
+2. 你当前可用的沙箱工具如下（带 * 为必填，带 ? 为可选）：
 ${toolDesc}
 3. 请仅输出合法 JSON：
    - 如需调用工具，输出：{"done": false, "summary": "", "tool_calls": [{"name": "工具名", "arguments": {...}}]}
@@ -471,6 +509,7 @@ ${toolDesc}
       modelOverride: route,
       maxTokens: 3000,
       temperature: 0.2,
+      reasoningEffort: 'low',
     });
 
     const parsed = extractJsonObject(text);

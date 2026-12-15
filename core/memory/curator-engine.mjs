@@ -17,8 +17,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { buildOrderedSegments, estimateSegmentBudget, isTrivialSegment } from './chat-importer.mjs';
-import { MemFsRepo, parseFrontmatter, serializeFrontmatter } from './fs-repo.mjs';
+import { buildOrderedSegments, compactPromptWindowText, estimateSegmentBudget, isTrivialSegment } from './chat-importer.mjs';
+import { MemFsRepo, parseFrontmatter, rewriteRelativeLinks, serializeFrontmatter } from './fs-repo.mjs';
 import { getWorkBudget } from './context-budget.mjs';
 import { ImportEvidenceStore, hashValue } from './import-store.mjs';
 import { isConfirmedImportFact, reconcileImport } from './import-reconciler.mjs';
@@ -38,9 +38,21 @@ function previousImportDraftRepo(instance, runId, publisher, reconciliation) {
     if (fs.existsSync(path.join(candidate.directory, 'journal.json'))) continue;
     const draft = new MemFsRepo({ memoryDir: path.join(candidate.directory, 'draft'), agentName: 'memory' });
     try {
-      const ledger = draft.readFile(`reference/imports/${runId}.md`).body;
-      const block = ledger.match(/^```json\n([\s\S]+)\n```\s*$/m);
-      if (!block || inputs(JSON.parse(block[1])) !== signature) continue;
+      let matched = false;
+      const sidecar = path.join(candidate.directory, 'reconciliation.json');
+      if (fs.existsSync(sidecar)) {
+        const saved = JSON.parse(fs.readFileSync(sidecar, 'utf8'));
+        matched = inputs(saved) === signature;
+      } else {
+        const ledgerFile = draft.readFile(`reference/imports/${runId}.md`);
+        if (ledgerFile.meta?.reconciliation_signature === signature) {
+          matched = true;
+        } else {
+          const block = ledgerFile.body.match(/^```json\n([\s\S]+)\n```\s*$/m);
+          matched = Boolean(block && inputs(JSON.parse(block[1])) === signature);
+        }
+      }
+      if (!matched) continue;
       const before = new MemFsRepo({ memoryDir: path.join(candidate.directory, 'before'), agentName: 'memory' });
       if (before.listFiles({ includeAssets: false }).length !== publisher.base.size) continue;
       if ([...publisher.base].every(([rel, raw]) => before.readFile(rel).raw === raw)) return draft;
@@ -513,7 +525,7 @@ const MAP_EXTRACT_SYSTEM_PROMPT = `你是一个客观、细致、零情绪包袱
    - events：凡是值得以后回溯的讨论主题、生活经历、项目进展、架构决策、创作构思、问题攻关或重要结论，都应记录为带日期（YYYY-MM-DD）、完整主语、具体经过（detail）与简短原文依据（quote）的事件；标注 salience(low|medium|high)、tone、sensitive(仅私密脆弱/创伤往事为 true) 与 entities。
    - profileNotes：提炼这段对话体现出的用户兴趣领域、专业方向、审美偏好、价值观念、思维习惯或长期关注点。
    - facts：提炼明确的属性/状态/关系/工具偏好/项目定位（subject + predicate + object + valid_from）。
-   - entities：识别值得独立建档检索的人物（person）、项目/作品（project）或持续关注主题（topic），给简短 slug、定位与要点。
+   - entities：识别真正值得独立建档检索的人物（person）、项目/作品（project）或持续关注主题（topic），给简短 slug、定位与要点。若提供了“已有实体规范名录”，遇到同一人物/项目/主题时必须优先复用已有名称与 slug；切勿把一次性排错词、泛泛的日常名词或随口一提的零碎概念单独建档为 topic。
    - openLoops：尚未完结、带时间预期或待推进的计划/挂念（最多 2 条）。
 3. 情感与相处核心（emotionalCore）：记录具体情境下的真实共鸣、深度交流瞬间、幽默默契或情绪波动；如用户表达对 AI 说话方式的不舒服或纠正，记入 frictionHints。严禁把一次性吐槽写死成刻板禁令！
 4. 沟通阶段与初期性格线索（styleAndEra）：只要本段有 2 轮及以上实质对话，就请客观记录该时期用户的聊天习惯、表达特征、思考节奏以及最自然融洽的 AI 互动方式（及相对更早期的变化趋势），方便构建“早期对话特征与演进记忆”。
@@ -597,30 +609,45 @@ const EVOLUTION_ARCHIVE_SYSTEM_PROMPT = `你是一个敏锐、克制的「沟通
   ]
 }`;
 
-const ROOT_CAUSE_AUDIT_SYSTEM_PROMPT = `你是一个完全无记忆、零人设包袱、高度客观的「记忆与人设根因诊疗 AI」。
-当用户觉得他的记忆 AI 说话别扭、太端着、爱说教、冷漠、或者不像自然人时，传统做法是往人设里追加一条“不要这样说”的禁令——这只会把人设堆成越来越紧的枷锁！
+const ROOT_CAUSE_AUDIT_SYSTEM_PROMPT = `你是一个完全无记忆、零人设包袱、高度客观的「记忆与人设根因诊疗 AI」（独立无状态审计器）。
+当用户觉得他的记忆 AI 说话别扭、太端着、爱说教、冷漠、或者不像自然人时，传统做法（如往人设里追加一条“用户不喜欢 XX / 不要这样说”的负面禁令）只会把系统提示词堆成越来越紧的枷锁！
 
-你的职责恰恰相反：**追根溯源 + 做减法与松绑**。
+你的职责恰恰相反：**像调试源代码一样追根溯源 + 做减法与底层松绑**。
 你会拿到：
-1. 用户提出的不适反馈或选中的别扭对话片段；
-2. 该记忆 AI 当前的全部核心人设文件（persona.md、human.md、relationship/* 等）。
+1. 用户的不适反馈，以及事发当下的**案发现场对话原文**与**当轮被召回的记忆文件**；
+2. 该记忆 AI 当前生效的**全部核心记忆与人设文件（带行号）**、关系文件、以及只读的框架系统指令参考（框架指令不可修改，仅用于判断是否存在规则叠加冲突）。
 
-请按以下原则深度诊断并直接给出修订后的文件内容：
-1. **根因反查（Root-Cause Diagnosis）**：明确指出是哪个文件的哪一句话、哪条过于绝对化的设定、或哪两条相互冲突的旧规则，导致了记忆 AI 在这种语境下那样说话。
-2. **优先做减法与语境松绑（De-fossilization）**：
-   - 删除过时、僵硬、重复或制造压迫感的条款；
-   - 将绝对化指令（例如“始终简洁理性、直接指出问题”）软化为有情感弹性的语境描述（例如“讨论技术或工作方案时直截了当；日常闲聊或情绪倾诉时先自然陪伴，不急着给建议”）；
-   - **严禁只是在文件末尾叠加“不要做 XX / 禁止 XX”的补丁列表！**
-   - 保持 \`persona.md\` 简短、轻盈、有呼吸感，把具体过往细节下沉到外部记忆文件。
-3. 保留原有有效信息，不破坏 YAML frontmatter。
-4. 仅输出一个合法的 JSON 对象：
+请按以下原则深度诊断并给出修订方案：
+1. **逐字根因反查（Causal Attribution）**：
+   - 对照案发现场里 AI 的具体原话，精准定位是哪个文件的哪一句原文（\`exactQuote\` 必须逐字摘自给定文件，禁止编造）引发了这种说话方式；
+   - 明确归类根因类型 \`causeCategory\`：
+     - \`rigid_rule\`：绝对化/强硬指令（如“始终理性、直接指出问题”）
+     - \`rule_conflict\`：多条设定或跨文件规则互相打架
+     - \`stale_label\`：\`human.md\` 或外部记忆里的过时/刻板标签误导了 AI 语气
+     - \`example_bias\`：人设里的对话示例或口癖权重过重导致僵硬模仿
+     - \`prompt_interaction\`：人设条款与系统框架指令叠加放大了说教感/距离感
+   - 用 \`causalChain\` 清晰说明“该条设定 → 如何推导出案发现场里的那句表达”。
+2. **优先做减法与底层重构（严禁 Letta 式负面补丁）**：
+   - \`remedyType\` 仅限：\`delete\`（直接删除多余枷锁）、\`soften\`（将绝对指令软化为有情感弹性的语境描述）、\`reframe\`（重塑底层动机/关系视角，而非加“不要做 XX”的禁令）、\`demote\`（把具体过往细节从 \`persona.md\` 下沉到外部记忆）；
+   - **硬红线：严禁在文件末尾追加“不要做 XX / 禁止 XX / 避免 XX / 用户不喜欢 XX”的负面禁令清单！**
+   - 尽量让 \`persona.md\` 更轻盈、简短、有呼吸感，保留原有有效 YAML frontmatter。
+3. 仅输出一个合法的 JSON 对象（不要额外 Markdown 说明）：
 {
-  "summary": "用 2-3 句通俗中文说明找到了什么根因、如何为人设松了绑",
+  "summary": "用 2-3 句通俗中文说明找到了什么根因、如何从源头松了绑",
   "rootCauses": [
-    { "file": "persona.md", "quote": "引发问题的原文句子或旧规则", "reason": "为什么这条设定会导致 AI 在该场景下说出令人不适的话" }
+    {
+      "file": "persona.md",
+      "exactQuote": "引发问题的原文逐字句子",
+      "causeCategory": "rigid_rule | rule_conflict | stale_label | example_bias | prompt_interaction",
+      "causalChain": "这条设定如何一步步导致 AI 在案发现场说出了让用户不适的话"
+    }
   ],
   "changes": [
-    { "type": "remove | soften | reorganize", "file": "persona.md", "explanation": "删除/软化/重组了什么" }
+    {
+      "type": "delete | soften | reframe | demote",
+      "file": "persona.md",
+      "explanation": "删除/软化/重塑/下沉了什么"
+    }
   ],
   "fileUpdates": [
     { "path": "persona.md", "content": "修订后的完整 Markdown 文件内容（含 frontmatter）" }
@@ -892,6 +919,7 @@ export function archiveCoreSnapshot(repo, relPath, existingRaw, { reason = '', p
     ? ['归档', '历史人设', '早期性格', '演变快照']
     : ['归档', '早期核心记忆', '用户画像历史', '演变快照'];
 
+  const bodyRewritten = rewriteRelativeLinks(bodyClean, norm, archivePath);
   const archiveContent = serializeFrontmatter(
     {
       name: `${stem}-snapshot-${today}`,
@@ -907,7 +935,7 @@ export function archiveCoreSnapshot(repo, relPath, existingRaw, { reason = '', p
       reason ? `> 归档说明：${reason}` : '> 归档说明：随着对话与认知演进，将旧版核心内容沉淀为可检索的历史记忆。',
       meta?.description ? `> 原描述：${meta.description}` : '',
       '',
-      bodyClean,
+      bodyRewritten,
       '',
     ]
       .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
@@ -1599,12 +1627,30 @@ export async function extractMemoriesFromConversations({
     callJson: async (opts) => { const response = await phaseGate.run(() => callWorkModel({ ...opts, modelOverride, signal })); usedRoute = response.route; return extractJsonObject(response.text); },
     checkpoint: phaseGate.checkpoint, onProgress: (p) => onProgress({ ...p, current: completedMapCount, total: totalSteps, archivedSegments: archivedSegmentsCount }) });
 
+  // 从当前记忆体收集紧凑的已有实体规范名录（Top 60），在并行窗口提取前注入以防同一人物/项目分裂成多个分身文件
+  const canonicalGlossaryLines = [];
+  try {
+    const existingFiles = bodyInstance.repo
+      .listFiles({ includeAssets: false })
+      .filter((f) => /^(reference\/people|projects|reference\/topics)\//i.test(f.path) && !/(^|\/)MEMORY\.md$/i.test(f.path))
+      .sort((a, b) => (b.chars || 0) - (a.chars || 0))
+      .slice(0, 60);
+    for (const f of existingFiles) {
+      const kind = f.path.startsWith('reference/people/') ? 'person' : f.path.startsWith('projects/') ? 'project' : 'topic';
+      const slug = path.posix.basename(f.path, '.md');
+      canonicalGlossaryLines.push(`- [${kind}] ${f.name || slug} (slug: ${slug})`);
+    }
+  } catch { /* ignore */ }
+  const canonicalGlossaryHint = canonicalGlossaryLines.length > 0
+    ? `\n已有实体规范名录（如命中同一对象请直接复用名称与 slug）：\n${canonicalGlossaryLines.join('\n')}\n`
+    : '';
+
   const extractWindow = createImportWindowExtractor({ store: evidenceStore, runId, config: importConfig, normalize: normalizeExtractedCard,
     signal, checkpoint: phaseGate.checkpoint, reviewWindow, onExtracted: persistExtractedWindow,
     onProgress: (progress) => onProgress({ current: completedMapCount, total: totalSteps, phaseCurrent: completedMapCount, phaseTotal: segments.length, ...progress }),
     callModel: async (window, controls) => {
       const response = await phaseGate.run(() => callWorkModel({ systemPrompt: MAP_EXTRACT_SYSTEM_PROMPT,
-        userPrompt: `对话标题：${window.title}\n窗口身份：${window.windowId}\n时间跨度：${window.startTime || '未知'} ~ ${window.endTime || '未知'}\n=== 对话原文 ===\n${window.text}`,
+        userPrompt: `对话标题：${window.title}\n窗口身份：${window.windowId}\n时间跨度：${window.startTime || '未知'} ~ ${window.endTime || '未知'}${canonicalGlossaryHint}\n=== 对话原文 ===\n${compactPromptWindowText(window.text)}`,
         modelOverride, maxTokens: Number(modelInfo?.contextWindow || modelInfo?.maxInputTokens || 32768) > 32768 ? 16384 : 8192, signal, ...controls }), { deferPause: true });
       usedRoute = response.route;
       return extractJsonObject(response.text);
@@ -2303,6 +2349,13 @@ export async function extractMemoriesFromConversations({
           );
         }
 
+        const entityById = new Map(allEntities.map((e) => [e.entityId, e]));
+        const makeEpEntityLink = (toPath, label) => {
+          let rel = path.posix.relative(path.posix.dirname(epPath), toPath);
+          if (!rel.startsWith('.')) rel = `./${rel}`;
+          return `[${String(label || path.posix.basename(toPath, '.md')).replace(/[\[\]]/g, '')}](${rel})`;
+        };
+
         const blocks = [];
         let monthUpdated = false;
         for (const ev of evList) {
@@ -2314,6 +2367,10 @@ export async function extractMemoriesFromConversations({
           const sensitive = Boolean(ev.sensitive);
           const entities = Array.isArray(ev.entities) ? ev.entities.map((x) => String(x).trim()).filter(Boolean) : [];
           const quote = String(ev.quote || '').trim();
+          const linkedArchives = [...new Set(ev.entityIds || [])]
+            .map((eid) => entityById.get(eid))
+            .filter((ent) => ent?.targetPath)
+            .map((ent) => makeEpEntityLink(ent.targetPath, ent.name || ent.mention || ent.role));
 
           const lines = [
             `<a id="${ev.anchor}"></a>`,
@@ -2322,6 +2379,7 @@ export async function extractMemoriesFromConversations({
             `- **客观经过**：${detail}`,
             `- **来源对话**：《${ev.sourceTitle || '历史导入'}》`,
           ];
+          if (linkedArchives.length > 0) lines.push(`- **关联档案**：${linkedArchives.join('、')}`);
           if (ev.windowId && ev.sourceQuality !== 'legacy') lines.push(`- **原始语境**：[来源](../sources/${ev.windowId}.md)；${ev.contextKind || 'reported'}`);
           if (ev.sourceQuality === 'legacy') lines.push('- **来源完整性**：旧分析存档缺少原始聊天，保留待核对。');
           if (quote) lines.push(`- **原文依据**：“${quote}”`);
@@ -2473,8 +2531,50 @@ export async function extractMemoriesFromConversations({
       publishRepo.writeFile(rel, serializeFrontmatter({ name: window.windowId, description: '可回读的历史聊天原始语境', source_quality: window.sourceQuality }, `# 原始聊天语境\n\n${window.text}\n`), { autoCommit: false });
       markWritten(rel);
     }
+    // 将巨型机器归并 JSON 移出 Markdown 记忆仓，存放到插件私有 stateDir/import-ledgers/ 与发布草稿侧车文件
+    const reconciliationSignature = hashValue([reconciliation.entities, reconciliation.events, reconciliation.facts]);
+    const privateLedgerDir = path.join(bodyInstance.stateDir, 'import-ledgers');
+    try {
+      fs.mkdirSync(privateLedgerDir, { recursive: true });
+      fs.writeFileSync(path.join(privateLedgerDir, `${runId}.json`), JSON.stringify(reconciliation), { mode: 0o600 });
+      fs.writeFileSync(path.join(publisher.root, 'reconciliation.json'), JSON.stringify(reconciliation), { mode: 0o600 });
+    } catch { /* non-fatal private ledger write */ }
+
     const ledgerPath = `reference/imports/${runId}.md`;
-    publishRepo.writeFile(ledgerPath, serializeFrontmatter({ name: runId, description: '完整观察、身份决定与存疑记录' }, `# 导入证据与成果账本\n\n\`\`\`json\n${JSON.stringify(reconciliation, null, 2)}\n\`\`\`\n`), { autoCommit: false });
+    const entityIndexLines = allEntities.slice(0, 80).map((ent) => {
+      let rel = ent.targetPath ? path.posix.relative('reference/imports', ent.targetPath) : '';
+      if (rel && !rel.startsWith('.')) rel = `./${rel}`;
+      const label = String(ent.name || ent.mention || ent.role || ent.entityId).replace(/[\[\]]/g, '');
+      return rel ? `- [${label}](${rel})（${ent.type || 'entity'} · ${ent.resolution || 'unresolved'}）` : `- ${label}`;
+    });
+    const unverifiedFactLines = (reconciliation.facts || [])
+      .filter((f) => !isConfirmedImportFact(f))
+      .slice(0, 120)
+      .map((f) => `- [${f.resolution || 'unverified'}${f.contextKind ? ` / ${f.contextKind}` : ''}] ${f.subject || '未解析主体'} · ${f.predicate || ''} = ${f.object || ''}`);
+    const summaryDoc = [
+      `# 导入成果摘要（${runId}）`,
+      '',
+      `- **导入对话数**：${orderedConversations.length}`,
+      `- **归并实体数**：${allEntities.length}（合并重定向 ${reconciliation.redirects?.length || 0} 项）`,
+      `- **情景事件数**：${allEvents.length}`,
+      `- **结构化事实数**：${allFacts.length}`,
+      `- **完整机器账本**：已隔离存储于插件私有目录 \`import-ledgers/${runId}.json\`（不再膨胀 Git 记忆仓与检索索引）`,
+      ...(entityIndexLines.length ? ['', '## 本次涉及实体档案', ...entityIndexLines] : []),
+      ...(unverifiedFactLines.length ? ['', '## 待核实与存疑事实（未进入正式事实库）', ...unverifiedFactLines] : []),
+      '',
+    ].join('\n');
+    publishRepo.writeFile(
+      ledgerPath,
+      serializeFrontmatter(
+        {
+          name: runId,
+          description: `导入成果摘要（${orderedConversations.length} 条对话 / ${allEntities.length} 个实体 / ${allEvents.length} 条事件）`,
+          reconciliation_signature: reconciliationSignature,
+        },
+        summaryDoc
+      ),
+      { autoCommit: false }
+    );
     markWritten(ledgerPath);
     for (const entity of allEntities) {
       if (!entity.targetPath || !writtenSet.has(entity.targetPath)) throw new Error('存在尚未生成档案的实体，保留草稿等待重试');
@@ -2646,8 +2746,109 @@ export async function importFromArchiveFolder({
   });
 }
 
+const NEGATIVE_PATCH_RE = /(?:不要|严禁|禁止|切忌|切勿|绝不|避免|不得|别再|用户不喜欢|勿使用|不要再)/;
+
 /**
- * 流水线 2：无记忆工作 AI 根因反查 + 人设松绑诊疗
+ * 逐字核验审查 AI 报告的根因引用是否真实存在于目标文件中，并标出精确行号
+ */
+function verifyRootCauseQuotes(rawRootCauses = [], docMap = new Map()) {
+  return (Array.isArray(rawRootCauses) ? rawRootCauses : []).map((rc) => {
+    const file = String(rc?.file || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    const quote = String(rc?.exactQuote || rc?.quote || '').trim();
+    const reason = String(rc?.causalChain || rc?.reason || '').trim();
+    const causeCategory = String(rc?.causeCategory || 'rigid_rule').trim();
+    const raw = docMap.get(file) || '';
+    let verified = false;
+    let lineRange = '';
+    if (raw && quote) {
+      const idx = raw.indexOf(quote);
+      if (idx >= 0) {
+        verified = true;
+        const startLine = raw.slice(0, idx).split('\n').length;
+        const endLine = startLine + quote.split('\n').length - 1;
+        lineRange = startLine === endLine ? `L${startLine}` : `L${startLine}-L${endLine}`;
+      } else {
+        // 宽松行内子串核验（容忍模型去掉前缀 '- ' 或引号）
+        const cleanQ = quote.replace(/^[-*>\s"'“”]+|["'“”\s]+$/g, '');
+        if (cleanQ.length >= 4) {
+          const lines = raw.split('\n');
+          const hit = lines.findIndex((l) => l.includes(cleanQ));
+          if (hit >= 0) {
+            verified = true;
+            lineRange = `L${hit + 1}`;
+          }
+        }
+      }
+    }
+    return {
+      file,
+      quote,
+      exactQuote: quote,
+      causeCategory,
+      causalChain: reason,
+      reason,
+      verified,
+      lineRange,
+    };
+  });
+}
+
+/**
+ * 反 Letta 负面补丁硬守卫：比对修订前后文本，拦截偷偷往 persona.md 堆砌“不要/禁止”负面禁令的行为
+ */
+function inspectAntiPatchGuardrail(beforeRaw = '', afterRaw = '', relPath = '') {
+  const beforeLines = new Set(
+    String(beforeRaw || '')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+  );
+  const afterLines = String(afterRaw || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const addedLines = afterLines.filter((l) => !beforeLines.has(l));
+  const negativeAdded = addedLines.filter((l) => NEGATIVE_PATCH_RE.test(l));
+  const beforeChars = String(beforeRaw || '').length;
+  const afterChars = String(afterRaw || '').length;
+  const charDelta = afterChars - beforeChars;
+  const warnings = [];
+  if (relPath.toLowerCase() === 'persona.md') {
+    if (negativeAdded.length >= 2) {
+      warnings.push(`检测到 persona.md 新增了 ${negativeAdded.length} 条负面禁令式条款（疑似补丁堆砌），建议改为删减或正面重塑动机`);
+    }
+    if (beforeChars > 200 && charDelta > Math.max(300, Math.floor(beforeChars * 0.35))) {
+      warnings.push(`persona.md 字数净增 +${charDelta} 字符，偏离“做减法与松绑”原则`);
+    }
+  }
+  return {
+    path: relPath,
+    beforeChars,
+    afterChars,
+    charDelta,
+    addedLineCount: addedLines.length,
+    negativeAddedCount: negativeAdded.length,
+    negativeAddedSamples: negativeAdded.slice(0, 4),
+    passed: warnings.length === 0,
+    warnings,
+  };
+}
+
+function buildCompactLineDiff(beforeRaw = '', afterRaw = '') {
+  const beforeLines = String(beforeRaw || '').split('\n');
+  const afterLines = String(afterRaw || '').split('\n');
+  const beforeSet = new Set(beforeLines);
+  const afterSet = new Set(afterLines);
+  return {
+    removedLines: beforeLines.filter((l) => l.trim() && !afterSet.has(l)).slice(0, 40),
+    addedLines: afterLines.filter((l) => l.trim() && !beforeSet.has(l)).slice(0, 40),
+  };
+}
+
+/**
+ * 流水线 2：无记忆独立审查 AI 根因反查 + 人设松绑诊疗
+ * - 物理隔离：仅通过 callStatelessWorkModel 调用，绝不注入任何记忆体 session/persona
+ * - 支持 applyMode: 'auto'（直接归档并写入）| 'proposal'（生成待审批 Diff 提案，由用户确认后调用 applyPersonaAuditReport）
  */
 export async function runRootCausePersonaAudit({
   hostServices,
@@ -2655,8 +2856,11 @@ export async function runRootCausePersonaAudit({
   userNote = '',
   feedbackItems = [],
   sampleConversations = [],
+  systemFrameworkPrompt = '',
   modelOverride = null,
   reportsFile = '',
+  applyMode = 'auto',
+  trigger = 'manual',
   signal,
 }) {
   const readIfExists = (rel) => {
@@ -2667,15 +2871,71 @@ export async function runRootCausePersonaAudit({
     }
   };
 
-  // 收集核心人设与风格相关文件
-  const candidatePaths = ['persona.md', 'human.md', 'style.md', 'relationship/resonance.md', 'relationship/moments.md'];
-  const coreDocs = [];
-  for (const p of candidatePaths) {
-    const raw = readIfExists(p);
-    if (raw) coreDocs.push({ path: p, raw: raw.slice(0, 6000) });
+  // 1. 全景收集：所有实际进入冻结前缀的 core 层文件 + relationship/* + 案发现场当轮召回的外部记忆文件
+  const allFiles = bodyInstance.repo.listFiles({ includeAssets: false }).filter((f) => f.isMarkdown);
+  const corePaths = allFiles
+    .filter((f) => f.tier === 'core' && f.path.toLowerCase() !== 'memory.md')
+    .map((f) => f.path);
+  const relPaths = allFiles
+    .filter((f) => /^relationship\//i.test(f.path) && !/(^|\/)MEMORY\.md$/i.test(f.path))
+    .map((f) => f.path);
+  const recalledFromFeedback = new Set();
+  for (const fb of feedbackItems || []) {
+    for (const p of fb?.evidenceSnapshot?.recalledPaths || []) {
+      const clean = String(p || '').split('#')[0].trim();
+      if (clean && !/(^|\/)MEMORY\.md$/i.test(clean)) recalledFromFeedback.add(clean);
+    }
   }
 
-  // 构建对话样本摘要（如有用户勾选的别扭对话）
+  const orderedCandidatePaths = [
+    ...new Set([
+      'persona.md',
+      'human.md',
+      'style.md',
+      ...corePaths,
+      ...relPaths,
+      ...[...recalledFromFeedback].slice(0, 6),
+    ]),
+  ];
+
+  const coreDocs = [];
+  const docMap = new Map();
+  for (const p of orderedCandidatePaths) {
+    const raw = readIfExists(p);
+    if (!raw) continue;
+    docMap.set(p, raw);
+    const isCore = corePaths.includes(p) || /^(persona|human|style)\.md$/i.test(p);
+    const numbered = raw
+      .slice(0, isCore ? 6000 : 2400)
+      .split('\n')
+      .map((line, idx) => `${idx + 1}: ${line}`)
+      .join('\n');
+    coreDocs.push({
+      path: p,
+      scope: isCore ? '核心提示词/人设层' : /^relationship\//i.test(p) ? '关系层' : '案发现场召回记忆',
+      numbered,
+    });
+  }
+
+  // 2. 构建案发现场与对话样本
+  const feedbackBlocks = (feedbackItems || []).map((f, i) => {
+    const lines = [
+      `${i + 1}. [${f.createdAt?.slice(0, 10) || ''}] 反馈问题：${f.issue}`,
+      `   语境说明：${f.context || '无'}`,
+    ];
+    const snap = f?.evidenceSnapshot;
+    if (snap?.turns?.length > 0) {
+      lines.push('   案发现场真实对话：');
+      for (const t of snap.turns.slice(-4)) {
+        lines.push(`     - [${t.role === 'user' ? '用户' : bodyInstance.meta.name}] ${String(t.text || '').slice(0, 360)}`);
+      }
+    }
+    if (snap?.recalledPaths?.length > 0) {
+      lines.push(`   当轮动态召回的记忆文件：${snap.recalledPaths.join(', ')}`);
+    }
+    return lines.join('\n');
+  });
+
   const sampleBlocks = [];
   for (const conv of sampleConversations || []) {
     const tail = (conv.messages || []).slice(-16);
@@ -2686,54 +2946,201 @@ export async function runRootCausePersonaAudit({
   }
 
   const promptParts = [
-    `目标记忆 AI 名称：${bodyInstance.meta.name}`,
+    `目标记忆 AI 名称：${bodyInstance.meta.name}（注意：你是完全独立的无记忆审计员，请保持绝对客观，切勿代入该 AI 的语气）`,
     '',
     '=== 用户本次表达的感受 / 调整诉求 ===',
-    userNote ? userNote : '（未单独填写，请结合下方历史反馈线索与当前人设主动排查可能存在的僵硬规则或冲突条款）',
+    userNote ? userNote : '（未单独填写，请结合下方案发现场与当前人设主动排查可能存在的僵硬规则、跨文件冲突或过时标签）',
     '',
-    '=== 待处理的对话不适/反馈线索 ===',
-    feedbackItems.length > 0
-      ? feedbackItems.map((f, i) => `${i + 1}. [${f.createdAt?.slice(0, 10) || ''}] 反馈：${f.issue}\n   语境：${f.context || '无'}`).join('\n')
-      : '（暂无历史反馈线索）',
+    '=== 待处理的对话不适反馈与案发现场证据 ===',
+    feedbackBlocks.length > 0 ? feedbackBlocks.join('\n\n') : '（暂无历史反馈线索）',
   ];
 
   if (sampleBlocks.length > 0) {
     promptParts.push('', '=== 用户勾选的真实对话片段 ===', sampleBlocks.join('\n\n---\n\n').slice(0, 8000));
   }
 
+  if (systemFrameworkPrompt) {
+    promptParts.push(
+      '',
+      '=== 插件只读框架指令参考（不可修改，仅用于判断人设条款是否与框架指令叠加放大） ===',
+      String(systemFrameworkPrompt).slice(0, 1600)
+    );
+  }
+
   promptParts.push(
     '',
-    '=== 该记忆 AI 当前的核心人设与关系记忆文件 ===',
-    coreDocs.map((d) => `--- FILE: ${d.path} ---\n${d.raw}`).join('\n\n')
+    '=== 该记忆 AI 当前生效的记忆与人设文件（带行号） ===',
+    coreDocs.map((d) => `--- FILE: ${d.path} (${d.scope}) ---\n${d.numbered}`).join('\n\n')
   );
 
-  const { text, route } = await callStatelessWorkModel(hostServices, {
-    systemPrompt: ROOT_CAUSE_AUDIT_SYSTEM_PROMPT,
-    userPrompt: promptParts.join('\n'),
-    modelOverride,
-    maxTokens: 6144,
-    temperature: 0.2,
-    signal,
-  });
+  const callAuditOnce = async (extraDirective = '') => {
+    const { text, route } = await callStatelessWorkModel(hostServices, {
+      systemPrompt: ROOT_CAUSE_AUDIT_SYSTEM_PROMPT,
+      userPrompt: extraDirective ? `${promptParts.join('\n')}\n\n=== 纠偏复审要求 ===\n${extraDirective}` : promptParts.join('\n'),
+      modelOverride,
+      maxTokens: 6144,
+      temperature: 0.2,
+      reasoningEffort: 'high',
+      signal,
+    });
+    return { diagnosis: extractJsonObject(text), route };
+  };
 
-  const diagnosis = extractJsonObject(text);
-  const updates = Array.isArray(diagnosis?.fileUpdates) ? diagnosis.fileUpdates : [];
+  let { diagnosis, route } = await callAuditOnce();
+
+  const normalizeProposedUpdates = (diag) => {
+    const rawUpdates = Array.isArray(diag?.fileUpdates) ? diag.fileUpdates : [];
+    const list = [];
+    for (const u of rawUpdates) {
+      const rel = String(u?.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!rel || !rel.endsWith('.md') || rel.includes('..') || rel.toLowerCase() === 'memory.md') continue;
+      const after = ensureMarkdownValid(rel, u.content);
+      if (!after) continue;
+      const before = readIfExists(rel) || '';
+      if (before.trim() === after.trim()) continue;
+      const guardrail = inspectAntiPatchGuardrail(before, after, rel);
+      const diff = buildCompactLineDiff(before, after);
+      list.push({ path: rel, before, after, guardrail, ...diff });
+    }
+    return list;
+  };
+
+  let proposedUpdates = normalizeProposedUpdates(diagnosis);
+  const personaViolation = proposedUpdates.find((u) => u.path.toLowerCase() === 'persona.md' && !u.guardrail.passed);
+  if (personaViolation) {
+    // 触发 1 次自动纠偏：如果审查模型偷偷往 persona.md 叠了“不要/禁止”补丁，要求它重做减法松绑
+    try {
+      const retry = await callAuditOnce(
+        `你上一版对 persona.md 的修改触发了反禁令守卫警告：${personaViolation.guardrail.warnings.join('；')}。` +
+          `请重新修订 persona.md：禁止新增“不要/严禁/禁止/避免/用户不喜欢”类禁令条款，请通过删除原僵硬条款或正面重塑底层沟通动机来解决问题。`
+      );
+      const retriedUpdates = normalizeProposedUpdates(retry.diagnosis);
+      if (retriedUpdates.length > 0) {
+        diagnosis = retry.diagnosis;
+        route = retry.route || route;
+        proposedUpdates = retriedUpdates;
+      }
+    } catch { /* retain initial proposal with guardrail warnings */ }
+  }
+
+  const verifiedRootCauses = verifyRootCauseQuotes(diagnosis?.rootCauses, docMap);
+  const guardrailWarnings = proposedUpdates.flatMap((u) => u.guardrail.warnings);
+
   const writtenFiles = [];
   const archivedSnapshots = [];
+  const isProposal = applyMode === 'proposal';
 
+  if (!isProposal && proposedUpdates.length > 0) {
+    await bodyInstance.repo.withWriteLock(async () => {
+      for (const u of proposedUpdates) {
+        const lower = u.path.toLowerCase();
+        if (lower === 'persona.md' || lower === 'human.md') {
+          const prevRaw = readIfExists(u.path);
+          if (prevRaw && prevRaw.trim() !== u.after.trim()) {
+            const snapPath = archiveCoreSnapshot(bodyInstance.repo, u.path, prevRaw, {
+              reason: String(diagnosis?.summary || '根因诊疗与人设松绑演进').slice(0, 140),
+            });
+            if (snapPath) {
+              archivedSnapshots.push(snapPath);
+              writtenFiles.push(snapPath);
+            }
+          }
+        }
+        bodyInstance.repo.writeFile(u.path, u.after, { autoCommit: false });
+        writtenFiles.push(u.path);
+      }
+      if (writtenFiles.length > 0) {
+        bodyInstance.repo.autoFixLint();
+        bodyInstance.repo.commitAll(`memory(audit): 无记忆工作 AI 根因诊断与人设松绑 (${writtenFiles.join(', ')})`);
+        await bodyInstance.index.syncFromRepo(bodyInstance.repo);
+      }
+    });
+  }
+
+  const report = {
+    id: `audit-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+    createdAt: new Date().toISOString(),
+    trigger,
+    status: isProposal ? (proposedUpdates.length > 0 ? 'pending_review' : 'no_changes') : 'applied',
+    auditorIsolation: 'stateless-no-memory',
+    bodyId: bodyInstance.meta.id,
+    bodyName: bodyInstance.meta.name,
+    userNote: userNote || '',
+    feedbackIds: (feedbackItems || []).map((f) => f.id).filter(Boolean),
+    resolvedFeedbackCount: isProposal ? 0 : feedbackItems.length,
+    modelUsed: route ? `${route.provider}/${route.model}` : '',
+    summary: String(diagnosis?.summary || '已完成根因诊断与人设优化。'),
+    rootCauses: verifiedRootCauses,
+    changes: Array.isArray(diagnosis?.changes) ? diagnosis.changes : [],
+    guardrail: {
+      passed: guardrailWarnings.length === 0,
+      warnings: guardrailWarnings,
+    },
+    proposedUpdates: isProposal
+      ? proposedUpdates.map((u) => ({
+          path: u.path,
+          content: u.after,
+          beforeChars: u.guardrail.beforeChars,
+          afterChars: u.guardrail.afterChars,
+          charDelta: u.guardrail.charDelta,
+          addedLines: u.addedLines,
+          removedLines: u.removedLines,
+          guardrail: u.guardrail,
+        }))
+      : [],
+    writtenFiles,
+    archivedSnapshots,
+  };
+
+  if (reportsFile) {
+    const history = readJsonFile(reportsFile, []);
+    history.unshift(report);
+    writeJsonFile(reportsFile, history.slice(0, 40));
+  }
+
+  return report;
+}
+
+/**
+ * 批准并落盘一份待审核（pending_review）的无记忆根因诊疗提案
+ */
+export async function applyPersonaAuditReport({
+  bodyInstance,
+  reportId,
+  reportsFile,
+  resolveFeedback = null,
+  onDelta = null,
+}) {
+  const history = readJsonFile(reportsFile, []);
+  const idx = history.findIndex((r) => r.id === reportId);
+  if (idx === -1) throw new Error(`未找到诊疗报告: ${reportId}`);
+  const report = history[idx];
+  if (report.status !== 'pending_review') {
+    throw new Error(`该诊疗报告当前状态为 ${report.status}，无法重复应用`);
+  }
+
+  const readIfExists = (rel) => {
+    try {
+      return bodyInstance.repo.readFile(rel).raw;
+    } catch {
+      return null;
+    }
+  };
+
+  const writtenFiles = [];
+  const archivedSnapshots = [];
   await bodyInstance.repo.withWriteLock(async () => {
-    for (const u of updates) {
+    for (const u of report.proposedUpdates || []) {
       const rel = String(u?.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
-      if (!rel || !rel.endsWith('.md')) continue;
+      if (!rel || !rel.endsWith('.md') || rel.includes('..') || rel.toLowerCase() === 'memory.md') continue;
       const body = ensureMarkdownValid(rel, u.content);
       if (!body) continue;
       const lower = rel.toLowerCase();
-      // 演进旧人设或旧核心记忆前自动归档到 archive/，转化为可检索的历史记忆
       if (lower === 'persona.md' || lower === 'human.md') {
         const prevRaw = readIfExists(rel);
         if (prevRaw && prevRaw.trim() !== body.trim()) {
           const snapPath = archiveCoreSnapshot(bodyInstance.repo, rel, prevRaw, {
-            reason: String(diagnosis?.summary || '根因诊疗与人设松绑演进').slice(0, 140),
+            reason: String(report.summary || '根因诊疗与人设松绑演进').slice(0, 140),
           });
           if (snapPath) {
             archivedSnapshots.push(snapPath);
@@ -2746,33 +3153,50 @@ export async function runRootCausePersonaAudit({
     }
     if (writtenFiles.length > 0) {
       bodyInstance.repo.autoFixLint();
-      bodyInstance.repo.commitAll(`memory(audit): 无记忆工作 AI 根因诊断与人设松绑 (${writtenFiles.join(', ')})`);
+      bodyInstance.repo.commitAll(`memory(audit): 批准无记忆根因诊疗提案 (${writtenFiles.join(', ')})`);
       await bodyInstance.index.syncFromRepo(bodyInstance.repo);
     }
   });
 
-  const report = {
-    id: `audit-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
-    createdAt: new Date().toISOString(),
-    bodyId: bodyInstance.meta.id,
-    bodyName: bodyInstance.meta.name,
-    userNote: userNote || '',
-    resolvedFeedbackCount: feedbackItems.length,
-    modelUsed: route ? `${route.provider}/${route.model}` : '',
-    summary: String(diagnosis?.summary || '已完成根因诊断与人设优化。'),
-    rootCauses: Array.isArray(diagnosis?.rootCauses) ? diagnosis.rootCauses : [],
-    changes: Array.isArray(diagnosis?.changes) ? diagnosis.changes : [],
+  if (typeof resolveFeedback === 'function' && Array.isArray(report.feedbackIds) && report.feedbackIds.length > 0) {
+    await resolveFeedback(report.feedbackIds);
+  }
+
+  const updated = {
+    ...report,
+    status: 'applied',
+    appliedAt: new Date().toISOString(),
+    resolvedFeedbackCount: Array.isArray(report.feedbackIds) ? report.feedbackIds.length : 0,
     writtenFiles,
     archivedSnapshots,
   };
+  history[idx] = updated;
+  writeJsonFile(reportsFile, history);
 
-  if (reportsFile) {
-    const history = readJsonFile(reportsFile, []);
-    history.unshift(report);
-    writeJsonFile(reportsFile, history.slice(0, 40));
+  if (typeof onDelta === 'function' && writtenFiles.length > 0) {
+    onDelta({
+      summary: `已应用无记忆根因诊疗方案（${writtenFiles.join(', ')}）：${report.summary.slice(0, 80)}`,
+      paths: writtenFiles,
+    });
   }
+  return updated;
+}
 
-  return report;
+/**
+ * 驳回一份待审核（pending_review）的无记忆根因诊疗提案
+ */
+export function rejectPersonaAuditReport({ reportId, reportsFile }) {
+  const history = readJsonFile(reportsFile, []);
+  const idx = history.findIndex((r) => r.id === reportId);
+  if (idx === -1) throw new Error(`未找到诊疗报告: ${reportId}`);
+  const report = history[idx];
+  if (report.status !== 'pending_review') {
+    throw new Error(`该诊疗报告当前状态为 ${report.status}，无法驳回`);
+  }
+  const updated = { ...report, status: 'rejected', rejectedAt: new Date().toISOString() };
+  history[idx] = updated;
+  writeJsonFile(reportsFile, history);
+  return updated;
 }
 
 export function listAuditReports(reportsFile) {

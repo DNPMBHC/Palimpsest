@@ -182,8 +182,18 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
           const info = await palimpsestRpc('import:inspectArchive', { archiveDir: fallbackArch }, { signal }).catch(() => null);
           if (isCurrent() && info?.exists && info?.completedSegments > 0) setArchiveInspect(info);
         }
-        const firstValid = ws.find((w) => w.exists !== false) || ws[0];
-        if (firstValid?.path) {
+        const normDir = (p) => String(p || '').trim().replace(/\/+$/, '');
+        let savedCwd = '';
+        try { savedCwd = normDir(window.localStorage?.getItem('palimpsest:lastWorkspaceCwd') || ''); } catch { /* ignore */ }
+        const matchedSaved = savedCwd ? ws.find((w) => normDir(w.path) === savedCwd) : null;
+        const firstValid = matchedSaved || ws.find((w) => w.exists !== false) || ws[0];
+        if (matchedSaved?.path) {
+          setWorkspaceMode('existing');
+          setWorkspaceCwd(matchedSaved.path);
+        } else if (savedCwd) {
+          setWorkspaceMode('custom');
+          setCustomWorkspaceDir(savedCwd);
+        } else if (firstValid?.path) {
           setWorkspaceMode('existing');
           setWorkspaceCwd(firstValid.path);
         } else {
@@ -504,6 +514,9 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
       };
     });
     try {
+      if (effectiveWorkspaceCwd) {
+        try { window.localStorage?.setItem('palimpsest:lastWorkspaceCwd', String(effectiveWorkspaceCwd).replace(/\/+$/, '')); } catch { /* ignore */ }
+      }
       const started = await palimpsestRpc('import:startExtract', {
         bodyId: targetBodyId || undefined,
         resumeJobId: job?.id || resumeJobIdRef.current || undefined,
@@ -711,8 +724,9 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
       }, { signal });
       if (!isCurrent()) return;
       if (res?.path) {
-        const picked = String(res.path);
-        const matched = workspaces.find((w) => w.path === picked);
+        const picked = String(res.path).trim().replace(/\/+$/, '') || '/';
+        try { window.localStorage?.setItem('palimpsest:lastWorkspaceCwd', picked); } catch { /* ignore */ }
+        const matched = workspaces.find((w) => String(w.path || '').trim().replace(/\/+$/, '') === picked);
         if (matched) {
           setWorkspaceMode('existing');
           setWorkspaceCwd(matched.path);
@@ -1322,6 +1336,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                           } else {
                             setWorkspaceMode('existing');
                             setWorkspaceCwd(e.target.value);
+                            try { window.localStorage?.setItem('palimpsest:lastWorkspaceCwd', String(e.target.value).replace(/\/+$/, '')); } catch { /* ignore */ }
                           }
                         }}
                       >
@@ -1484,6 +1499,9 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                           </span>
                         )}
                         {job.result.reusedDshCount > 0 && <span>已复用左侧对话 {job.result.reusedDshCount} 条</span>}
+                        {job.result.targetWorkspaceCwd && (
+                          <span>目标文件夹：{job.result.targetWorkspaceCwd}</span>
+                        )}
                         {job.result.episodesWritten > 0 && <span>客观情景 {job.result.episodesWritten} 条</span>}
                         {job.result.timelineUpdated && <span>已更新完整时间轴</span>}
                         {job.result.classifiedFilesWritten > 0 && <span>分类检索档 {job.result.classifiedFilesWritten} 篇</span>}

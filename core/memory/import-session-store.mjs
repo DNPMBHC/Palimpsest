@@ -29,9 +29,9 @@ async function snapshot(services, id) {
   return undefined;
 }
 
-async function findExistingSession(services, { contentHash, conv, cwd, cached, sessionId, excludedIds }) {
+async function findExistingSession(services, { contentHash, conv, cwd, cached, sessionId, excludedIds, archivedIds = new Set() }) {
   const canRead = typeof services.sessionQuery?.readSession === 'function' || typeof services.sessionPersistence?.inspect === 'function';
-  if (cached) {
+  if (cached && !archivedIds.has(cached.sessionId)) {
     if (!canRead) return cached.sessionId;
     try {
       const saved = await snapshot(services, cached.sessionId);
@@ -41,14 +41,16 @@ async function findExistingSession(services, { contentHash, conv, cwd, cached, s
     }
   }
   if (!canRead) return null;
-  try {
-    const saved = await snapshot(services, sessionId);
-    if (saved?.session || saved?.header || saved?.meta) {
-      if (contentFingerprint(saved.events || []) === contentHash) return sessionId;
-      throw new Error('同一来源的会话写入尚未完整完成，请修复保存状态后重试');
+  if (!archivedIds.has(sessionId)) {
+    try {
+      const saved = await snapshot(services, sessionId);
+      if (saved?.session || saved?.header || saved?.meta) {
+        if (contentFingerprint(saved.events || []) === contentHash) return sessionId;
+        throw new Error('同一来源的会话写入尚未完整完成，请修复保存状态后重试');
+      }
+    } catch (error) {
+      if (!/not.found|ENOENT|不存在/i.test(error.message || '')) throw error;
     }
-  } catch (error) {
-    if (!/not.found|ENOENT|不存在/i.test(error.message || '')) throw error;
   }
   const list = services.sessionQuery?.listSessions || services.sessionPersistence?.list;
   if (typeof list !== 'function') return null;
@@ -73,7 +75,7 @@ async function findExistingSession(services, { contentHash, conv, cwd, cached, s
   }
   for (const row of candidates) {
     const id = row.id || row.sessionId || row.header.id;
-    if (!id || excludedIds.has(id)) continue;
+    if (!id || excludedIds.has(id) || archivedIds.has(id)) continue;
     let saved;
     try { saved = await snapshot(services, id); }
     catch { throw new Error('部分历史会话暂时无法读取，已停止新增副本，请恢复连接后重试'); }
@@ -86,24 +88,27 @@ async function findExistingSession(services, { contentHash, conv, cwd, cached, s
 }
 
 /** Serialize writes and persist a receipt only after the complete session is flushed. */
-export async function persistImportedSession(services, { conv, cwd, events, header, stateFile = '' }) {
+export async function persistImportedSession(services, { conv, cwd, events, header, stateFile = '', archivedIds = new Set() }) {
   const persistence = services.sessionPersistence;
   const contentHash = contentFingerprint(events);
   const key = hash([1, conv.source || 'archive', conv.id || '', cwd, contentHash]);
   const uuid = `${key.slice(0, 8)}-${key.slice(8, 12)}-5${key.slice(13, 16)}-a${key.slice(17, 20)}-${key.slice(20, 32)}`;
-  const sessionId = `session-${uuid}`;
+  const deterministicId = `session-${uuid}`;
+  const archived = archivedIds instanceof Set ? archivedIds : new Set(archivedIds || []);
   const previous = queues.get(persistence) || Promise.resolve();
   const pending = previous.catch(() => {}).then(async () => {
     const memory = receipts.get(persistence) || {};
     const records = { ...readReceipts(stateFile), ...memory };
     const excludedIds = new Set(Object.entries(records).filter(([other]) => other !== key).map(([, receipt]) => receipt.sessionId));
-    const existing = await findExistingSession(services, { contentHash, conv, cwd, cached: records[key], sessionId, excludedIds });
+    const existing = await findExistingSession(services, { contentHash, conv, cwd, cached: records[key], sessionId: deterministicId, excludedIds, archivedIds: archived });
+    // 若确定性 ID 对应的旧会话已被用户归档隐藏，则分配全新可见 sessionId，绝不复用已归档会话导致左侧不可见
+    const targetSessionId = existing || (archived.has(deterministicId) ? `session-${crypto.randomUUID()}` : deterministicId);
     if (!existing) {
-      const handle = await persistence.create({ ...header, id: sessionId });
+      const handle = await persistence.create({ ...header, id: targetSessionId });
       try { await handle.append(events); await handle.flush(); }
       finally { await handle.close(); }
     }
-    const id = existing || sessionId;
+    const id = targetSessionId;
     records[key] = { sessionId: id, savedAt: Date.now() };
     receipts.set(persistence, records);
     if (stateFile) {
