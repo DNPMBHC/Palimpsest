@@ -74,19 +74,53 @@ export function purgeImportRunCaches(stateDir, row) {
   }
 
   let checkpointDirectories = 0;
-  const checkpointRoot = path.resolve(bodyStateDirectory(stateDir, bodyId), 'import-checkpoints');
+  let publicationDirectories = 0;
+  let ledgerFiles = 0;
+  const bodyDir = bodyStateDirectory(stateDir, bodyId);
+  const checkpointRoot = path.resolve(bodyDir, 'import-checkpoints');
   const checkpointPath = path.resolve(checkpointRoot, runId);
   if (checkpointPath.startsWith(`${checkpointRoot}${path.sep}`) && fs.existsSync(checkpointPath)) {
     fs.rmSync(checkpointPath, { recursive: true, force: true });
     checkpointDirectories = 1;
   }
 
-  const databasePath = path.join(bodyStateDirectory(stateDir, bodyId), 'memory-index.sqlite');
-  if (!fs.existsSync(databasePath)) return { checkpointDirectories, ledgerTasks: 0, ledgerWindows: 0 };
+  // 清理该次运行残留的发布草稿目录（bodies-state/<bodyId>/import-publications/publication-<runId>-*）
+  const pubRoot = path.resolve(bodyDir, 'import-publications');
+  const runSuffix = runId.startsWith('run-') ? runId.slice(4) : runId;
+  const pubPrefix = `publication-${runSuffix}-`;
+  if (runSuffix && fs.existsSync(pubRoot)) {
+    try {
+      for (const name of fs.readdirSync(pubRoot)) {
+        if (!name.startsWith(pubPrefix)) continue;
+        const full = path.resolve(pubRoot, name);
+        if (!full.startsWith(`${pubRoot}${path.sep}`)) continue;
+        fs.rmSync(full, { recursive: true, force: true });
+        publicationDirectories += 1;
+      }
+    } catch { /* ignore */ }
+  }
+
+  // 清理私有机器归并账本（bodies-state/<bodyId>/import-ledgers/<runId>.json）
+  const ledgerRoot = path.resolve(bodyDir, 'import-ledgers');
+  const ledgerFile = path.resolve(ledgerRoot, `${runId}.json`);
+  if (ledgerFile.startsWith(`${ledgerRoot}${path.sep}`) && fs.existsSync(ledgerFile)) {
+    try {
+      fs.rmSync(ledgerFile, { force: true });
+      ledgerFiles = 1;
+    } catch { /* ignore */ }
+  }
+
+  const extraStats = {
+    ...(publicationDirectories > 0 ? { publicationDirectories } : {}),
+    ...(ledgerFiles > 0 ? { ledgerFiles } : {}),
+  };
+  const databasePath = path.join(bodyDir, 'memory-index.sqlite');
+  if (!fs.existsSync(databasePath)) return { checkpointDirectories, ...extraStats, ledgerTasks: 0, ledgerWindows: 0 };
   const db = new DatabaseSync(databasePath);
   try {
+    db.exec('PRAGMA busy_timeout = 5000');
     const run = db.prepare('SELECT payload FROM import_runs WHERE id = ?').get(runId);
-    if (!run) return { checkpointDirectories, ledgerTasks: 0, ledgerWindows: 0 };
+    if (!run) return { checkpointDirectories, ...extraStats, ledgerTasks: 0, ledgerWindows: 0 };
     const windowIds = JSON.parse(run.payload).windows || [];
     const referencedElsewhere = new Set();
     for (const other of db.prepare('SELECT id, payload FROM import_runs WHERE id <> ?').all(runId)) {
@@ -102,7 +136,7 @@ export function purgeImportRunCaches(stateDir, row) {
       let windows = 0;
       for (const id of removableIds) windows += removeWindow.run(id).changes;
       db.exec('COMMIT');
-      return { checkpointDirectories, ledgerTasks: tasks, ledgerWindows: windows };
+      return { checkpointDirectories, ...extraStats, ledgerTasks: tasks, ledgerWindows: windows };
     } catch (error) {
       db.exec('ROLLBACK');
       throw error;

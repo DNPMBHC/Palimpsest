@@ -609,48 +609,60 @@ const EVOLUTION_ARCHIVE_SYSTEM_PROMPT = `你是一个敏锐、克制的「沟通
   ]
 }`;
 
-const ROOT_CAUSE_AUDIT_SYSTEM_PROMPT = `你是一个完全无记忆、零人设包袱、高度客观的「记忆与人设根因诊疗 AI」（独立无状态审计器）。
-当用户觉得他的记忆 AI 说话别扭、太端着、爱说教、冷漠、或者不像自然人时，传统做法（如往人设里追加一条“用户不喜欢 XX / 不要这样说”的负面禁令）只会把系统提示词堆成越来越紧的枷锁！
+const ROOT_CAUSE_AUDIT_SYSTEM_PROMPT = `你是一个完全无记忆、零人设包袱、高度客观的「记忆与人设全文件根因诊疗 AI」（独立无状态审计器）。
+当用户觉得他的记忆 AI 说话别扭、太端着、爱说教、冷漠、或者不像自然人时，传统做法（往人设里叠“用户不喜欢 XX / 不要这样说”的负面禁令）只会把提示词堆成僵硬的枷锁！
 
-你的职责恰恰相反：**像调试源代码一样追根溯源 + 做减法与底层松绑**。
-你会拿到：
-1. 用户的不适反馈，以及事发当下的**案发现场对话原文**与**当轮被召回的记忆文件**；
-2. 该记忆 AI 当前生效的**全部核心记忆与人设文件（带行号）**、关系文件、以及只读的框架系统指令参考（框架指令不可修改，仅用于判断是否存在规则叠加冲突）。
+你的职责恰恰相反：**像调试源代码一样跨文件追根溯源，并按“行为决定文件矩阵”联动完善各类记忆文件**。
 
-请按以下原则深度诊断并给出修订方案：
-1. **逐字根因反查（Causal Attribution）**：
-   - 对照案发现场里 AI 的具体原话，精准定位是哪个文件的哪一句原文（\`exactQuote\` 必须逐字摘自给定文件，禁止编造）引发了这种说话方式；
-   - 明确归类根因类型 \`causeCategory\`：
-     - \`rigid_rule\`：绝对化/强硬指令（如“始终理性、直接指出问题”）
-     - \`rule_conflict\`：多条设定或跨文件规则互相打架
-     - \`stale_label\`：\`human.md\` 或外部记忆里的过时/刻板标签误导了 AI 语气
-     - \`example_bias\`：人设里的对话示例或口癖权重过重导致僵硬模仿
-     - \`prompt_interaction\`：人设条款与系统框架指令叠加放大了说教感/距离感
-   - 用 \`causalChain\` 清晰说明“该条设定 → 如何推导出案发现场里的那句表达”。
-2. **优先做减法与底层重构（严禁 Letta 式负面补丁）**：
-   - \`remedyType\` 仅限：\`delete\`（直接删除多余枷锁）、\`soften\`（将绝对指令软化为有情感弹性的语境描述）、\`reframe\`（重塑底层动机/关系视角，而非加“不要做 XX”的禁令）、\`demote\`（把具体过往细节从 \`persona.md\` 下沉到外部记忆）；
-   - **硬红线：严禁在文件末尾追加“不要做 XX / 禁止 XX / 避免 XX / 用户不喜欢 XX”的负面禁令清单！**
-   - 尽量让 \`persona.md\` 更轻盈、简短、有呼吸感，保留原有有效 YAML frontmatter。
-3. 仅输出一个合法的 JSON 对象（不要额外 Markdown 说明）：
+【行为决定文件矩阵（严格遵守各文件职责边界）】：
+1. \`persona.md\`（核心人格层）：只保留轻盈的底层性格底色、核心价值观与关系定位。**只做减法、弹性化与底层动机重塑**；严禁追加“不要/禁止/严禁/切忌/避免/用户不喜欢”类负面补丁；把具体语气细则与过往事件迁出。
+2. \`style.md\`（表达风格层）：管说话节奏、称呼、日常闲聊与工作讨论双态切换的弹性表达方式。若仓库尚未建立 \`style.md\` 且需要承载从 \`persona.md\` 剥离的表达节奏，可直接新建。
+3. \`human.md\`（用户画像层）：管用户的真实偏好与沟通期待。重点排查并修正过于绝对或过时的刻板标签（如“用户永远喜欢直接挑错/逐帧拆解”）。
+4. \`relationship/resonance.md\`、\`relationship/moments.md\`（关系共鸣层）：平衡理性探讨与情绪陪伴的权重，避免单一维度过度强化误导关系基调。
+5. \`reference/people/*.md\`、\`projects/*.md\`、\`reference/topics/*.md\`（外部认知层）：修正召回时会带偏语气的过时认知，或承接从核心层下沉的具体细节（保持原有链接与事实依据）。
+6. \`archive/evolution/communication-eras.md\`（演进记录层）：如有实质性沟通方式松绑，可补充一条简短的阶段演进注记。
+
+【两阶段取证与精准修订协议】：
+- **按需补充取证**：你会拿到核心/关系文件、案发现场对话与外部目录清单。如果你怀疑根因藏在清单里尚未展开的外部记忆文件中，可先仅输出：
+  \`{"needMoreFiles": ["projects/xxx.md", "reference/topics/yyy.md"], "reason": "简述为什么需要核查这些文件"}\`（最多 5 份）。
+  若现有文件已足够诊断，请直接输出最终诊断与修订方案（不要输出 needMoreFiles）。
+- **精准修改方式（两种模式按需选用）**：
+  - 对 \`human.md\`、\`relationship/*\`、\`reference/*\`、\`projects/*\` 等较长文件，**强烈优先使用 \`mode: "patch"\`（精确片段替换 \`edits: [{"oldString": "原文件逐字片段", "newString": "修订后片段"}]\`）**，100% 保留文件其余宝贵记忆；
+  - 对需要整体做减法的 \`persona.md\`，或需要新建的 \`style.md\` / \`archive/evolution/communication-eras.md\`，使用 \`mode: "write"\` 并给出完整 \`content\`（含 YAML frontmatter）。
+
+仅输出一个合法 JSON 对象（不要额外 Markdown 说明）：
 {
-  "summary": "用 2-3 句通俗中文说明找到了什么根因、如何从源头松了绑",
+  "summary": "用 2-3 句通俗中文说明跨文件查到了什么根因、如何联动完善了哪些文件",
   "rootCauses": [
     {
       "file": "persona.md",
-      "exactQuote": "引发问题的原文逐字句子",
+      "exactQuote": "引发问题的原文逐字句子（禁止编造）",
       "causeCategory": "rigid_rule | rule_conflict | stale_label | example_bias | prompt_interaction",
       "causalChain": "这条设定如何一步步导致 AI 在案发现场说出了让用户不适的话"
     }
   ],
   "changes": [
     {
-      "type": "delete | soften | reframe | demote",
+      "type": "delete | soften | reframe | demote | create",
       "file": "persona.md",
-      "explanation": "删除/软化/重塑/下沉了什么"
+      "explanation": "删除/软化/重塑/下沉/新建了什么"
     }
   ],
   "fileUpdates": [
-    { "path": "persona.md", "content": "修订后的完整 Markdown 文件内容（含 frontmatter）" }
+    {
+      "path": "persona.md",
+      "mode": "write",
+      "reason": "移除绝对化指令，保持核心人格轻盈",
+      "content": "修订后的完整 Markdown（含 frontmatter）"
+    },
+    {
+      "path": "human.md",
+      "mode": "patch",
+      "reason": "软化过时的刻板偏好标签，避免日常闲聊时误触发说教",
+      "edits": [
+        { "oldString": "原文件逐字句子", "newString": "修订后的弹性描述" }
+      ]
+    }
   ]
 }`;
 
@@ -2834,6 +2846,42 @@ function inspectAntiPatchGuardrail(beforeRaw = '', afterRaw = '', relPath = '') 
   };
 }
 
+function classifyAuditFileRole(relPath = '') {
+  const lower = String(relPath || '').replace(/\\/g, '/').toLowerCase();
+  if (lower === 'persona.md') return '核心人格';
+  if (lower === 'style.md') return '表达风格';
+  if (lower === 'human.md') return '用户画像';
+  if (lower.startsWith('relationship/')) return '关系共鸣';
+  if (lower.startsWith('archive/evolution/')) return '演进记录';
+  if (lower.startsWith('reference/people/')) return '人物档案';
+  if (lower.startsWith('projects/')) return '项目档案';
+  if (lower.startsWith('reference/topics/')) return '主题认知';
+  if (!lower.includes('/')) return '核心层';
+  return '外部记忆';
+}
+
+function applyStructuredPatches(beforeRaw = '', edits = []) {
+  let current = String(beforeRaw || '');
+  let appliedCount = 0;
+  for (const ed of Array.isArray(edits) ? edits : []) {
+    const oldStr = String(ed?.oldString ?? ed?.old_string ?? '');
+    const newStr = String(ed?.newString ?? ed?.new_string ?? '');
+    if (!oldStr || oldStr === newStr) continue;
+    if (current.includes(oldStr)) {
+      current = current.replace(oldStr, newStr);
+      appliedCount += 1;
+    } else {
+      // 容忍行尾空白差异的保守回退匹配
+      const trimmedOld = oldStr.trim();
+      if (trimmedOld.length >= 6 && current.includes(trimmedOld)) {
+        current = current.replace(trimmedOld, newStr.trim());
+        appliedCount += 1;
+      }
+    }
+  }
+  return { content: current, appliedCount };
+}
+
 function buildCompactLineDiff(beforeRaw = '', afterRaw = '') {
   const beforeLines = String(beforeRaw || '').split('\n');
   const afterLines = String(afterRaw || '').split('\n');
@@ -2900,22 +2948,41 @@ export async function runRootCausePersonaAudit({
 
   const coreDocs = [];
   const docMap = new Map();
-  for (const p of orderedCandidatePaths) {
-    const raw = readIfExists(p);
-    if (!raw) continue;
-    docMap.set(p, raw);
-    const isCore = corePaths.includes(p) || /^(persona|human|style)\.md$/i.test(p);
+  const appendDocForAudit = (p, scopeOverride = '') => {
+    const cleanP = String(p || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanP || !cleanP.endsWith('.md') || cleanP.includes('..') || docMap.has(cleanP)) return false;
+    const raw = readIfExists(cleanP);
+    if (!raw) return false;
+    docMap.set(cleanP, raw);
+    const isCore = corePaths.includes(cleanP) || /^(persona|human|style)\.md$/i.test(cleanP);
     const numbered = raw
-      .slice(0, isCore ? 6000 : 2400)
+      .slice(0, isCore ? 6000 : 3200)
       .split('\n')
       .map((line, idx) => `${idx + 1}: ${line}`)
       .join('\n');
     coreDocs.push({
-      path: p,
-      scope: isCore ? '核心提示词/人设层' : /^relationship\//i.test(p) ? '关系层' : '案发现场召回记忆',
+      path: cleanP,
+      scope: scopeOverride || classifyAuditFileRole(cleanP),
       numbered,
     });
+    return true;
+  };
+  for (const p of orderedCandidatePaths) {
+    appendDocForAudit(p);
   }
+
+  // 收集精简的外部记忆目录清单（Top 50），赋予无记忆审计器全库视野，可按需通过 needMoreFiles 拉取原文取证
+  const externalCatalogLines = allFiles
+    .filter(
+      (f) =>
+        !docMap.has(f.path) &&
+        !/(^|\/)MEMORY\.md$/i.test(f.path) &&
+        !/^reference\/(imports|sources)\//i.test(f.path) &&
+        /^(reference\/people|projects|reference\/topics|archive\/evolution)\//i.test(f.path)
+    )
+    .sort((a, b) => (b.chars || 0) - (a.chars || 0))
+    .slice(0, 50)
+    .map((f) => `- ${f.path}${f.description ? `：${f.description.slice(0, 60)}` : ''}`);
 
   // 2. 构建案发现场与对话样本
   const feedbackBlocks = (feedbackItems || []).map((f, i) => {
@@ -2945,62 +3012,130 @@ export async function runRootCausePersonaAudit({
     sampleBlocks.push(`《${conv.title || '对话片段'}》\n${text}`);
   }
 
-  const promptParts = [
-    `目标记忆 AI 名称：${bodyInstance.meta.name}（注意：你是完全独立的无记忆审计员，请保持绝对客观，切勿代入该 AI 的语气）`,
-    '',
-    '=== 用户本次表达的感受 / 调整诉求 ===',
-    userNote ? userNote : '（未单独填写，请结合下方案发现场与当前人设主动排查可能存在的僵硬规则、跨文件冲突或过时标签）',
-    '',
-    '=== 待处理的对话不适反馈与案发现场证据 ===',
-    feedbackBlocks.length > 0 ? feedbackBlocks.join('\n\n') : '（暂无历史反馈线索）',
-  ];
-
-  if (sampleBlocks.length > 0) {
-    promptParts.push('', '=== 用户勾选的真实对话片段 ===', sampleBlocks.join('\n\n---\n\n').slice(0, 8000));
-  }
-
-  if (systemFrameworkPrompt) {
-    promptParts.push(
+  const buildAuditUserPrompt = (extraDirective = '') => {
+    const parts = [
+      `目标记忆 AI 名称：${bodyInstance.meta.name}（注意：你是完全独立的无记忆审计员，请保持绝对客观，切勿代入该 AI 的语气）`,
+      `当前仓库状态：style.md ${docMap.has('style.md') ? '已存在' : '尚未创建（如有需要可按 mode:"write" 新建承载弹性表达规则）'}`,
       '',
-      '=== 插件只读框架指令参考（不可修改，仅用于判断人设条款是否与框架指令叠加放大） ===',
-      String(systemFrameworkPrompt).slice(0, 1600)
+      '=== 用户本次表达的感受 / 调整诉求 ===',
+      userNote ? userNote : '（未单独填写，请结合下方案发现场与全部行为决定文件主动排查僵硬规则、跨文件冲突或过时标签）',
+      '',
+      '=== 待处理的对话不适反馈与案发现场证据 ===',
+      feedbackBlocks.length > 0 ? feedbackBlocks.join('\n\n') : '（暂无历史反馈线索）',
+    ];
+    if (sampleBlocks.length > 0) {
+      parts.push('', '=== 用户勾选的真实对话片段 ===', sampleBlocks.join('\n\n---\n\n').slice(0, 8000));
+    }
+    if (systemFrameworkPrompt) {
+      parts.push(
+        '',
+        '=== 插件只读框架指令参考（不可修改，仅用于判断人设条款是否与框架指令叠加放大） ===',
+        String(systemFrameworkPrompt).slice(0, 1600)
+      );
+    }
+    if (externalCatalogLines.length > 0) {
+      parts.push(
+        '',
+        '=== 仓库内其他可按需查阅/联动的外部记忆目录清单 ===',
+        externalCatalogLines.join('\n')
+      );
+    }
+    parts.push(
+      '',
+      '=== 已展开的记忆与人设文件全文（带行号） ===',
+      coreDocs.map((d) => `--- FILE: ${d.path} (${d.scope}) ---\n${d.numbered}`).join('\n\n')
     );
-  }
-
-  promptParts.push(
-    '',
-    '=== 该记忆 AI 当前生效的记忆与人设文件（带行号） ===',
-    coreDocs.map((d) => `--- FILE: ${d.path} (${d.scope}) ---\n${d.numbered}`).join('\n\n')
-  );
-
-  const callAuditOnce = async (extraDirective = '') => {
-    const { text, route } = await callStatelessWorkModel(hostServices, {
-      systemPrompt: ROOT_CAUSE_AUDIT_SYSTEM_PROMPT,
-      userPrompt: extraDirective ? `${promptParts.join('\n')}\n\n=== 纠偏复审要求 ===\n${extraDirective}` : promptParts.join('\n'),
-      modelOverride,
-      maxTokens: 6144,
-      temperature: 0.2,
-      reasoningEffort: 'high',
-      signal,
-    });
-    return { diagnosis: extractJsonObject(text), route };
+    if (extraDirective) {
+      parts.push('', '=== 补充指令 ===', extraDirective);
+    }
+    return parts.join('\n');
   };
 
+  const callAuditOnce = async (extraDirective = '', effort = 'medium') => {
+    const reqOpts = {
+      systemPrompt: ROOT_CAUSE_AUDIT_SYSTEM_PROMPT,
+      userPrompt: buildAuditUserPrompt(extraDirective),
+      modelOverride,
+      maxTokens: 12288,
+      temperature: 0.2,
+      reasoningEffort: effort,
+      signal,
+    };
+    try {
+      const { text, route } = await callStatelessWorkModel(hostServices, reqOpts);
+      return { diagnosis: extractJsonObject(text), route };
+    } catch (err) {
+      if (effort !== 'low' && ['WORK_MODEL_REASONING_ONLY', 'WORK_MODEL_TRUNCATED', 'WORK_MODEL_INVALID_JSON'].includes(err?.code)) {
+        const { text, route } = await callStatelessWorkModel(hostServices, { ...reqOpts, reasoningEffort: 'low' });
+        return { diagnosis: extractJsonObject(text), route };
+      }
+      throw err;
+    }
+  };
+
+  // Phase 1：初次全库扫描；若模型请求按需取证（needMoreFiles），自动拉取对应文件后再进入 Phase 2 精准诊断
   let { diagnosis, route } = await callAuditOnce();
+  const inspectedExtraFiles = [];
+  if (
+    Array.isArray(diagnosis?.needMoreFiles) &&
+    diagnosis.needMoreFiles.length > 0 &&
+    (!Array.isArray(diagnosis?.fileUpdates) || diagnosis.fileUpdates.length === 0)
+  ) {
+    for (const reqPath of diagnosis.needMoreFiles.slice(0, 5)) {
+      if (appendDocForAudit(reqPath, '按需补充取证')) {
+        inspectedExtraFiles.push(String(reqPath).replace(/\\/g, '/').replace(/^\/+/, ''));
+      }
+    }
+    const second = await callAuditOnce(
+      '已完成你请求的补充文件取证（见下方最新展开文件）。现在请直接输出最终诊断 JSON 与 fileUpdates（不要再输出 needMoreFiles）。'
+    );
+    diagnosis = second.diagnosis;
+    route = second.route || route;
+  }
 
   const normalizeProposedUpdates = (diag) => {
     const rawUpdates = Array.isArray(diag?.fileUpdates) ? diag.fileUpdates : [];
     const list = [];
     for (const u of rawUpdates) {
       const rel = String(u?.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
-      if (!rel || !rel.endsWith('.md') || rel.includes('..') || rel.toLowerCase() === 'memory.md') continue;
-      const after = ensureMarkdownValid(rel, u.content);
-      if (!after) continue;
+      if (
+        !rel ||
+        !rel.endsWith('.md') ||
+        rel.includes('..') ||
+        /(^|\/)memory\.md$/i.test(rel) ||
+        /^reference\/(imports|sources)\//i.test(rel)
+      ) {
+        continue;
+      }
       const before = readIfExists(rel) || '';
-      if (before.trim() === after.trim()) continue;
+      const existed = Boolean(before);
+      const reqMode = String(u?.mode || '').toLowerCase();
+      let after = '';
+      let action = existed ? 'rewrite' : 'create';
+      if (reqMode === 'patch' && existed && Array.isArray(u?.edits) && u.edits.length > 0) {
+        const patched = applyStructuredPatches(before, u.edits);
+        if (patched.appliedCount > 0) {
+          after = ensureMarkdownValid(rel, patched.content);
+          action = 'patch';
+        }
+      }
+      if (!after && typeof u?.content === 'string' && u.content.trim()) {
+        after = ensureMarkdownValid(rel, u.content);
+        action = existed ? 'rewrite' : 'create';
+      }
+      if (!after || before.trim() === after.trim()) continue;
       const guardrail = inspectAntiPatchGuardrail(before, after, rel);
       const diff = buildCompactLineDiff(before, after);
-      list.push({ path: rel, before, after, guardrail, ...diff });
+      list.push({
+        path: rel,
+        fileRole: classifyAuditFileRole(rel),
+        action,
+        reason: String(u?.reason || '').trim().slice(0, 160),
+        before,
+        after,
+        guardrail,
+        ...diff,
+      });
     }
     return list;
   };
@@ -3076,9 +3211,14 @@ export async function runRootCausePersonaAudit({
       passed: guardrailWarnings.length === 0,
       warnings: guardrailWarnings,
     },
+    inspectedFiles: [...docMap.keys()],
+    inspectedExtraFiles,
     proposedUpdates: isProposal
       ? proposedUpdates.map((u) => ({
           path: u.path,
+          fileRole: u.fileRole,
+          action: u.action,
+          reason: u.reason,
           content: u.after,
           beforeChars: u.guardrail.beforeChars,
           afterChars: u.guardrail.afterChars,
@@ -3102,12 +3242,13 @@ export async function runRootCausePersonaAudit({
 }
 
 /**
- * 批准并落盘一份待审核（pending_review）的无记忆根因诊疗提案
+ * 批准并落盘一份待审核（pending_review）的无记忆根因诊疗提案（支持 selectedPaths 按文件选择性采纳）
  */
 export async function applyPersonaAuditReport({
   bodyInstance,
   reportId,
   reportsFile,
+  selectedPaths = null,
   resolveFeedback = null,
   onDelta = null,
 }) {
@@ -3127,12 +3268,24 @@ export async function applyPersonaAuditReport({
     }
   };
 
+  const allowSet =
+    Array.isArray(selectedPaths) && selectedPaths.length > 0
+      ? new Set(selectedPaths.map((p) => String(p || '').replace(/\\/g, '/').replace(/^\/+/, '')))
+      : null;
+  const targets = (report.proposedUpdates || []).filter((u) => {
+    const rel = String(u?.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    return !allowSet || allowSet.has(rel);
+  });
+  if (allowSet && targets.length === 0) {
+    throw new Error('请至少勾选 1 份要采纳的记忆文件');
+  }
+
   const writtenFiles = [];
   const archivedSnapshots = [];
   await bodyInstance.repo.withWriteLock(async () => {
-    for (const u of report.proposedUpdates || []) {
+    for (const u of targets) {
       const rel = String(u?.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
-      if (!rel || !rel.endsWith('.md') || rel.includes('..') || rel.toLowerCase() === 'memory.md') continue;
+      if (!rel || !rel.endsWith('.md') || rel.includes('..') || /(^|\/)memory\.md$/i.test(rel)) continue;
       const body = ensureMarkdownValid(rel, u.content);
       if (!body) continue;
       const lower = rel.toLowerCase();
@@ -3162,11 +3315,17 @@ export async function applyPersonaAuditReport({
     await resolveFeedback(report.feedbackIds);
   }
 
+  const skippedPaths = (report.proposedUpdates || [])
+    .map((u) => String(u?.path || '').replace(/\\/g, '/').replace(/^\/+/, ''))
+    .filter((p) => p && !writtenFiles.includes(p));
+
   const updated = {
     ...report,
     status: 'applied',
     appliedAt: new Date().toISOString(),
     resolvedFeedbackCount: Array.isArray(report.feedbackIds) ? report.feedbackIds.length : 0,
+    appliedPaths: targets.map((u) => u.path),
+    skippedPaths,
     writtenFiles,
     archivedSnapshots,
   };

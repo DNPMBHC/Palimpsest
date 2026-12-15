@@ -934,14 +934,27 @@ export class MemFsRepo {
       }
       for (const link of f.links) {
         if (!fileSet.has(link.target)) {
+          // 若去掉前导 ./ 或 ../ 后，仓库中存在唯一匹配的真实文件（如归档移动目录导致的相对路径漂移），则标记为可安全自动修复
+          const stripped = String(link.raw || '').replace(/^(?:\.\.?\/)+/, '').replace(/^\/+/, '');
+          let suggestedTarget = '';
+          if (stripped && fileSet.has(stripped)) {
+            suggestedTarget = stripped;
+          } else if (stripped) {
+            const suffixMatches = [...fileSet].filter((p) => p === stripped || p.endsWith(`/${stripped}`));
+            if (suffixMatches.length === 1) suggestedTarget = suffixMatches[0];
+          }
           issues.push({
             id: `broken-link:${f.path}->${link.target}`,
             severity: 'error',
             code: 'BROKEN_LINK',
             path: f.path,
             target: link.target,
-            fixable: false,
-            message: `${f.path} 存在死链 [${link.label}](${link.raw}) → 未找到 ${link.target}`,
+            rawLink: link.raw,
+            suggestedTarget,
+            fixable: Boolean(suggestedTarget),
+            message: suggestedTarget
+              ? `${f.path} 存在路径漂移死链 [${link.label}](${link.raw}) → 可自动重指向 ${suggestedTarget}`
+              : `${f.path} 存在死链 [${link.label}](${link.raw}) → 未找到 ${link.target}`,
           });
         }
       }
@@ -996,6 +1009,18 @@ export class MemFsRepo {
         const f = this.readFile(issue.path);
         this.writeFile(issue.path, f.body, { autoCommit: false });
         fixed.push(`已剥离索引文件 ${issue.path} 的 frontmatter`);
+      } else if (issue.code === 'BROKEN_LINK' && issue.suggestedTarget && issue.rawLink) {
+        const f = this.readFile(issue.path);
+        const fromDir = path.posix.dirname(issue.path);
+        let nextRel = path.posix.relative(fromDir === '.' ? '' : fromDir, issue.suggestedTarget);
+        if (!nextRel.startsWith('.')) nextRel = `./${nextRel}`;
+        const escaped = issue.rawLink.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp(`(\\]\\()${escaped}((?:#[^)\\s]*)?(?:\\s+"[^"]*")?\\))`, 'g');
+        const updated = f.raw.replace(re, `$1${nextRel}$2`);
+        if (updated !== f.raw) {
+          this.writeFile(issue.path, updated, { autoCommit: false });
+          fixed.push(`已修复 ${issue.path} 的相对路径死链 → ${issue.suggestedTarget}`);
+        }
       } else if (issue.code === 'MISSING_DIR_INDEX') {
         const dir = path.posix.dirname(issue.path);
         const siblings = this.listFiles().filter((x) => x.isMarkdown && path.posix.dirname(x.path) === dir);

@@ -1,9 +1,13 @@
 const MAX_VISIBLE_CHILDREN = 36;
 const MAX_VISIBLE_EDGES = 480;
 const CORE_NODE_LIMIT = 6;
-const DIRECT_OVERVIEW_LIMIT = 120;
-const MID_SCALE_LIMIT = 400;
-const DEEP_DIR_FOLD_THRESHOLD = 12;
+const LARGE_FILE_CHARS = 2500;
+const HUB_DEGREE_THRESHOLD = 4;
+const DIRECT_OVERVIEW_LIMIT = 60;
+const MID_SCALE_LIMIT = 1500;
+const MAX_LANDMARKS_PER_GROUP = 14;
+const SCATTERED_GROUP_TRIGGER = 10;
+const MIN_CLUSTER_SIZE = 3;
 const INLINE_GROUP_LIMIT = 16;
 const TIER_ORDER = ['core', 'skill', 'external'];
 
@@ -13,6 +17,102 @@ function pathSegments(node = {}) {
     .replace(/^\/+/, '')
     .split('/')
     .filter(Boolean);
+}
+
+function stableClusterHash(members = []) {
+  const raw = members
+    .map((n) => `${n.path || n.id}:${String(n.description || '').slice(0, 24)}`)
+    .sort()
+    .join('|');
+  let h = 2166136261;
+  for (let i = 0; i < raw.length; i += 1) {
+    h ^= raw.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function heuristicClusterLabel(members = [], fallback = '零散记忆') {
+  const dirs = new Set(members.map((n) => {
+    const segs = pathSegments(n);
+    return segs.length >= 2 ? segs[segs.length - 2] : '';
+  }).filter(Boolean));
+  if (dirs.size === 1) {
+    const onlyDir = [...dirs][0];
+    return `${onlyDir}/`;
+  }
+  const firstDesc = members.map((n) => String(n.description || '').trim()).find(Boolean);
+  if (firstDesc) {
+    return firstDesc.replace(/[#*`\[\]()]/g, '').trim().slice(0, 8) || fallback;
+  }
+  const firstLabel = members.map((n) => String(n.label || '').trim()).find(Boolean);
+  return (firstLabel || fallback).slice(0, 8);
+}
+
+/**
+ * 将同组内的零散小文件按「引用边连通分量 + 共同子目录」聚合成关联簇
+ */
+function clusterScatteredNodes(scattered = [], edges = []) {
+  if (scattered.length < MIN_CLUSTER_SIZE) return { clusters: [], singles: scattered };
+  const idSet = new Set(scattered.map((n) => n.id));
+  const nodeById = new Map(scattered.map((n) => [n.id, n]));
+  const adj = new Map(scattered.map((n) => [n.id, new Set()]));
+
+  for (const e of edges) {
+    if (idSet.has(e.source) && idSet.has(e.target) && e.source !== e.target) {
+      adj.get(e.source).add(e.target);
+      adj.get(e.target).add(e.source);
+    }
+  }
+
+  // 1. 先按真实引用边找连通分量
+  const visited = new Set();
+  const clusters = [];
+  const remaining = [];
+  for (const node of scattered) {
+    if (visited.has(node.id)) continue;
+    const comp = [];
+    const stack = [node.id];
+    visited.add(node.id);
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      comp.push(nodeById.get(cur));
+      for (const nb of adj.get(cur) || []) {
+        if (!visited.has(nb)) {
+          visited.add(nb);
+          stack.push(nb);
+        }
+      }
+    }
+    if (comp.length >= MIN_CLUSTER_SIZE) {
+      clusters.push(comp.sort(compareNodes));
+    } else {
+      remaining.push(...comp);
+    }
+  }
+
+  // 2. 对未连边的零散碎片按共同子目录归簇
+  const byDir = new Map();
+  const singles = [];
+  for (const node of remaining) {
+    const segs = pathSegments(node);
+    const dirKey = segs.length >= 2 ? segs.slice(0, Math.min(2, segs.length - 1)).join('/') : '';
+    if (!dirKey) {
+      singles.push(node);
+    } else {
+      if (!byDir.has(dirKey)) byDir.set(dirKey, []);
+      byDir.get(dirKey).push(node);
+    }
+  }
+  for (const [, dirNodes] of [...byDir.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (dirNodes.length >= MIN_CLUSTER_SIZE) {
+      clusters.push(dirNodes.sort(compareNodes));
+    } else {
+      singles.push(...dirNodes);
+    }
+  }
+
+  return { clusters, singles };
 }
 
 function tierOf(node) {
@@ -37,17 +137,24 @@ function makeAggregate({ id, label, tier, group, children, members = [], kind = 
   const count = members.length || children.reduce((sum, child) => sum + (child.aggregateCount || 1), 0);
   const chars = members.reduce((sum, node) => sum + (Number(node.chars) || 0), 0)
     || children.reduce((sum, child) => sum + (Number(child.aggregateChars ?? child.chars) || 0), 0);
+  const memberItems = members.slice(0, 12).map((n) => ({
+    path: n.path || n.id,
+    label: n.label || n.path || n.id,
+    description: n.description || '',
+  }));
   return {
     id,
     path: '',
     label,
-    description: `${count.toLocaleString()} 个关联记忆，逐级展开查看`,
+    description: `${count.toLocaleString()} 篇相关零散记忆，点击展开查看`,
     tier,
     group,
     chars,
     aggregateChars: chars,
     aggregateCount: count,
     aggregateKind: kind,
+    clusterHash: members.length ? stableClusterHash(members) : id,
+    memberItems,
     kind: 'aggregate',
     isMarkdown: false,
     inDegree: 0,
@@ -157,7 +264,18 @@ function buildGraphHierarchy(graph = {}) {
     .map((entry) => ({ ...entry, nodes: entry.nodes.sort(compareNodes) }))
     .sort(compareGroups);
 
-  // 1. 常规规模（<= 120 篇）：直接展示全部真实记忆文件，让用户清楚看到所有聊天沉淀与记忆节点
+  // 计算每个节点的真实连接度（入度 + 出度），高连接度枢纽视为地标永不收纳
+  const degreeMap = new Map();
+  for (const e of edges) {
+    degreeMap.set(e.source, (degreeMap.get(e.source) || 0) + 1);
+    degreeMap.set(e.target, (degreeMap.get(e.target) || 0) + 1);
+  }
+  const isLandmark = (node) =>
+    tierOf(node) === 'core'
+    || (Number(node.chars) || 0) >= LARGE_FILE_CHARS
+    || (degreeMap.get(node.id) || 0) >= HUB_DEGREE_THRESHOLD;
+
+  // 1. 小规模（<= 60 篇）：全部直出，用户一眼看清所有记忆文件
   if (nodes.length <= DIRECT_OVERVIEW_LIMIT) {
     for (const entry of groups) {
       for (const node of entry.nodes) {
@@ -176,9 +294,9 @@ function buildGraphHierarchy(graph = {}) {
     };
   }
 
-  // 2. 中大规模（121 ~ 400 篇）：根目录永远直出；2 级目录 <= 24 篇直出，3 级及更深子目录 <= 12 篇直出，超出部分按真实目录名温和收纳
+  // 2. 常规与中大规模（61 ~ 400 篇）：大文件/枢纽永远直出；仅对达到阈值的零散小文件按关联度聚簇收纳
   if (nodes.length <= MID_SCALE_LIMIT) {
-    const buildDirChildren = (parentId, members, depth, keyPrefix, parentPath) => {
+    const buildClusterChildren = (parentId, members, depth, keyPrefix, parentPath) => {
       if (members.length <= MAX_VISIBLE_CHILDREN) {
         childrenById.set(parentId, members.map((n) => n.id));
         for (const n of members) pathByNodeId.set(n.id, [...parentPath, n.id]);
@@ -191,7 +309,7 @@ function buildGraphHierarchy(graph = {}) {
         const childId = aggregateId('cluster', members[0]?.tier || 'external', `${keyPrefix}:${ordinal}`);
         const childAgg = makeAggregate({
           id: childId,
-          label: `${keyPrefix.split('/').pop() || '分组'} #${String(ordinal).padStart(2, '0')}`,
+          label: heuristicClusterLabel(chunk, `${keyPrefix.split('/').pop() || '碎片'} #${ordinal}`),
           tier: members[0]?.tier || 'external',
           group: members[0]?.group || 'OTHER',
           children: [],
@@ -203,61 +321,69 @@ function buildGraphHierarchy(graph = {}) {
         aggregateIds.add(childId);
         childIds.push(childId);
         for (const n of chunk) pathByNodeId.set(n.id, [...parentPath, childId, n.id]);
-        buildDirChildren(childId, chunk, depth + 1, `${keyPrefix}:${ordinal}`, [...parentPath, childId]);
+        buildClusterChildren(childId, chunk, depth + 1, `${keyPrefix}:${ordinal}`, [...parentPath, childId]);
       });
       childrenById.set(parentId, childIds);
     };
 
     for (const entry of groups) {
-      const rootLevel = [];
-      const dirBuckets = new Map();
+      const landmarkCandidates = [];
+      const scattered = [];
       for (const node of entry.nodes) {
-        const segs = pathSegments(node);
-        if (segs.length <= 1) {
-          rootLevel.push(node);
-        } else if (segs.length === 2) {
-          const dirKey = segs[0];
-          if (!dirBuckets.has(dirKey)) dirBuckets.set(dirKey, { depth: 2, nodes: [] });
-          dirBuckets.get(dirKey).nodes.push(node);
-        } else {
-          const dirKey = segs.slice(0, 2).join('/');
-          if (!dirBuckets.has(dirKey)) dirBuckets.set(dirKey, { depth: 3, nodes: [] });
-          dirBuckets.get(dirKey).nodes.push(node);
-        }
+        if (isLandmark(node)) landmarkCandidates.push(node);
+        else scattered.push(node);
       }
 
-      for (const node of rootLevel) {
+      // 若某分组（如 500+ 篇的 REFERENCE）大文件也很多，优先直出体量最大/连接最核心的前 14 篇作为地标，其余并入关联碎片聚簇，避免撑爆画布
+      landmarkCandidates.sort((a, b) => {
+        const scoreA = (Number(a.chars) || 0) + (degreeMap.get(a.id) || 0) * 800;
+        const scoreB = (Number(b.chars) || 0) + (degreeMap.get(b.id) || 0) * 800;
+        return scoreB - scoreA || compareNodes(a, b);
+      });
+      const landmarks = landmarkCandidates.slice(0, MAX_LANDMARKS_PER_GROUP);
+      if (landmarkCandidates.length > MAX_LANDMARKS_PER_GROUP) {
+        scattered.push(...landmarkCandidates.slice(MAX_LANDMARKS_PER_GROUP));
+      }
+
+      // 大文件与枢纽节点永远直出
+      for (const node of landmarks) {
         roots.push(node.id);
         pathByNodeId.set(node.id, [node.id]);
       }
 
-      for (const [dirKey, bucket] of [...dirBuckets.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-        const limit = bucket.depth === 2 ? 24 : DEEP_DIR_FOLD_THRESHOLD;
-        if (bucket.nodes.length <= limit) {
-          for (const node of bucket.nodes) {
-            roots.push(node.id);
-            pathByNodeId.set(node.id, [node.id]);
-          }
-          continue;
+      // 零散小文件数量未超阈值时全部直出
+      if (scattered.length < SCATTERED_GROUP_TRIGGER) {
+        for (const node of scattered) {
+          roots.push(node.id);
+          pathByNodeId.set(node.id, [node.id]);
         }
-        const dirName = dirKey.split('/').pop() || dirKey;
-        const dirId = aggregateId('dir', entry.tier, `${entry.group}:${dirKey}`);
-        const dirAgg = makeAggregate({
-          id: dirId,
-          label: `${dirName}/`,
+        continue;
+      }
+
+      // 仅对关联的零散小文件按连通分量 + 共同子目录收纳成簇
+      const { clusters, singles } = clusterScatteredNodes(scattered, edges);
+      for (const node of singles) {
+        roots.push(node.id);
+        pathByNodeId.set(node.id, [node.id]);
+      }
+      clusters.forEach((clusterMembers, idx) => {
+        const cid = aggregateId('scattered', entry.tier, `${entry.group}:${idx + 1}:${stableClusterHash(clusterMembers)}`);
+        const agg = makeAggregate({
+          id: cid,
+          label: heuristicClusterLabel(clusterMembers, `${entry.group} 碎片`),
           tier: entry.tier,
           group: entry.group,
           children: [],
-          members: bucket.nodes,
+          members: clusterMembers,
           kind: 'group',
-          depth: bucket.depth - 1,
+          depth: 1,
         });
-        itemById.set(dirId, dirAgg);
-        aggregateIds.add(dirId);
-        roots.push(dirId);
-        for (const node of bucket.nodes) pathByNodeId.set(node.id, [dirId, node.id]);
-        buildDirChildren(dirId, bucket.nodes, 1, dirKey, [dirId]);
-      }
+        itemById.set(cid, agg);
+        aggregateIds.add(cid);
+        roots.push(cid);
+        for (const n of clusterMembers) pathByNodeId.set(n.id, [cid, n.id]);
+        buildClusterChildren(cid, clusterMembers, 1, `${entry.group}:${idx + 1}`, [cid]);
+      });
     }
     return {
       roots,

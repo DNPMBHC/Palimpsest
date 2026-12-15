@@ -50,7 +50,8 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
   onCloseRef.current = onClose;
   onCompletedRef.current = onCompleted;
 
-  // 步骤 1：解析结果
+  // 步骤 1：解析结果与次级来源折叠状态
+  const [altSourceTab, setAltSourceTab] = useState(''); // '' | 'local' | 'archive'
   const [batchId, setBatchId] = useState('');
   const [uploadName, setUploadName] = useState('');
   const [archiveFormat, setArchiveFormat] = useState('');
@@ -803,11 +804,8 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
           )}
 
           {step === 1 && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 16, flex: 1 }}>
-              <ImportHistoryPanel records={recentAnalyses} loading={historyLoading} error={historyError}
-                busyId={openingAnalysis || (submitting ? 'submitting' : '')} onRefresh={loadRecentAnalyses}
-                onOpen={openRecentAnalysis} onDelete={deleteRecentAnalyses} />
-
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 18, flex: 1 }}>
+              {/* 1. 视觉第一落点：核心拖拽/点击上传 Hero */}
               <label
                 className={`plm-dropzone ${dragActive ? 'drag-active' : ''}`}
                 onDragOver={(e) => {
@@ -839,107 +837,135 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                     handleFilePick(picked);
                   }}
                 />
+                <span className="plm-imp-drop-icon" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="17 8 12 3 7 8" />
+                    <line x1="12" y1="3" x2="12" y2="15" />
+                  </svg>
+                </span>
                 <div className="plm-imp-drop-title">
-                  {parsing ? '正在流式上传并建立会话索引…' : dragActive ? '松开鼠标开始读取文件' : '点击或拖拽聊天记录文件到此处'}
+                  {parsing ? '正在读取并建立会话索引…' : dragActive ? '松开鼠标开始读取' : '拖拽或点击选择聊天记录文件'}
                 </div>
-                <div className="plm-imp-drop-copy">
-                  支持 DeepSeek 网页版官方 .zip 压缩包（v3/v2/v1，含 100MB+ 大包）、ChatGPT 导出文件，以及 Markdown / TXT
+                <div className="plm-imp-drop-formats">
+                  <span className="plm-imp-format-chip">DeepSeek .zip</span>
+                  <span className="plm-imp-format-chip">ChatGPT .json</span>
+                  <span className="plm-imp-format-chip">Markdown</span>
+                  <span className="plm-imp-format-chip">TXT</span>
                 </div>
                 <div className="plm-imp-drop-hint">
-                  仅读取目录索引，下一步可逐条预览并按需勾选，不会全量导入
+                  仅建立目录索引，下一步可逐条预览并按需勾选，不会直接全量写入
                 </div>
               </label>
 
-              <div className="plm-surface-block" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div style={{ fontSize: 13.5, fontWeight: 600 }}>或直接读取本机导出文件路径（大压缩包零拷贝直读）</div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <input
-                    className="plm-input"
-                    style={{ flex: 1 }}
-                    placeholder="例如 ~/Desktop/deepseek_data-2026-12-09.zip"
-                    disabled={parsing}
-                    value={localPath}
-                    onChange={(e) => setLocalPath(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && localPath.trim() && !parsing) handleLocalPathOpen();
-                    }}
-                  />
+              {/* 2. 视觉第二落点：次级来源轻量折叠切换栏（渐进披露，减少压迫感） */}
+              <div className="plm-imp-alt-sources">
+                <div className="plm-imp-alt-bar">
                   <button
-                    className="plm-btn plm-btn-subtle"
-                    style={{ flexShrink: 0, background: 'var(--plm-elevated)' }}
-                    disabled={parsing || !localPath.trim()}
-                    onClick={handleLocalPathOpen}
+                    type="button"
+                    className="plm-imp-alt-btn"
+                    disabled={parsing}
+                    onClick={loadDshSessions}
                   >
-                    {parsing ? '读取中…' : '读取目录'}
+                    <strong>从本机已有对话挑选</strong>
+                    <span>{parsing ? '正在读取…' : '浏览历史会话补充提取'}</span>
                   </button>
-                </div>
-              </div>
-
-              <div className="plm-surface-block" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 20 }}>
-                <div>
-                  <div style={{ fontSize: 14, fontWeight: 600 }}>从本机已有对话中挑选</div>
-                  <div style={{ fontSize: 12.5, color: 'var(--plm-fg-2)', marginTop: 3 }}>
-                    浏览 DeepSeek Harness 已保存的历史对话，选择特定几段补充提取记忆。
-                  </div>
-                </div>
-                <button
-                  className="plm-btn plm-btn-subtle"
-                  style={{ flexShrink: 0, background: 'var(--plm-elevated)' }}
-                  disabled={parsing}
-                  onClick={loadDshSessions}
-                >
-                  {parsing ? '读取中…' : '浏览对话'}
-                </button>
-              </div>
-
-              {bodies.length > 0 && (
-                <div className="plm-surface-block" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                  <div>
-                    <div style={{ fontSize: 13.5, fontWeight: 600 }}>或从实时分析存档文件夹直接恢复导入记忆</div>
-                    <div style={{ fontSize: 12, color: 'var(--plm-fg-3)', marginTop: 2 }}>
-                      若之前分析中途暂停、失败或退出，可直接将已存档的分段成果一键归并写入记忆库，无需重跑。
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    <input
-                      className="plm-input"
-                      style={{ flex: 1 }}
-                      placeholder={defaultArchiveDir}
-                      disabled={parsing || pickingDir || submitting}
-                      value={archiveDir}
-                      onChange={(e) => {
-                        setArchiveDir(e.target.value);
-                        setArchiveInspect(null);
-                      }}
-                    />
-                    {canPickDirectory && (
-                      <button
-                        type="button"
-                        className="plm-btn plm-btn-sm"
-                        style={{ flexShrink: 0 }}
-                        disabled={parsing || pickingDir || submitting}
-                        onClick={() => handlePickArchiveDirectory(true)}
-                      >
-                        {pickingDir ? '等待选择…' : '选择文件夹…'}
-                      </button>
-                    )}
+                  <button
+                    type="button"
+                    className={`plm-imp-alt-btn ${altSourceTab === 'local' ? 'is-active' : ''}`}
+                    onClick={() => setAltSourceTab((t) => (t === 'local' ? '' : 'local'))}
+                  >
+                    <strong>读取本机文件路径</strong>
+                    <span>100MB+ 大包零拷贝直读</span>
+                  </button>
+                  {bodies.length > 0 && (
                     <button
                       type="button"
-                      className="plm-btn plm-btn-subtle"
-                      style={{ flexShrink: 0, background: 'var(--plm-elevated)' }}
-                      disabled={parsing || submitting || !archiveDir.trim()}
-                      onClick={() => handleInspectArchive()}
+                      className={`plm-imp-alt-btn ${altSourceTab === 'archive' ? 'is-active' : ''}`}
+                      onClick={() => setAltSourceTab((t) => (t === 'archive' ? '' : 'archive'))}
                     >
-                      扫描存档
+                      <strong>从存档文件夹恢复</strong>
+                      <span>直接归并已分析的分段成果</span>
                     </button>
+                  )}
+                </div>
+
+                {altSourceTab === 'local' && (
+                  <div className="plm-imp-alt-drawer">
+                    <div className="plm-imp-h2">输入本机导出文件路径</div>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <input
+                        className="plm-input"
+                        style={{ flex: 1 }}
+                        placeholder="例如 ~/Desktop/deepseek_data-2026-12-09.zip"
+                        disabled={parsing}
+                        value={localPath}
+                        onChange={(e) => setLocalPath(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && localPath.trim() && !parsing) handleLocalPathOpen();
+                        }}
+                        autoFocus
+                      />
+                      <button
+                        type="button"
+                        className="plm-btn plm-btn-primary plm-btn-sm"
+                        style={{ flexShrink: 0 }}
+                        disabled={parsing || !localPath.trim()}
+                        onClick={handleLocalPathOpen}
+                      >
+                        {parsing ? '读取中…' : '读取目录'}
+                      </button>
+                    </div>
                   </div>
-                  {archiveInspect?.exists && archiveInspect.completedSegments > 0 && (
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingTop: 4, flexWrap: 'wrap' }}>
-                      <div style={{ fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
-                        已发现 <strong>{archiveInspect.completedSegments}</strong> 个已完成分段（涉及 {archiveInspect.conversationsCount} 条对话）
+                )}
+
+                {altSourceTab === 'archive' && bodies.length > 0 && (
+                  <div className="plm-imp-alt-drawer">
+                    <div>
+                      <div className="plm-imp-h2">从实时分析存档文件夹恢复导入</div>
+                      <div className="plm-imp-meta" style={{ marginTop: 2 }}>
+                        若上次分析中途暂停或退出，可直接扫描存档并将已完成分段一键归并写入记忆库。
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        {bodies.length > 0 && (
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <input
+                        className="plm-input"
+                        style={{ flex: 1 }}
+                        placeholder={defaultArchiveDir}
+                        disabled={parsing || pickingDir || submitting}
+                        value={archiveDir}
+                        onChange={(e) => {
+                          setArchiveDir(e.target.value);
+                          setArchiveInspect(null);
+                        }}
+                      />
+                      {canPickDirectory && (
+                        <button
+                          type="button"
+                          className="plm-btn plm-btn-sm"
+                          style={{ flexShrink: 0 }}
+                          disabled={parsing || pickingDir || submitting}
+                          onClick={() => handlePickArchiveDirectory(true)}
+                        >
+                          {pickingDir ? '等待选择…' : '选择目录…'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="plm-btn plm-btn-primary plm-btn-sm"
+                        style={{ flexShrink: 0 }}
+                        disabled={parsing || submitting || !archiveDir.trim()}
+                        onClick={() => handleInspectArchive()}
+                      >
+                        扫描存档
+                      </button>
+                    </div>
+                    {archiveInspect?.exists && archiveInspect.completedSegments > 0 && (
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingTop: 6, borderTop: '1px solid var(--plm-hairline)', flexWrap: 'wrap' }}>
+                        <div className="plm-imp-body">
+                          已发现 <strong>{archiveInspect.completedSegments}</strong> 个已完成分段（{archiveInspect.conversationsCount} 条对话）
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <select
                             className="plm-input"
                             style={{ width: 'auto', minWidth: 110, padding: '4px 8px', fontSize: 12 }}
@@ -948,32 +974,41 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                             onChange={(e) => setTargetBodyId(e.target.value)}
                           >
                             {bodies.map((b) => (
-                              <option key={b.id} value={b.id}>
-                                {b.name}
-                              </option>
+                              <option key={b.id} value={b.id}>{b.name}</option>
                             ))}
                           </select>
-                        )}
-                        <button
-                          type="button"
-                          className="plm-btn plm-btn-primary plm-btn-sm"
-                          disabled={submitting}
-                          onClick={() => handleCommitArchive(archiveInspect.archiveDir)}
-                        >
-                          直接导入记忆
-                        </button>
+                          <button
+                            type="button"
+                            className="plm-btn plm-btn-primary plm-btn-sm"
+                            disabled={submitting}
+                            onClick={() => handleCommitArchive(archiveInspect.archiveDir)}
+                          >
+                            直接导入记忆
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  )}
-                </div>
-              )}
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* 3. 视觉第三落点：最近分析记录 */}
+              <ImportHistoryPanel
+                records={recentAnalyses}
+                loading={historyLoading}
+                error={historyError}
+                busyId={openingAnalysis || (submitting ? 'submitting' : '')}
+                onRefresh={loadRecentAnalyses}
+                onOpen={openRecentAnalysis}
+                onDelete={deleteRecentAnalyses}
+              />
             </div>
           )}
 
           {step === 2 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1, minHeight: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 240, flexWrap: 'wrap' }}>
+              <div className="plm-imp-filter-bar">
+                <div className="plm-imp-filter-left">
                   <input
                     className="plm-input"
                     style={{ flex: 1, minWidth: 180 }}
@@ -984,19 +1019,21 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                   {formatArchiveLabel(archiveFormat) && (
                     <span className="plm-pill plm-pill-info">{formatArchiveLabel(archiveFormat)}</span>
                   )}
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5, color: 'var(--plm-fg-2)', whiteSpace: 'nowrap', cursor: 'pointer' }}>
+                </div>
+                <div className="plm-imp-filter-right">
+                  <label className="plm-imp-meta" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--plm-fg-2)', whiteSpace: 'nowrap', cursor: 'pointer' }}>
                     <input type="checkbox" checked={hideImported} onChange={(e) => setHideImported(e.target.checked)} />
                     隐藏已提取
                   </label>
                   {hasPinned && (
-                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5, color: 'var(--plm-fg-2)', whiteSpace: 'nowrap', cursor: 'pointer' }}>
+                    <label className="plm-imp-meta" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: 'var(--plm-fg-2)', whiteSpace: 'nowrap', cursor: 'pointer' }}>
                       <input type="checkbox" checked={pinnedOnly} onChange={(e) => setPinnedOnly(e.target.checked)} />
                       仅看置顶
                     </label>
                   )}
                   <select
                     className="plm-select"
-                    style={{ width: 'auto', fontSize: 12.2, padding: '4px 8px' }}
+                    style={{ width: 'auto', fontSize: 12, padding: '4px 8px' }}
                     value={sortBy}
                     onChange={(e) => setSortBy(e.target.value)}
                   >
@@ -1004,12 +1041,10 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                     <option value="recent">最近更新</option>
                     <option value="messages">消息最多</option>
                   </select>
-                </div>
-                <div style={{ display: 'flex', gap: 4 }}>
-                  <button className="plm-btn plm-btn-sm" onClick={() => setSelectedIds(new Set(filteredConversations.map((c) => c.id)))}>
-                    全选当前筛选
+                  <button type="button" className="plm-btn plm-btn-sm" onClick={() => setSelectedIds(new Set(filteredConversations.map((c) => c.id)))}>
+                    全选
                   </button>
-                  <button className="plm-btn plm-btn-sm" onClick={() => setSelectedIds(new Set())}>
+                  <button type="button" className="plm-btn plm-btn-sm" onClick={() => setSelectedIds(new Set())}>
                     清空
                   </button>
                 </div>

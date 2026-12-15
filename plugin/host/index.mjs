@@ -335,17 +335,26 @@ export class PalimpsestRuntime {
     const ids = Array.isArray(params.analysisIds) ? params.analysisIds.map(String) : [String(params.analysisId || '')];
     const keys = [...new Set(ids.filter(Boolean))];
     if (!keys.length) throw new Error('请选择要删除的分析记录');
-    const entries = keys.map((id) => {
+    const entries = [];
+    for (const id of keys) {
       const row = this.importHistory.get(id) || this.importJobs.get(id);
       if (!row || this.importHistory.isTombstoned(row)) {
-        const error = new Error('未找到该分析记录，可能已删除或需要刷新列表');
-        error.code = 'IMPORT_ANALYSIS_NOT_FOUND';
-        throw error;
+        if (keys.length === 1) {
+          const error = new Error('未找到该分析记录，可能已删除或需要刷新列表');
+          error.code = 'IMPORT_ANALYSIS_NOT_FOUND';
+          throw error;
+        }
+        continue;
       }
       const related = [...this.importJobs.values()].filter((job) => job.id === row.id || job.originAnalysisId === row.id
         || (row.importRunId && job.importRunId === row.importRunId) || (row.archiveDir && job.archiveDir === row.archiveDir));
-      return { id, row, related };
-    });
+      entries.push({ id, row, related });
+    }
+    if (!entries.length) {
+      const error = new Error('未找到可删除的分析记录，请刷新列表');
+      error.code = 'IMPORT_ANALYSIS_NOT_FOUND';
+      throw error;
+    }
     const active = entries.flatMap(({ related }) => related).filter((job) =>
       ['running', 'paused'].includes(job.status) || this.importJobControllers.has(job.id));
     if (active.length && !params.force) {
@@ -769,6 +778,109 @@ export class PalimpsestRuntime {
       case 'memory:graph': {
         const inst = await this.resolveBody(bodyId);
         return inst.repo.getGraphData();
+      }
+      case 'memory:summarizeClusters': {
+        const inst = await this.resolveBody(bodyId);
+        const clusters = Array.isArray(params.clusters) ? params.clusters.slice(0, 16) : [];
+        if (clusters.length === 0) return { summaries: {} };
+
+        const cacheFile = path.join(this.manager.stateDir, 'cluster-summaries.json');
+        let cache = {};
+        try {
+          if (fs.existsSync(cacheFile)) {
+            cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) || {};
+          }
+        } catch {
+          cache = {};
+        }
+
+        const summaries = {};
+        const pending = [];
+        const fallbackFor = (cl) => {
+          const items = Array.isArray(cl.items) ? cl.items : [];
+          const firstDesc = items.map((x) => String(x.description || '').trim()).find(Boolean) || '';
+          const firstLabel = items.map((x) => String(x.label || '').trim()).find(Boolean) || cl.group || '零散记忆';
+          const shortTitle = (firstDesc || firstLabel).replace(/[#*`\[\]()]/g, '').trim().slice(0, 8) || '零散记忆';
+          return {
+            label: shortTitle,
+            summary: `收纳 ${items.length} 篇相关零散记忆（含 ${items.slice(0, 2).map((x) => x.label || x.path).join('、')}）`,
+            source: 'heuristic',
+          };
+        };
+
+        for (const cl of clusters) {
+          const key = `${inst.meta.id}:${cl.hash || cl.id}`;
+          if (cache[key]?.label) {
+            summaries[cl.id] = { ...cache[key], source: 'cache' };
+          } else {
+            pending.push(cl);
+          }
+        }
+
+        if (pending.length > 0) {
+          let aiResults = null;
+          try {
+            const llm = await createHostDreamModelCaller(this.hostServices);
+            if (typeof llm === 'function') {
+              const payload = pending.map((cl) => ({
+                id: cl.id,
+                group: cl.group,
+                files: (cl.items || []).slice(0, 12).map((x) => ({
+                  title: String(x.label || x.path || '').slice(0, 40),
+                  desc: String(x.description || '').slice(0, 60),
+                })),
+              }));
+              const prompt = [
+                '你是记忆图谱分类助手。下面是一组由零散记忆文件聚成的簇，请为每个簇生成一个极简中文分类标题（4~8个汉字，直白好懂，不要编号或标点）和一句简短总结（12~24字）。',
+                '只返回纯 JSON 对象，格式：{"<cluster_id>": {"label": "4~8字分类名", "summary": "简短总结"}}，不要输出多余说明。',
+                JSON.stringify(payload),
+              ].join('\n');
+              const resp = await llm({
+                messages: [{ role: 'user', content: prompt }],
+                maxTokens: 512,
+                temperature: 0.2,
+              });
+              const rawText = String(resp?.content || resp?.text || '').trim();
+              const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+              if (jsonMatch) {
+                aiResults = JSON.parse(jsonMatch[0]);
+              }
+            }
+          } catch {
+            aiResults = null;
+          }
+
+          let cacheDirty = false;
+          for (const cl of pending) {
+            const key = `${inst.meta.id}:${cl.hash || cl.id}`;
+            const hit = aiResults?.[cl.id];
+            if (hit && typeof hit.label === 'string' && hit.label.trim()) {
+              const entry = {
+                label: hit.label.trim().slice(0, 12),
+                summary: String(hit.summary || '').trim().slice(0, 60) || fallbackFor(cl).summary,
+              };
+              summaries[cl.id] = { ...entry, source: 'ai' };
+              cache[key] = entry;
+              cacheDirty = true;
+            } else {
+              summaries[cl.id] = fallbackFor(cl);
+            }
+          }
+
+          if (cacheDirty) {
+            try {
+              const keys = Object.keys(cache);
+              if (keys.length > 400) {
+                for (const oldKey of keys.slice(0, keys.length - 400)) delete cache[oldKey];
+              }
+              fs.writeFileSync(cacheFile, JSON.stringify(cache, null, 2), 'utf8');
+            } catch {
+              // ignore cache write error
+            }
+          }
+        }
+
+        return { summaries };
       }
       case 'memory:activity': {
         const inst = await this.resolveBody(bodyId);
@@ -1594,6 +1706,7 @@ export class PalimpsestRuntime {
           bodyInstance: inst,
           reportId: String(params.reportId || ''),
           reportsFile: this.manager._auditReportsFile(inst),
+          selectedPaths: Array.isArray(params.selectedPaths) ? params.selectedPaths : null,
           resolveFeedback: (ids) => this.manager.resolveFeedback(inst.meta.id, ids),
           onDelta: (delta) => this.manager.broadcastDelta(inst.meta.id, delta),
         });

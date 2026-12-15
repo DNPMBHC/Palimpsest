@@ -5,6 +5,7 @@ import ImportWizardModal from './ImportWizardModal.jsx';
 import { GROUP_ORDER, computeGraphLayout } from './graph-layout.mjs';
 import { wheelZoomFactor } from './scene-interaction.mjs';
 import { buildGraphHierarchy, createGraphSceneView } from './graph-hierarchy.mjs';
+import { createSynapticEngine } from './synaptic-engine.mjs';
 import {
   getActiveCenterBodyId,
   refreshBodies,
@@ -40,8 +41,10 @@ function GraphCanvas({
   highlightedPaths = [],
   selectedNodeId = '',
   matchingNodeIds = new Set(),
+  bloomKey = 'root',
   onSelectNode,
   onOpenFile,
+  onBackgroundClick,
   graphControlsRef,
 }) {
   const [zoom, setZoom] = useState(1);
@@ -49,9 +52,304 @@ function GraphCanvas({
   const [hoveredId, setHoveredId] = useState(null);
   const dragRef = useRef(null);
   const graphWrapRef = useRef(null);
+  const svgRef = useRef(null);
+  const fxCanvasRef = useRef(null);
+  const fxEngineRef = useRef(null);
+  const hoveredIdRef = useRef(null);
+  const nodeDomRefs = useRef(new Map());
+  const edgeDomRefs = useRef(new Map());
+  const livePosMapRef = useRef(new Map());
+  const expandOriginRef = useRef(null);
+  const fxDataRef = useRef({ edges: [], layout: null, highlightSet: new Set(), adjacency: new Map() });
 
   const highlightSet = useMemo(() => new Set(highlightedPaths || []), [highlightedPaths]);
   const edges = graph?.edges || [];
+
+  const adjacency = useMemo(() => {
+    const map = new Map();
+    for (const e of edges) {
+      if (!map.has(e.source)) map.set(e.source, []);
+      if (!map.has(e.target)) map.set(e.target, []);
+      map.get(e.source).push(e.target);
+      map.get(e.target).push(e.source);
+    }
+    return map;
+  }, [edges]);
+
+  const resolveNodeScreenPos = useMemo(() => (nodeId) => {
+    const svgEl = svgRef.current;
+    const canvas = fxCanvasRef.current;
+    const latestLayout = fxDataRef.current.layout;
+    if (!svgEl || !canvas || !latestLayout?.nodeMap) return null;
+    const base = latestLayout.nodeMap.get(nodeId);
+    const node = livePosMapRef.current.get(nodeId) || base;
+    if (!node) return null;
+    const ctm = svgEl.getScreenCTM();
+    const rect = canvas.getBoundingClientRect();
+    if (!ctm || !rect.width || !rect.height) return null;
+    // k：1 个 SVG 单位对应的屏幕像素；r：记忆球外缘（含描边）屏幕半径，用于让光避开球体
+    return {
+      x: node.x * ctm.a + ctm.e - rect.left,
+      y: node.y * ctm.d + ctm.f - rect.top,
+      k: ctm.a,
+      r: ((base?.r || 6) + 1) * ctm.a,
+    };
+  }, []);
+
+  useEffect(() => {
+    hoveredIdRef.current = hoveredId;
+  }, [hoveredId]);
+
+  useEffect(() => {
+    fxDataRef.current = { edges, layout, highlightSet, adjacency };
+  }, [edges, layout, highlightSet, adjacency]);
+
+  // 悬停节点：实时在关联边生长极细有机神经丝线与缓慢流光
+  useEffect(() => {
+    const engine = fxEngineRef.current;
+    if (!engine) return;
+    if (!hoveredId) {
+      engine.setHoverEdges('', [], resolveNodeScreenPos, false);
+      return;
+    }
+    const neighbors = adjacency.get(hoveredId) || [];
+    const node = layout.nodeMap.get(hoveredId);
+    engine.setHoverEdges(hoveredId, neighbors, resolveNodeScreenPos, node?.tier === 'core');
+  }, [hoveredId, adjacency, layout, resolveNodeScreenPos]);
+
+  // JS 二阶阻尼弹簧物理引擎：驱动首次打开与聚合簇下钻/回退的平滑展开
+  useEffect(() => {
+    const reducedMotion = typeof window !== 'undefined'
+      && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+    const nodes = [...layout.nodeMap.values()];
+    if (nodes.length === 0) return undefined;
+
+    if (reducedMotion) {
+      livePosMapRef.current.clear();
+      nodes.forEach((n) => livePosMapRef.current.set(n.id, { x: n.x, y: n.y }));
+      expandOriginRef.current = null;
+      return undefined;
+    }
+
+    const centerX = layout.bounds.x + layout.bounds.w / 2;
+    const centerY = layout.bounds.y + layout.bounds.h / 2;
+    const origin = expandOriginRef.current || { x: centerX, y: centerY };
+    expandOriginRef.current = null;
+
+    const maxDist = Math.max(120, Math.hypot(layout.bounds.w, layout.bounds.h) * 0.5);
+    const startTime = performance.now();
+
+    // 每个节点初始化物理状态（由核心/父簇中心偏移 28%~42% 处平滑舒展到位，克制且流畅）
+    const states = nodes.map((n) => {
+      const pull = n.tier === 'core' ? 0.14 : 0.36;
+      const sx = n.x + (origin.x - n.x) * pull;
+      const sy = n.y + (origin.y - n.y) * pull;
+      const distRatio = n.tier === 'core'
+        ? 0
+        : Math.min(1, Math.hypot(n.x - origin.x, n.y - origin.y) / maxDist);
+      return {
+        id: n.id,
+        tx: n.x,
+        ty: n.y,
+        x: sx,
+        y: sy,
+        vx: 0,
+        vy: 0,
+        scale: n.tier === 'core' ? 0.88 : 0.72,
+        vScale: 0,
+        delayMs: Math.round(distRatio * 135),
+      };
+    });
+
+    const stateById = new Map(states.map((s) => [s.id, s]));
+    const stiffness = 185;
+    const damping = 23;
+    let rafId = 0;
+    let prevNow = startTime;
+
+    const step = (now) => {
+      const dt = Math.min(0.032, Math.max(0.004, (now - prevNow) / 1000));
+      prevNow = now;
+      let anyMoving = false;
+
+      for (let i = 0; i < states.length; i++) {
+        const s = states[i];
+        const el = nodeDomRefs.current.get(s.id);
+        if (now - startTime < s.delayMs) {
+          anyMoving = true;
+          livePosMapRef.current.set(s.id, { x: s.x, y: s.y });
+          if (el) {
+            el.setAttribute('transform', `translate(${s.x.toFixed(2)}, ${s.y.toFixed(2)}) scale(${s.scale.toFixed(3)})`);
+          }
+          continue;
+        }
+        const ax = (s.tx - s.x) * stiffness - s.vx * damping;
+        const ay = (s.ty - s.y) * stiffness - s.vy * damping;
+        const aScale = (1 - s.scale) * (stiffness * 1.1) - s.vScale * (damping * 0.95);
+
+        s.vx += ax * dt;
+        s.vy += ay * dt;
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+
+        s.vScale += aScale * dt;
+        s.scale += s.vScale * dt;
+
+        const done =
+          Math.abs(s.tx - s.x) < 0.2 &&
+          Math.abs(s.ty - s.y) < 0.2 &&
+          Math.abs(s.vx) < 0.5 &&
+          Math.abs(s.vy) < 0.5 &&
+          Math.abs(1 - s.scale) < 0.004;
+
+        if (done) {
+          s.x = s.tx;
+          s.y = s.ty;
+          s.scale = 1;
+        } else {
+          anyMoving = true;
+        }
+
+        livePosMapRef.current.set(s.id, { x: s.x, y: s.y });
+        if (el) {
+          el.setAttribute(
+            'transform',
+            done
+              ? `translate(${s.tx.toFixed(1)}, ${s.ty.toFixed(1)})`
+              : `translate(${s.x.toFixed(2)}, ${s.y.toFixed(2)}) scale(${s.scale.toFixed(3)})`,
+          );
+        }
+      }
+
+      // 同步连线两端坐标，让连线随神经元展开自然拉伸
+      const curEdges = fxDataRef.current.edges || [];
+      for (let i = 0; i < curEdges.length; i++) {
+        const lineEl = edgeDomRefs.current.get(i);
+        if (!lineEl) continue;
+        const ps = stateById.get(curEdges[i].source);
+        const pt = stateById.get(curEdges[i].target);
+        if (ps && pt) {
+          lineEl.setAttribute('x1', ps.x.toFixed(1));
+          lineEl.setAttribute('y1', ps.y.toFixed(1));
+          lineEl.setAttribute('x2', pt.x.toFixed(1));
+          lineEl.setAttribute('y2', pt.y.toFixed(1));
+        }
+      }
+
+      if (anyMoving) {
+        rafId = requestAnimationFrame(step);
+      } else {
+        rafId = 0;
+      }
+    };
+
+    rafId = requestAnimationFrame(step);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [bloomKey, layout]);
+
+  // 原生 JS 神经突触动力学与景深柔光引擎（方案 A：暖琥珀红 / 钴蓝冰青极克制交替，稍高活跃度级联微闪）
+  useEffect(() => {
+    const canvas = fxCanvasRef.current;
+    const wrap = graphWrapRef.current;
+    if (!canvas || !wrap) return undefined;
+
+    const engine = createSynapticEngine(canvas);
+    fxEngineRef.current = engine;
+
+    const syncSize = () => {
+      const rect = wrap.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        engine.resize(rect.width, rect.height);
+      }
+    };
+    syncSize();
+
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(syncSize);
+      ro.observe(wrap);
+    }
+
+    const reducedMotion = typeof window !== 'undefined'
+      && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+
+    let timerId = 0;
+    let lastEdgeKey = '';
+
+    const fireCascadeOnce = () => {
+      if (reducedMotion || document.visibilityState === 'hidden') return;
+      if (dragRef.current) return;
+      const { edges: curEdges, layout: curLayout, highlightSet: curHighlights, adjacency: curAdj } = fxDataRef.current;
+      if (!curEdges || curEdges.length === 0 || !curLayout?.nodeMap) return;
+
+      const validEdges = curEdges.filter((e) => curLayout.nodeMap.has(e.source) && curLayout.nodeMap.has(e.target));
+      if (validEdges.length === 0) return;
+
+      const priority = validEdges.filter((e) => {
+        const sn = curLayout.nodeMap.get(e.source);
+        const tn = curLayout.nodeMap.get(e.target);
+        return sn?.tier === 'core' || tn?.tier === 'core' || curHighlights.has(sn?.path) || curHighlights.has(tn?.path);
+      });
+      const pool = (priority.length > 0 && Math.random() < 0.65) ? priority : validEdges;
+      let picked = pool[Math.floor(Math.random() * pool.length)];
+      if (pool.length > 1 && `${picked.source}->${picked.target}` === lastEdgeKey) {
+        picked = pool[(pool.indexOf(picked) + 1) % pool.length];
+      }
+      lastEdgeKey = `${picked.source}->${picked.target}`;
+
+      const reverse = Math.random() < 0.48;
+      const srcId = reverse ? picked.target : picked.source;
+      const dstId = reverse ? picked.source : picked.target;
+
+      engine.spawnCascade({
+        srcId,
+        dstId,
+        resolveNode: resolveNodeScreenPos,
+        maxHops: validEdges.length >= 6 ? 2 : 1,
+        intensity: hoveredIdRef.current ? 0.56 : 0.88,
+        nextHopPicker: (currentId, prevId) => {
+          const nexts = (curAdj.get(currentId) || []).filter(
+            (id) => id !== prevId && curLayout.nodeMap.has(id),
+          );
+          if (nexts.length <= 1) return nexts;
+          const copy = [...nexts];
+          for (let k = copy.length - 1; k > 0; k--) {
+            const j = Math.floor(Math.random() * (k + 1));
+            [copy[k], copy[j]] = [copy[j], copy[k]];
+          }
+          return copy.slice(0, 2);
+        },
+      });
+    };
+
+    const scheduleNext = (delayMs) => {
+      timerId = window.setTimeout(() => {
+        fireCascadeOnce();
+        if (Math.random() < 0.25 && (fxDataRef.current.edges?.length || 0) >= 8) {
+          window.setTimeout(() => fireCascadeOnce(), 360);
+        }
+        scheduleNext(2100 + Math.round(Math.random() * 1400));
+      }, delayMs);
+    };
+
+    if (!reducedMotion) {
+      // 打开界面后 480ms 即可感受到一轮克制的初始化神经级联微光
+      scheduleNext(480);
+    }
+
+    return () => {
+      window.clearTimeout(timerId);
+      ro?.disconnect();
+      engine.dispose();
+      fxEngineRef.current = null;
+    };
+  }, [resolveNodeScreenPos]);
+
+  useEffect(() => {
+    fxEngineRef.current?.clear?.();
+  }, [bloomKey]);
   const connectedSet = useMemo(() => {
     const focusId = hoveredId || selectedNodeId;
     if (!focusId) return null;
@@ -155,33 +453,50 @@ function GraphCanvas({
         className="plm-graph-stage"
       >
         <svg
+          ref={svgRef}
           className="plm-graph-svg"
           viewBox={viewBox}
           preserveAspectRatio="xMidYMid meet"
           onPointerDown={(e) => {
             if (e.target.closest('g[data-node]')) return;
             const scale = e.currentTarget.getScreenCTM()?.a || 1;
-            dragRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y, scale };
+            dragRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y, scale, moved: false };
             e.currentTarget.setPointerCapture(e.pointerId);
           }}
           onPointerMove={(e) => {
             if (!dragRef.current) return;
-            setPan({
-              x: dragRef.current.panX + (e.clientX - dragRef.current.x) / dragRef.current.scale,
-              y: dragRef.current.panY + (e.clientY - dragRef.current.y) / dragRef.current.scale,
-            });
+            const dx = e.clientX - dragRef.current.x;
+            const dy = e.clientY - dragRef.current.y;
+            if (!dragRef.current.moved && Math.hypot(dx, dy) > 5) {
+              dragRef.current.moved = true;
+            }
+            if (dragRef.current.moved) {
+              setPan({
+                x: dragRef.current.panX + dx / dragRef.current.scale,
+                y: dragRef.current.panY + dy / dragRef.current.scale,
+              });
+            }
           }}
-          onPointerUp={() => {
+          onPointerUp={(e) => {
+            const wasDrag = dragRef.current?.moved;
             dragRef.current = null;
+            if (!wasDrag && !e.target.closest('g[data-node]')) {
+              onBackgroundClick?.();
+            }
           }}
           onPointerLeave={() => {
             dragRef.current = null;
           }}
           onPointerCancel={() => { dragRef.current = null; }}
         >
+          <g key={bloomKey}>
           {/* 1. 语义分区框（Letta 风格：极细 1px 实线矩形 + 外侧左上角全大写标题；点阵背景由外层容器静止承载） */}
-          {[...externalBoxes, ...coreBoxes].map((b) => (
-            <g key={`plate-${b.name}`}>
+          {[...externalBoxes, ...coreBoxes].map((b, bIdx) => (
+            <g
+              key={`plate-${b.name}`}
+              className="plm-graph-region-group"
+              style={{ animationDelay: `${Math.min(bIdx * 28, 120)}ms` }}
+            >
               <rect
                 className="memory-graph-region"
                 x={b.minX}
@@ -206,7 +521,8 @@ function GraphCanvas({
             </g>
           ))}
 
-          {/* 2. 关联引用线（0.85px 极轻连线，悬停节点时丝滑亮起） */}
+          {/* 2. 关联引用线（0.85px 极轻连线，悬停节点时丝滑亮起并跟随 JS 弹簧舒展） */}
+          <g className="plm-graph-edges-layer">
           {edges.map((e, i) => {
             const s = layout.nodeMap.get(e.source);
             const t = layout.nodeMap.get(e.target);
@@ -217,21 +533,26 @@ function GraphCanvas({
             return (
               <line
                 key={i}
+                ref={(el) => {
+                  if (el) edgeDomRefs.current.set(i, el);
+                  else edgeDomRefs.current.delete(i);
+                }}
                 x1={s.x.toFixed(1)}
                 y1={s.y.toFixed(1)}
                 x2={t.x.toFixed(1)}
                 y2={t.y.toFixed(1)}
                 stroke={hl ? 'var(--memory-scene-accent)' : 'var(--memory-scene-fg-dim)'}
-                strokeWidth={hl ? 1.4 : 0.85}
-                strokeOpacity={dim ? 0.06 : hl ? 0.72 : 0.22}
+                strokeWidth={hl ? 1.2 : 0.85}
+                strokeOpacity={dim ? 0.05 : hl ? 0.45 : 0.2}
                 strokeLinecap="round"
                 pointerEvents="none"
                 style={{ transition: 'stroke 260ms cubic-bezier(0.22, 1, 0.36, 1), stroke-opacity 260ms cubic-bezier(0.22, 1, 0.36, 1), stroke-width 260ms cubic-bezier(0.22, 1, 0.36, 1)' }}
               />
             );
           })}
+          </g>
 
-          {/* 3. 前景记忆节点（Letta 风格：白边描轮廓 + 比例圆 + 正下方干净无框标题） */}
+          {/* 3. 前景记忆节点（JS 二阶阻尼弹簧物理展开 + 点击突触共振） */}
           {[...layout.nodeMap.values()].map((n) => {
             const isHovered = hoveredId === n.id;
             const isCommitHit = highlightSet.has(n.path);
@@ -242,9 +563,27 @@ function GraphCanvas({
             const isAggregate = n.kind === 'aggregate';
             const shortLabel = label.length > 10 ? `${label.slice(0, 9)}…` : label;
 
+            const triggerNodeSelect = () => {
+              if (isAggregate) {
+                expandOriginRef.current = { x: n.x, y: n.y };
+              } else {
+                fxEngineRef.current?.pulseFromNode?.({
+                  nodeId: n.id,
+                  neighborIds: adjacency.get(n.id) || [],
+                  resolveNode: resolveNodeScreenPos,
+                  isCore: n.tier === 'core',
+                });
+              }
+              onSelectNode?.(n.id);
+            };
+
             return (
               <g
                 key={n.id}
+                ref={(el) => {
+                  if (el) nodeDomRefs.current.set(n.id, el);
+                  else nodeDomRefs.current.delete(n.id);
+                }}
                 data-node={n.id}
                 data-selection-state={isSelected ? 'selected' : isHovered ? 'hover' : 'idle'}
                 transform={`translate(${n.x.toFixed(1)}, ${n.y.toFixed(1)})`}
@@ -264,10 +603,10 @@ function GraphCanvas({
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' || event.key === ' ') {
                     event.preventDefault();
-                    onSelectNode?.(n.id);
+                    triggerNodeSelect();
                   }
                 }}
-                onClick={() => onSelectNode?.(n.id)}
+                onClick={triggerNodeSelect}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
                   if (!isAggregate && n.path) onOpenFile?.(n.path);
@@ -327,7 +666,9 @@ function GraphCanvas({
               </g>
             );
           })}
+          </g>
         </svg>
+        <canvas ref={fxCanvasRef} className="plm-prismatic-canvas" aria-hidden="true" />
       </div>
 
       {hovered && (
@@ -400,11 +741,12 @@ function GraphCanvas({
   );
 }
 
-function GraphWorkspace({ graph, files, highlightedPaths, loadError, loading, onRetry, onOpenFile }) {
+function GraphWorkspace({ bodyId, graph, files, highlightedPaths, externalFocusPath = '', loadError, loading, onRetry, onOpenFile }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState('all');
   const [expandedPath, setExpandedPath] = useState([]);
   const [selectedNodeId, setSelectedNodeId] = useState('');
+  const [clusterSummaries, setClusterSummaries] = useState({});
   const graphControlsRef = useRef(null);
 
   const groups = useMemo(() => {
@@ -427,15 +769,69 @@ function GraphWorkspace({ graph, files, highlightedPaths, loadError, loading, on
   }, [graph, groupFilter]);
 
   const hierarchy = useMemo(() => buildGraphHierarchy(visibleGraph), [visibleGraph]);
-  const sceneGraph = useMemo(
+  const rawSceneGraph = useMemo(
     () => createGraphSceneView(visibleGraph, hierarchy, expandedPath),
     [visibleGraph, hierarchy, expandedPath],
   );
+
+  // 为当前可见的零散碎片收纳簇异步请求 AI 简短分类总结（4~8字），命中本地缓存毫秒级返回
+  const visibleClustersKey = useMemo(() => {
+    const aggs = rawSceneGraph.nodes.filter((n) => n.kind === 'aggregate' && Array.isArray(n.memberItems) && n.memberItems.length > 0);
+    return aggs.map((n) => `${n.id}:${n.clusterHash || ''}`).join('|');
+  }, [rawSceneGraph.nodes]);
+
+  useEffect(() => {
+    if (!bodyId || !visibleClustersKey) return undefined;
+    const clusters = rawSceneGraph.nodes
+      .filter((n) => n.kind === 'aggregate' && Array.isArray(n.memberItems) && n.memberItems.length > 0)
+      .filter((n) => !clusterSummaries[n.clusterHash || n.id])
+      .map((n) => ({
+        id: n.id,
+        hash: n.clusterHash || n.id,
+        group: n.group,
+        items: n.memberItems,
+      }));
+    if (clusters.length === 0) return undefined;
+    let alive = true;
+    palimpsestRpc('memory:summarizeClusters', { bodyId, clusters })
+      .then((res) => {
+        if (!alive || !res?.summaries) return;
+        setClusterSummaries((prev) => {
+          const next = { ...prev };
+          for (const cl of clusters) {
+            const sum = res.summaries[cl.id];
+            if (sum?.label) next[cl.hash] = sum;
+          }
+          return next;
+        });
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [bodyId, visibleClustersKey]);
+
+  const sceneGraph = useMemo(() => ({
+    ...rawSceneGraph,
+    nodes: rawSceneGraph.nodes.map((node) => {
+      if (node.kind !== 'aggregate') return node;
+      const aiSum = clusterSummaries[node.clusterHash || node.id];
+      if (!aiSum) return node;
+      return {
+        ...node,
+        label: aiSum.label || node.label,
+        description: aiSum.summary || node.description,
+      };
+    }),
+  }), [rawSceneGraph, clusterSummaries]);
+
   const fileMetaMap = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
   const graphLayout = useMemo(
     () => computeGraphLayout(sceneGraph.nodes, fileMetaMap),
     [sceneGraph, fileMetaMap],
   );
+  const effectiveHighlightedPaths = useMemo(() => {
+    if (!externalFocusPath) return highlightedPaths;
+    return [...new Set([...(highlightedPaths || []), externalFocusPath])];
+  }, [highlightedPaths, externalFocusPath]);
 
   const query = searchQuery.trim().toLocaleLowerCase();
   const matchingNodes = useMemo(() => {
@@ -564,11 +960,19 @@ function GraphWorkspace({ graph, files, highlightedPaths, loadError, loading, on
           <GraphCanvas
             graph={sceneGraph}
             layout={graphLayout}
-            highlightedPaths={highlightedPaths}
+            highlightedPaths={effectiveHighlightedPaths}
             matchingNodeIds={matchingNodeIds}
             selectedNodeId={selectedNodeId}
+            bloomKey={`${groupFilter}:${sceneGraph.expandedPath.join('/') || 'root'}`}
             onSelectNode={activateSceneNode}
             onOpenFile={onOpenFile}
+            onBackgroundClick={() => {
+              if (sceneGraph.expandedPath.length > 0) {
+                returnToBreadcrumb(sceneGraph.expandedPath.length - 1);
+              } else if (selectedNodeId) {
+                setSelectedNodeId('');
+              }
+            }}
             graphControlsRef={graphControlsRef}
           />
         )}
@@ -861,6 +1265,7 @@ function HistoryPanel({
   history,
   fileMetaMap = null,
   dreams = [],
+  pendingAudits = [],
   feedbackList = [],
   overLimitFiles = [],
   onRefresh,
@@ -870,6 +1275,8 @@ function HistoryPanel({
   onApproveDream,
   onRejectDream,
   onRunDream,
+  onApplyAudit,
+  onRejectAudit,
   onAddFeedback,
   onDeleteFeedback,
   onOpenAuditModal,
@@ -1015,7 +1422,7 @@ function HistoryPanel({
   }, [history]);
 
   const diffSource = diff ? classifyCommitSource(diff) : null;
-  const pendingTotal = pendingDreams.length + overLimitFiles.length;
+  const pendingTotal = pendingDreams.length + pendingAudits.length + overLimitFiles.length;
 
   return (
     <div className="plm-deck-pane">
@@ -1266,15 +1673,13 @@ function HistoryPanel({
           </>
         )}
 
-        {/* === Tab 2: 待审矫正（Pending Dream PR Diff + 批准/驳回 + 超限文件治理） === */}
+        {/* === Tab 2: 待审矫正（统一审批收件箱：待审梦境 + 待审人设松绑提案 + 超限文件） === */}
         {deckTab === 'pending' && (
           <div className="plm-review-panel">
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
               <div>
-                <div style={{ fontSize: 12.5, fontWeight: 600 }}>待审核的记忆整理（Worktree PR）</div>
-                <div style={{ fontSize: 11, color: 'var(--plm-topo-ink-3)', fontFamily: 'var(--plm-mono)' }}>
-                  APPROVE TO MERGE // REJECT TO DISCARD SANDBOX
-                </div>
+                <div className="plm-imp-h2">待审核变更收件箱</div>
+                <div className="plm-view-meta">确认无误后批准合并，驳回将自动清理隔离沙箱</div>
               </div>
               {onRunDream && (
                 <button
@@ -1290,16 +1695,96 @@ function HistoryPanel({
                     }
                   }}
                 >
-                  {dreamBusyId === '__run__' ? '整理中…' : '触发一次整理'}
+                  {dreamBusyId === '__run__' ? '整理中…' : '运行深度整理'}
                 </button>
               )}
             </div>
 
-            {pendingDreams.length === 0 ? (
-              <div style={{ padding: '18px 12px', border: '1px dashed var(--plm-topo-line)', fontSize: 12, color: 'var(--plm-topo-ink-3)' }}>
-                当前没有待审核的梦境整理 PR。所有离线反思与规范整理均已落盘，可在「历史演化」中追溯。
+            {pendingDreams.length === 0 && pendingAudits.length === 0 && overLimitFiles.length === 0 && (
+              <div style={{ padding: '20px 14px', borderRadius: 8, background: 'var(--plm-topo-bg)', border: '1px dashed var(--plm-topo-line)', fontSize: 12.5, color: 'var(--plm-topo-ink-3)' }}>
+                当前没有待审核的整理变更或超限文件。
               </div>
-            ) : (
+            )}
+
+            {pendingAudits.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div className="plm-view-meta" style={{ fontWeight: 600, color: 'var(--plm-topo-ink-2)' }}>
+                  人设根因松绑提案（{pendingAudits.length}）
+                </div>
+                {pendingAudits.map((rep) => {
+                  const paths = (rep.proposedUpdates || []).map((u) => u.path);
+                  return (
+                    <div key={rep.id} className="plm-review-card">
+                      <div className="plm-review-card-head">
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <span className="plm-src-badge is-import">无记忆审计</span>
+                            <span className="plm-view-meta">{paths.length} 份文件修订</span>
+                          </div>
+                          <div style={{ fontSize: 13, fontWeight: 600, marginTop: 4 }}>{rep.summary}</div>
+                        </div>
+                        <div className="plm-review-actions">
+                          <button
+                            type="button"
+                            className="plm-btn plm-btn-sm"
+                            disabled={dreamBusyId === rep.id}
+                            onClick={async () => {
+                              setDreamBusyId(rep.id);
+                              try {
+                                await onRejectAudit?.(rep.id);
+                              } finally {
+                                setDreamBusyId('');
+                              }
+                            }}
+                          >
+                            驳回
+                          </button>
+                          <button
+                            type="button"
+                            className="plm-btn plm-btn-primary plm-btn-sm"
+                            disabled={dreamBusyId === rep.id || paths.length === 0}
+                            onClick={async () => {
+                              setDreamBusyId(rep.id);
+                              try {
+                                await onApplyAudit?.(rep.id, paths);
+                              } finally {
+                                setDreamBusyId('');
+                              }
+                            }}
+                          >
+                            {dreamBusyId === rep.id ? '应用中…' : '采纳提案'}
+                          </button>
+                        </div>
+                      </div>
+                      {(rep.proposedUpdates || []).slice(0, 4).map((upd, idx) => (
+                        <div key={idx} className="plm-view-meta" style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                          <button
+                            type="button"
+                            style={{ border: 0, background: 'none', padding: 0, color: 'var(--plm-topo-cyan)', fontFamily: 'var(--plm-mono)', cursor: 'pointer', textAlign: 'left', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                            onClick={() => onOpenFile?.(upd.path)}
+                          >
+                            {upd.path}
+                          </button>
+                          <span>+{upd.addedLines?.length || 0} / −{upd.removedLines?.length || 0}</span>
+                        </div>
+                      ))}
+                      {onOpenAuditModal && (
+                        <button
+                          type="button"
+                          className="plm-btn plm-btn-sm"
+                          style={{ alignSelf: 'flex-start' }}
+                          onClick={onOpenAuditModal}
+                        >
+                          查看完整因果链与逐文件勾选 →
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {pendingDreams.length > 0 && (
               pendingDreams.map((d) => {
                 const isSelected = activeDream?.id === d.id;
                 return (
@@ -1824,11 +2309,13 @@ export default function MemoryCenter() {
   const [activeCommitPaths, setActiveCommitPaths] = useState([]);
   const [recentActivity, setRecentActivity] = useState({ paths: [], kind: 'idle', at: 0 });
 
-  // 文件编辑状态
+  // 文件编辑与原位阅读浮层状态（方案 C：右侧抽屉默认 + 一键放大居中弹窗）
   const [selectedPath, setSelectedPath] = useState('');
   const [fileNavHistory, setFileNavHistory] = useState([]);
   const [activeFileLinks, setActiveFileLinks] = useState([]);
   const [activeAnchorInfo, setActiveAnchorInfo] = useState(null);
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [quickMode, setQuickMode] = useState('drawer'); // drawer | modal
   const [content, setContent] = useState('');
   const [savedContent, setSavedContent] = useState('');
   const [fileFilter, setFileFilter] = useState('');
@@ -1850,6 +2337,9 @@ export default function MemoryCenter() {
   const [auditReports, setAuditReports] = useState([]);
   const [auditNote, setAuditNote] = useState('');
   const [auditModelKey, setAuditModelKey] = useState('__default__');
+  const [dreamFocusPrompt, setDreamFocusPrompt] = useState('');
+  const [expandedDreamId, setExpandedDreamId] = useState('');
+  const [auditDeselectedByReport, setAuditDeselectedByReport] = useState({});
   const [modelsInfo, setModelsInfo] = useState({ available: true, options: [], defaultSelection: null });
   const [dshSessions, setDshSessions] = useState([]);
   const [auditSessionIds, setAuditSessionIds] = useState(() => new Set());
@@ -1951,6 +2441,7 @@ export default function MemoryCenter() {
     setFileNavHistory([]);
     setActiveFileLinks([]);
     setActiveAnchorInfo(null);
+    setQuickOpen(false);
     setRecallRes(null);
     setActiveCommitPaths([]);
     setRecentActivity({ paths: [], kind: 'idle', at: 0 });
@@ -1979,6 +2470,15 @@ export default function MemoryCenter() {
 
   const fileMetaMap = useMemo(() => new Map((files || []).map((f) => [f.path, f])), [files]);
 
+  useEffect(() => {
+    if (!quickOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setQuickOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [quickOpen]);
+
   const openFile = async (relPath, switchTab = true, bid = activeBodyId, options = {}) => {
     const rawStr = String(relPath || '');
     const hashIdx = rawStr.indexOf('#');
@@ -1990,7 +2490,13 @@ export default function MemoryCenter() {
       setFileNavHistory((prev) => [...prev.slice(-19), selectedPath]);
     }
     setSelectedPath(cleanPath);
-    if (switchTab) setMode('files');
+    if (options.inPlace) {
+      setFileView(options.initialView || 'preview');
+      setQuickOpen(true);
+    } else if (switchTab) {
+      setQuickOpen(false);
+      setMode('files');
+    }
     try {
       const data = await palimpsestRpc('memory:read', {
         bodyId: bid,
@@ -2008,7 +2514,15 @@ export default function MemoryCenter() {
     }
   };
 
+  const openQuickFile = (relPath, options = {}) => {
+    if (mode === 'files') {
+      return openFile(relPath, false, activeBodyId, { pushHistory: true, ...options });
+    }
+    return openFile(relPath, false, activeBodyId, { inPlace: true, pushHistory: quickOpen, ...options });
+  };
+
   const navigateMemoryLink = async (rawHref, fallbackInfo = null) => {
+    const useInPlace = quickOpen || mode !== 'files';
     try {
       const res = await palimpsestRpc('memory:resolveLink', {
         bodyId: activeBodyId,
@@ -2024,7 +2538,8 @@ export default function MemoryCenter() {
         setActiveAnchorInfo({ anchor: res.anchor, anchorLine: res.anchorLine || null });
         return;
       }
-      await openFile(res.target, true, activeBodyId, {
+      await openFile(res.target, !useInPlace, activeBodyId, {
+        inPlace: useInPlace,
         pushHistory: true,
         fromLink: true,
         anchor: res.anchor || '',
@@ -2035,7 +2550,8 @@ export default function MemoryCenter() {
         setError(`目标记忆文件不存在：${fallbackPath || rawHref}`);
         return;
       }
-      await openFile(fallbackPath, true, activeBodyId, {
+      await openFile(fallbackPath, !useInPlace, activeBodyId, {
+        inPlace: useInPlace,
         pushHistory: true,
         fromLink: true,
         anchor: fallbackInfo?.anchor || '',
@@ -2147,15 +2663,8 @@ export default function MemoryCenter() {
                 <button
                   type="button"
                   className="plm-header-limit-chip"
-                  onClick={() => openManageModal('list')}
-                >
-                  管理 AI
-                </button>
-                <button
-                  type="button"
-                  className="plm-header-limit-chip"
                   onClick={async () => {
-                    setOrganizeTab('audit');
+                    setOrganizeTab('history');
                     setModal('organize');
                     palimpsestRpc('curator:listModels').then(setModelsInfo).catch(() => {});
                     palimpsestRpc('import:listDshSessions', { bodyId: activeBodyId })
@@ -2164,7 +2673,7 @@ export default function MemoryCenter() {
                     palimpsestRpc('memory:lint', { bodyId: activeBodyId }).then(setLintReport).catch(() => {});
                   }}
                 >
-                  {(feedbackList.length > 0 || pendingDreams.length > 0) && <span className="plm-badge-dot" />}
+                  {(feedbackList.length > 0 || pendingDreams.length > 0 || auditReports.some((r) => r.status === 'pending_review')) && <span className="plm-badge-dot" />}
                   <span>整理</span>
                 </button>
                 <button type="button" className="plm-btn plm-btn-primary plm-btn-sm" onClick={() => setModal('import')}>
@@ -2209,7 +2718,7 @@ export default function MemoryCenter() {
                             style={{ background: 'none', border: 0, padding: 0, color: 'var(--plm-topo-ink)', cursor: 'pointer', textAlign: 'left', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
                             onClick={() => {
                               setLimitsOpen(false);
-                              openFile(f.path, true);
+                              openQuickFile(f.path);
                             }}
                           >
                             {f.path}
@@ -2232,27 +2741,30 @@ export default function MemoryCenter() {
           )}
 
           {/* 主工作区 */}
-          <main className="plm-stage">
+          <main className="plm-stage" style={{ position: 'relative' }}>
             {mode === 'graph' && (
               <div className="plm-overview-grid" data-visualization-layout="primary">
                 <GraphWorkspace
+                  bodyId={activeBodyId}
                   graph={graph}
                   files={files}
                   highlightedPaths={activeCommitPaths}
+                  externalFocusPath={quickOpen ? selectedPath : ''}
                   loadError={error}
                   loading={graphLoading}
                   onRetry={() => loadAll(activeBodyId)}
-                  onOpenFile={(p) => openFile(p, true)}
+                  onOpenFile={(p) => openQuickFile(p)}
                 />
                 <HistoryPanel
                   bodyId={activeBodyId}
                   history={history}
                   fileMetaMap={fileMetaMap}
                   dreams={dreams}
+                  pendingAudits={auditReports.filter((r) => r.status === 'pending_review')}
                   feedbackList={feedbackList}
                   overLimitFiles={files.filter((f) => f.overLimit)}
                   onRefresh={() => loadAll(activeBodyId)}
-                  onOpenFile={(p) => openFile(p, true)}
+                  onOpenFile={(p) => openQuickFile(p)}
                   onCommitFilesChange={setActiveCommitPaths}
                   onRollbackFile={async (filePath, hash) => {
                     const res = await palimpsestRpc('memory:rollbackFile', { bodyId: activeBodyId, path: filePath, hash });
@@ -2270,8 +2782,18 @@ export default function MemoryCenter() {
                     await loadAll(activeBodyId);
                   }}
                   onRunDream={async () => {
-                    await palimpsestRpc('dream:run', { bodyId: activeBodyId, forceLintOnly: true, mergePolicy: 'manual' });
-                    setNotice('已生成新的待审整理结果');
+                    await palimpsestRpc('dream:run', { bodyId: activeBodyId, forceLintOnly: false, mergePolicy: 'review' });
+                    setNotice('AI 深度整理完成，请审阅待确认变更');
+                    await loadAll(activeBodyId);
+                  }}
+                  onApplyAudit={async (reportId, selectedPaths) => {
+                    await palimpsestRpc('curator:applyAuditReport', { bodyId: activeBodyId, reportId, selectedPaths });
+                    setNotice(`已采纳 ${selectedPaths.length} 份文件的根因松绑方案`);
+                    await loadAll(activeBodyId);
+                  }}
+                  onRejectAudit={async (reportId) => {
+                    await palimpsestRpc('curator:rejectAuditReport', { bodyId: activeBodyId, reportId });
+                    setNotice('已驳回该根因诊断提案');
                     await loadAll(activeBodyId);
                   }}
                   onAddFeedback={async (issue, context) => {
@@ -2569,7 +3091,7 @@ export default function MemoryCenter() {
                             type="button"
                             className="plm-btn plm-btn-sm"
                             style={{ padding: '0 2px', color: 'var(--plm-fg-3)', fontFamily: 'var(--plm-mono)', fontSize: 11.5 }}
-                            onClick={() => openFile(String(f.source_path || '').split('#')[0], true)}
+                            onClick={() => openQuickFile(String(f.source_path || '').split('#')[0])}
                           >
                             来源：{f.source_path}
                           </button>
@@ -2626,7 +3148,7 @@ export default function MemoryCenter() {
                                 {[r.ftsRank && '关键词', r.vecRank && '语义', r.pprRank && '关联'].filter(Boolean).join(' · ')}
                               </span>
                             </div>
-                            <button className="plm-btn plm-btn-sm" onClick={() => openFile(r.path, true)}>
+                            <button className="plm-btn plm-btn-sm" onClick={() => openQuickFile(r.path)}>
                               查看原文
                             </button>
                           </div>
@@ -2638,6 +3160,149 @@ export default function MemoryCenter() {
                     </div>
                   </div>
                 )}
+              </div>
+            )}
+            {/* 方案 C：原位文件阅读与编辑浮层（默认右侧抽屉不遮左侧图谱，一键放大为居中宽幅弹窗） */}
+            {quickOpen && selectedPath && (
+              <div
+                className={`plm-qv-overlay ${quickMode === 'modal' ? 'is-modal' : ''}`}
+                onClick={(e) => {
+                  if (quickMode === 'modal' && e.target === e.currentTarget) setQuickOpen(false);
+                }}
+              >
+                <div
+                  className={`plm-qv-panel ${quickMode === 'modal' ? 'is-modal' : 'is-drawer'}`}
+                  role="dialog"
+                  aria-label={`阅读 ${selectedPath}`}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="plm-qv-head">
+                    <div className="plm-qv-title-row">
+                      {fileNavHistory.length > 0 && (
+                        <button
+                          type="button"
+                          className="plm-btn plm-btn-sm"
+                          title={`返回 ${fileNavHistory[fileNavHistory.length - 1]}`}
+                          onClick={() => {
+                            const prevPath = fileNavHistory[fileNavHistory.length - 1];
+                            setFileNavHistory((stack) => stack.slice(0, -1));
+                            if (prevPath) openFile(prevPath, false, activeBodyId, { inPlace: true });
+                          }}
+                        >
+                          ← 返回
+                        </button>
+                      )}
+                      <span className="plm-qv-path" title={selectedPath}>{selectedPath}</span>
+                      {activeAnchorInfo?.anchor && (
+                        <span className="plm-src-badge is-import">
+                          #{activeAnchorInfo.anchor}{activeAnchorInfo.anchorLine ? ` · L${activeAnchorInfo.anchorLine}` : ''}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="plm-qv-actions">
+                      <button
+                        type="button"
+                        className={`plm-btn plm-btn-sm ${fileView === 'preview' ? 'plm-btn-subtle' : ''}`}
+                        onClick={() => setFileView('preview')}
+                      >
+                        阅读
+                      </button>
+                      <button
+                        type="button"
+                        className={`plm-btn plm-btn-sm ${fileView === 'edit' ? 'plm-btn-subtle' : ''}`}
+                        onClick={() => setFileView('edit')}
+                      >
+                        编辑
+                      </button>
+                      {fileView === 'edit' && (
+                        <button
+                          type="button"
+                          className="plm-btn plm-btn-primary plm-btn-sm"
+                          disabled={content === savedContent || busy}
+                          onClick={async () => {
+                            setBusy(true);
+                            try {
+                              await palimpsestRpc('memory:write', { bodyId: activeBodyId, path: selectedPath, content, commitMessage: `memory: 更新 ${selectedPath}` });
+                              setSavedContent(content);
+                              setNotice(`已保存 ${selectedPath}`);
+                              await loadAll(activeBodyId);
+                            } finally {
+                              setBusy(false);
+                            }
+                          }}
+                        >
+                          {busy ? '保存中…' : '保存'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="plm-diff-act-btn"
+                        title={quickMode === 'modal' ? '切回右侧抽屉（与图谱并排）' : '放大为居中宽幅弹窗'}
+                        aria-label={quickMode === 'modal' ? '切回右侧抽屉' : '放大为居中弹窗'}
+                        onClick={() => setQuickMode((m) => (m === 'modal' ? 'drawer' : 'modal'))}
+                      >
+                        {quickMode === 'modal' ? (
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                            <rect x="3" y="3" width="18" height="18" rx="2" />
+                            <line x1="12" y1="3" x2="12" y2="21" />
+                          </svg>
+                        ) : (
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="15 3 21 3 21 9" />
+                            <polyline points="9 21 3 21 3 15" />
+                            <line x1="21" y1="3" x2="14" y2="10" />
+                            <line x1="3" y1="21" x2="10" y2="14" />
+                          </svg>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="plm-diff-act-btn"
+                        title="在完整文件页打开"
+                        aria-label="在完整文件页打开"
+                        onClick={() => {
+                          setQuickOpen(false);
+                          setMode('files');
+                        }}
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                          <polyline points="15 3 21 3 21 9" />
+                          <line x1="10" y1="14" x2="21" y2="3" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="plm-diff-act-btn"
+                        title="关闭 (Esc)"
+                        aria-label="关闭阅读窗口"
+                        onClick={() => setQuickOpen(false)}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="plm-qv-body">
+                    {fileView === 'preview' ? (
+                      <SimpleMarkdownPreview
+                        text={content}
+                        currentPath={selectedPath}
+                        fileMetaMap={fileMetaMap}
+                        resolvedLinks={activeFileLinks}
+                        activeAnchor={activeAnchorInfo}
+                        onNavigateLink={navigateMemoryLink}
+                      />
+                    ) : (
+                      <textarea
+                        className="plm-qv-editor"
+                        value={content}
+                        onChange={(e) => setContent(e.target.value)}
+                      />
+                    )}
+                  </div>
+                </div>
               </div>
             )}
           </main>
@@ -2685,7 +3350,7 @@ export default function MemoryCenter() {
           }}
         >
           <div
-            className={`plm-modal ${modal === 'organize' ? 'plm-modal-wide' : ''}`}
+            className={`plm-modal plm-org-modal ${modal === 'organize' ? 'plm-modal-wide' : ''}`}
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => e.stopPropagation()}
@@ -2701,9 +3366,9 @@ export default function MemoryCenter() {
               {modal === 'organize' && (
                 <div className="plm-tabs">
                   {[
-                    ['audit', `人设松绑${feedbackList.length > 0 ? ` (${feedbackList.length})` : ''}`],
-                    ['lint', '格式检查'],
-                    ['history', '整理历史'],
+                    ['history', `AI 深度整理${pendingDreams.length > 0 ? ` (${pendingDreams.length})` : ''}`],
+                    ['audit', `人设根因诊断${auditReports.some((r) => r.status === 'pending_review') ? ' · 待审' : feedbackList.length > 0 ? ` (${feedbackList.length})` : ''}`],
+                    ['lint', '健康体检与维护'],
                   ].map(([k, lbl]) => (
                     <button key={k} className={`plm-tab ${organizeTab === k ? 'active' : ''}`} onClick={() => setOrganizeTab(k)}>
                       {lbl}
@@ -2736,37 +3401,97 @@ export default function MemoryCenter() {
             </div>
 
             <div className="plm-modal-body">
-              {/* === 整理记忆：人设松绑 === */}
+              {modal === 'organize' && error && (
+                <div style={{ padding: '10px 12px', borderRadius: 8, background: 'rgba(220, 38, 38, 0.08)', border: '1px solid rgba(220, 38, 38, 0.28)', color: 'var(--plm-danger)', fontSize: 12.5, lineHeight: 1.6, display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                  <span style={{ flex: 1 }}>{error}</span>
+                  <button className="plm-btn plm-btn-sm" onClick={() => setError('')}>关闭</button>
+                </div>
+              )}
+              {modal === 'organize' && !error && notice && (
+                <div style={{ padding: '10px 12px', borderRadius: 8, background: 'var(--plm-surface)', border: '1px solid var(--plm-hairline)', color: 'var(--plm-fg-1)', fontSize: 12.5, lineHeight: 1.6, display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                  <span style={{ flex: 1 }}>{notice}</span>
+                  <button className="plm-btn plm-btn-sm" onClick={() => setNotice('')}>关闭</button>
+                </div>
+              )}
+              {/* === 整理记忆：人设根因诊断 === */}
               {modal === 'organize' && organizeTab === 'audit' && (
                 <>
-                  <div className="plm-surface-block" style={{ fontSize: 13, color: 'var(--plm-fg-2)', lineHeight: 1.7 }}>
-                    由无记忆的客观工作模型检查当前人设与记忆：不只是记下“你不喜欢什么”，而是反向排查<strong>为什么 TA 会那样说话</strong>，移除或软化过时、僵硬的规则。
+                  <div className="plm-org-card">
+                    <div className="plm-view-body">
+                      由<strong>无记忆独立工作模型</strong>检查当前人设与记忆：反向排查为什么 TA 会那样说话，移除或软化过时、僵硬的规则，生成待审 Diff 提案供你逐文件勾选采纳。
+                    </div>
+
+                    {feedbackList.length > 0 && (
+                      <details style={{ fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
+                        <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
+                          已关联待处理反馈线索（{feedbackList.length} 条，点此展开或移除）
+                        </summary>
+                        <div className="plm-rule-list" style={{ marginTop: 8 }}>
+                          {feedbackList.map((fb) => (
+                            <div key={fb.id} className="plm-rule-item" style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', padding: '8px 0', gap: 10 }}>
+                              <div className="plm-view-body" style={{ flex: 1 }}>
+                                <div>{fb.issue}</div>
+                                {fb.context && <div className="plm-view-meta" style={{ marginTop: 2 }}>语境：{fb.context}</div>}
+                                {fb.evidenceSnapshot?.turns?.length > 0 && (
+                                  <details className="plm-view-meta" style={{ marginTop: 4 }}>
+                                    <summary style={{ cursor: 'pointer' }}>
+                                      案发现场证据（{fb.evidenceSnapshot.turns.length} 条原话
+                                      {fb.evidenceSnapshot.recalledPaths?.length ? ` · 召回 ${fb.evidenceSnapshot.recalledPaths.length} 份记忆` : ''}）
+                                    </summary>
+                                    <div style={{ marginTop: 4, padding: '6px 8px', borderRadius: 6, background: 'var(--plm-bg)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                      {fb.evidenceSnapshot.turns.map((t, idx) => (
+                                        <div key={idx} style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+                                          <strong>{t.role === 'user' ? '用户' : 'AI'}：</strong>{t.text}
+                                        </div>
+                                      ))}
+                                      {fb.evidenceSnapshot.recalledPaths?.length > 0 && (
+                                        <div style={{ fontSize: 11, fontFamily: 'var(--plm-mono)', marginTop: 2 }}>
+                                          召回：{fb.evidenceSnapshot.recalledPaths.join(', ')}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </details>
+                                )}
+                              </div>
+                              <button
+                                className="plm-btn plm-btn-sm"
+                                onClick={async () => {
+                                  await palimpsestRpc('curator:deleteFeedback', { bodyId: activeBodyId, id: fb.id });
+                                  loadAll(activeBodyId);
+                                }}
+                              >
+                                移除
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    )}
                   </div>
 
-                  {feedbackList.length > 0 && (
-                    <div className="plm-field">
-                      <span className="plm-field-label">待处理的反馈线索（{feedbackList.length}）</span>
-                      <div className="plm-rule-list">
-                        {feedbackList.map((fb) => (
-                          <div key={fb.id} className="plm-rule-item" style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', padding: '10px 0' }}>
-                            <div style={{ fontSize: 13 }}>
-                              <div>{fb.issue}</div>
-                              {fb.context && <div style={{ fontSize: 12, color: 'var(--plm-fg-3)', marginTop: 2 }}>语境：{fb.context}</div>}
-                            </div>
-                            <button
-                              className="plm-btn plm-btn-sm"
-                              onClick={async () => {
-                                await palimpsestRpc('curator:deleteFeedback', { bodyId: activeBodyId, id: fb.id });
-                                loadAll(activeBodyId);
-                              }}
-                            >
-                              移除
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
+                    <span>攒满几条反馈后由无记忆模型自动生成待审诊断（0 表示仅手动）</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={20}
+                      className="plm-input"
+                      style={{ width: 72, padding: '4px 8px', textAlign: 'center' }}
+                      defaultValue={status?.settings?.personaAuditThreshold ?? 3}
+                      key={`threshold-${status?.settings?.personaAuditThreshold ?? 3}`}
+                      onBlur={async (e) => {
+                        const val = Math.max(0, Math.min(20, Math.floor(Number(e.target.value) || 0)));
+                        if (val === (status?.settings?.personaAuditThreshold ?? 3)) return;
+                        try {
+                          await palimpsestRpc('settings:update', { personaAuditThreshold: val });
+                          setNotice(val > 0 ? `已设置攒满 ${val} 条反馈自动生成无记忆根因诊断方案` : '已关闭自动根因诊断，仅保留手动触发');
+                          await loadAll(activeBodyId);
+                        } catch (err) {
+                          setError(err.message);
+                        }
+                      }}
+                    />
+                  </div>
 
                   <label className="plm-field">
                     <span className="plm-field-label">觉得 TA 最近哪里说话别扭或不舒服？（可选，留空也会主动排查僵硬规则）</span>
@@ -2849,10 +3574,11 @@ export default function MemoryCenter() {
                             userNote: auditNote,
                             dshSessionIds: [...auditSessionIds],
                             modelOverride,
+                            applyMode: 'proposal',
                           });
                           setAuditNote('');
                           setAuditSessionIds(new Set());
-                          setNotice(`整理完成：${rep.summary}`);
+                          setNotice(rep.status === 'pending_review' ? `已生成无记忆根因诊断方案，请确认 Diff 后采纳：${rep.summary}` : `诊断完成：${rep.summary}`);
                           await loadAll(activeBodyId);
                         } catch (err) {
                           setError(err.message);
@@ -2867,127 +3593,383 @@ export default function MemoryCenter() {
 
                   {auditReports.length > 0 && (
                     <div style={{ borderTop: '1px solid var(--plm-hairline)', paddingTop: 16 }}>
-                      <div className="plm-field-label" style={{ marginBottom: 8 }}>最近诊断报告</div>
+                      <div className="plm-field-label" style={{ marginBottom: 8 }}>最近诊断报告与待审方案</div>
                       <div className="plm-rule-list">
-                        {auditReports.slice(0, 6).map((rep) => (
-                          <div key={rep.id} className="plm-rule-item">
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 10 }}>
-                              <strong style={{ fontSize: 13.5 }}>{rep.summary}</strong>
-                              <span style={{ fontSize: 11.5, color: 'var(--plm-fg-3)', fontFamily: 'var(--plm-mono)', flexShrink: 0 }}>
-                                {rep.createdAt?.slice(0, 10)}
-                              </span>
+                        {auditReports.slice(0, 6).map((rep) => {
+                          const isPending = rep.status === 'pending_review';
+                          const statusText = isPending ? '待审阅' : rep.status === 'applied' ? '已采纳' : rep.status === 'rejected' ? '已驳回' : rep.status === 'no_changes' ? '无需变更' : '已应用';
+                          const changeLabel = (t) => (t === 'delete' || t === 'remove' ? '移除' : t === 'soften' ? '软化' : t === 'reframe' ? '重塑' : t === 'demote' ? '下沉' : t === 'create' ? '新建' : '重组');
+                          const actionLabel = (a) => (a === 'create' ? '新建' : a === 'patch' ? '精准局部修订' : '整体重构');
+                          const deselectedSet = new Set(auditDeselectedByReport[rep.id] || []);
+                          const allProposedPaths = (rep.proposedUpdates || []).map((u) => u.path);
+                          const selectedPathsForRep = allProposedPaths.filter((p) => !deselectedSet.has(p));
+                          const catLabel = (c) => ({ rigid_rule: '僵硬指令', rule_conflict: '规则冲突', stale_label: '过时标签', example_bias: '示例偏置', prompt_interaction: '框架叠加' }[c] || '');
+                          return (
+                            <div key={rep.id} className="plm-rule-item" style={{ gap: 8 }}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                  <strong style={{ fontSize: 13.5 }}>{rep.summary}</strong>
+                                  <span className="plm-pill">{statusText}</span>
+                                  {rep.auditorIsolation === 'stateless-no-memory' && <span className="plm-pill">无记忆独立审计</span>}
+                                  {rep.trigger === 'auto_threshold' && <span className="plm-pill">攒满自动触发</span>}
+                                </div>
+                                <span style={{ fontSize: 11.5, color: 'var(--plm-fg-3)', fontFamily: 'var(--plm-mono)', flexShrink: 0 }}>
+                                  {rep.createdAt?.slice(0, 10)}
+                                </span>
+                              </div>
+                              {rep.guardrail && !rep.guardrail.passed && (
+                                <div style={{ fontSize: 12, color: 'var(--plm-danger)', padding: '6px 10px', borderRadius: 6, background: 'var(--plm-surface)' }}>
+                                  反禁令守卫提示：{rep.guardrail.warnings.join('；')}
+                                </div>
+                              )}
+                              {(rep.rootCauses || []).map((rc, i) => (
+                                <div key={i} style={{ fontSize: 12.5, color: 'var(--plm-fg-2)', padding: '6px 10px', borderRadius: 8, background: 'var(--plm-surface)' }}>
+                                  <span style={{ fontFamily: 'var(--plm-mono)', fontSize: 11.5, color: 'var(--plm-fg-3)' }}>
+                                    {rc.file}{rc.lineRange ? ` (${rc.lineRange})` : ''}
+                                  </span>{' '}
+                                  {rc.verified && <span className="plm-pill" style={{ fontSize: 10.5, marginRight: 4 }}>原文已核验</span>}
+                                  {catLabel(rc.causeCategory) && <span className="plm-pill" style={{ fontSize: 10.5, marginRight: 4 }}>{catLabel(rc.causeCategory)}</span>}
+                                  {(rc.exactQuote || rc.quote) && <span>「{rc.exactQuote || rc.quote}」— </span>}
+                                  <span>{rc.causalChain || rc.reason}</span>
+                                </div>
+                              ))}
+                              {(rep.changes || []).length > 0 && (
+                                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                                  {rep.changes.map((ch, i) => (
+                                    <span key={i} className="plm-pill">
+                                      {changeLabel(ch.type)} · {ch.file}：{ch.explanation}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              {isPending && (rep.proposedUpdates || []).length > 0 && (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+                                  {rep.inspectedExtraFiles?.length > 0 && (
+                                    <div style={{ fontSize: 11.5, color: 'var(--plm-fg-3)' }}>
+                                      本次审计额外跨文件取证：{rep.inspectedExtraFiles.join('、')}
+                                    </div>
+                                  )}
+                                  {rep.proposedUpdates.map((upd, idx) => {
+                                    const checked = !deselectedSet.has(upd.path);
+                                    return (
+                                      <details key={idx} open={idx === 0} style={{ fontSize: 12, background: 'var(--plm-surface)', padding: '8px 10px', borderRadius: 8, opacity: checked ? 1 : 0.55 }}>
+                                        <summary style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                          <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            onClick={(e) => e.stopPropagation()}
+                                            onChange={() => {
+                                              setAuditDeselectedByReport((prev) => {
+                                                const cur = new Set(prev[rep.id] || []);
+                                                if (cur.has(upd.path)) cur.delete(upd.path);
+                                                else cur.add(upd.path);
+                                                return { ...prev, [rep.id]: [...cur] };
+                                              });
+                                            }}
+                                          />
+                                          {upd.fileRole && <span className="plm-pill" style={{ fontSize: 10.5 }}>{upd.fileRole}</span>}
+                                          <span className="plm-pill" style={{ fontSize: 10.5 }}>{actionLabel(upd.action)}</span>
+                                          <span style={{ fontFamily: 'var(--plm-mono)', fontWeight: 600 }}>{upd.path}</span>
+                                          <span style={{ color: 'var(--plm-fg-3)' }}>
+                                            （{upd.charDelta >= 0 ? `+${upd.charDelta}` : upd.charDelta} 字符 · 删 {upd.removedLines?.length || 0} / 增 {upd.addedLines?.length || 0} 行）
+                                          </span>
+                                        </summary>
+                                        {upd.reason && (
+                                          <div style={{ marginTop: 6, fontSize: 12, color: 'var(--plm-fg-2)' }}>原因：{upd.reason}</div>
+                                        )}
+                                        <div style={{ marginTop: 6, display: 'flex', flexDirection: 'column', gap: 2, fontFamily: 'var(--plm-mono)', fontSize: 11.5 }}>
+                                          {(upd.removedLines || []).slice(0, 12).map((l, li) => (
+                                            <div key={`r-${li}`} style={{ color: '#dc2626' }}>- {l}</div>
+                                          ))}
+                                          {(upd.addedLines || []).slice(0, 12).map((l, li) => (
+                                            <div key={`a-${li}`} style={{ color: '#15803d' }}>+ {l}</div>
+                                          ))}
+                                        </div>
+                                      </details>
+                                    );
+                                  })}
+                                  <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 4 }}>
+                                    <button
+                                      className="plm-btn plm-btn-sm"
+                                      disabled={busy}
+                                      onClick={async () => {
+                                        setBusy(true);
+                                        try {
+                                          await palimpsestRpc('curator:rejectAuditReport', { bodyId: activeBodyId, reportId: rep.id });
+                                          setNotice('已驳回该根因诊断提案');
+                                          await loadAll(activeBodyId);
+                                        } catch (err) {
+                                          setError(err.message);
+                                        } finally {
+                                          setBusy(false);
+                                        }
+                                      }}
+                                    >
+                                      驳回
+                                    </button>
+                                    <button
+                                      className="plm-btn plm-btn-primary plm-btn-sm"
+                                      disabled={busy || selectedPathsForRep.length === 0}
+                                      onClick={async () => {
+                                        setBusy(true);
+                                        try {
+                                          await palimpsestRpc('curator:applyAuditReport', {
+                                            bodyId: activeBodyId,
+                                            reportId: rep.id,
+                                            selectedPaths: selectedPathsForRep,
+                                          });
+                                          setNotice(`已采纳所选 ${selectedPathsForRep.length} 份文件的根因松绑方案（旧核心文件已自动归档）`);
+                                          await loadAll(activeBodyId);
+                                        } catch (err) {
+                                          setError(err.message);
+                                        } finally {
+                                          setBusy(false);
+                                        }
+                                      }}
+                                    >
+                                      采纳所选（{selectedPathsForRep.length}/{allProposedPaths.length}）
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
                             </div>
-                            {(rep.rootCauses || []).map((rc, i) => (
-                              <div key={i} style={{ fontSize: 12.5, color: 'var(--plm-fg-2)', padding: '6px 10px', borderRadius: 8, background: 'var(--plm-surface)' }}>
-                                <span style={{ fontFamily: 'var(--plm-mono)', fontSize: 11.5, color: 'var(--plm-fg-3)' }}>{rc.file}</span>{' '}
-                                {rc.quote && <span>「{rc.quote}」— </span>}
-                                <span>{rc.reason}</span>
-                              </div>
-                            ))}
-                            {(rep.changes || []).length > 0 && (
-                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
-                                {rep.changes.map((ch, i) => (
-                                  <span key={i} className="plm-pill">
-                                    {ch.type === 'remove' ? '移除' : ch.type === 'soften' ? '软化' : '重组'} · {ch.file}：{ch.explanation}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   )}
                 </>
               )}
 
-              {/* === 整理记忆：格式检查 === */}
+              {/* === 整理记忆：健康体检与维护 === */}
               {modal === 'organize' && organizeTab === 'lint' && (
                 <>
                   {lintReport ? (
-                    <>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span style={{ fontSize: 14.5, fontWeight: 600 }}>健康评分：{lintReport.score} / 100</span>
-                        {lintReport.issues.some((i) => i.fixable) && (
+                    <div className="plm-org-card">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                        <div>
+                          <div className="plm-imp-h2">记忆库健康评分：{lintReport.score} / 100</div>
+                          <div className="plm-view-meta" style={{ marginTop: 2 }}>
+                            {lintReport.issues.length === 0 ? '全部记忆文件结构与链接规范良好' : `检测到 ${lintReport.issues.length} 项可优化项`}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 8 }}>
                           <button
-                            className="plm-btn plm-btn-primary plm-btn-sm"
+                            type="button"
+                            className="plm-btn plm-btn-sm"
+                            disabled={busy}
                             onClick={async () => {
-                              const res = await palimpsestRpc('memory:autoFixLint', { bodyId: activeBodyId });
-                              setLintReport(res.after);
-                              setNotice('已自动修复格式问题');
-                              loadAll(activeBodyId);
+                              setLintReport(await palimpsestRpc('memory:lint', { bodyId: activeBodyId }));
                             }}
                           >
-                            一键自动修复
+                            重新检查
                           </button>
-                        )}
-                      </div>
-                      {lintReport.issues.length === 0 ? (
-                        <div style={{ color: 'var(--plm-success)', fontSize: 13.5, padding: '12px 0' }}>
-                          全部记忆文件格式良好，无需修复。
+                          {lintReport.issues.some((i) => i.fixable) && (
+                            <button
+                              type="button"
+                              className="plm-btn plm-btn-primary plm-btn-sm"
+                              disabled={busy}
+                              onClick={async () => {
+                                const res = await palimpsestRpc('memory:autoFixLint', { bodyId: activeBodyId });
+                                setLintReport(res.after);
+                                setNotice('已自动修复格式问题');
+                                loadAll(activeBodyId);
+                              }}
+                            >
+                              一键自动修复
+                            </button>
+                          )}
                         </div>
-                      ) : (
+                      </div>
+                      <div className="plm-health-bar">
+                        <div
+                          className={`plm-health-fill ${lintReport.score < 60 ? 'is-danger' : lintReport.score < 85 ? 'is-warn' : ''}`}
+                          style={{ width: `${Math.max(4, Math.min(100, lintReport.score))}%` }}
+                        />
+                      </div>
+                      {lintReport.issues.length > 0 && (
                         <div className="plm-rule-list">
                           {lintReport.issues.map((iss) => (
-                            <div key={iss.id} className="plm-rule-item" style={{ fontSize: 13, padding: '10px 0' }}>
-                              {iss.message}
+                            <div key={iss.id} className="plm-rule-item" style={{ fontSize: 13, padding: '9px 0', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                              <span className="plm-view-body">{iss.message}</span>
+                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                                {iss.path && (
+                                  <button
+                                    type="button"
+                                    className="plm-btn plm-btn-sm"
+                                    onClick={() => {
+                                      setModal('');
+                                      openQuickFile(iss.path);
+                                    }}
+                                  >
+                                    查看
+                                  </button>
+                                )}
+                                <span className="plm-pill" style={{ fontSize: 11 }}>
+                                  {iss.fixable ? '可自动修复' : '需手动处理'}
+                                </span>
+                              </div>
                             </div>
                           ))}
                         </div>
                       )}
-                    </>
+                    </div>
                   ) : (
-                    <div style={{ color: 'var(--plm-fg-3)', padding: '20px 0' }}>正在检查记忆格式…</div>
+                    <div className="plm-view-meta" style={{ padding: '20px 0' }}>正在检查记忆格式…</div>
                   )}
-                </>
-              )}
 
-              {/* === 整理记忆：整理历史 === */}
-              {modal === 'organize' && organizeTab === 'history' && (
-                <>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-                    <span style={{ color: 'var(--plm-fg-2)', fontSize: 13 }}>
-                      离线格式规范整理，所有改动保存在历史中可随时恢复
-                    </span>
+                  <div className="plm-org-card" style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
+                    <div>
+                      <div className="plm-imp-h2">混合检索索引维护</div>
+                      <div className="plm-view-meta" style={{ marginTop: 2 }}>
+                        若手动修改了本地 Markdown 目录或检索命中异常，可全量重建 SQLite FTS5 与图谱关联索引。
+                      </div>
+                    </div>
                     <button
-                      className="plm-btn plm-btn-subtle plm-btn-sm"
+                      type="button"
+                      className="plm-btn plm-btn-sm"
+                      style={{ flexShrink: 0 }}
                       disabled={busy}
                       onClick={async () => {
                         setBusy(true);
                         try {
-                          await palimpsestRpc('dream:run', { bodyId: activeBodyId, forceLintOnly: true, mergePolicy: 'auto' });
+                          await palimpsestRpc('memory:rebuildIndex', { bodyId: activeBodyId });
+                          setNotice('已完成混合检索索引重建');
                           await loadAll(activeBodyId);
+                        } catch (err) {
+                          setError(err.message);
                         } finally {
                           setBusy(false);
                         }
                       }}
                     >
-                      {busy ? '整理中…' : '运行一次整理'}
+                      {busy ? '重建中…' : '重建检索索引'}
                     </button>
+                  </div>
+                </>
+              )}
+
+              {/* === 整理记忆：AI 深度整理（L4 离线梦境引擎） === */}
+              {modal === 'organize' && organizeTab === 'history' && (
+                <>
+                  <div className="plm-org-card">
+                    <div className="plm-view-body">
+                      <strong>AI 深度整理（Worktree 沙箱）</strong>离线提炼近期对话事实、补齐跨文件双向链接并归档过时事件，默认生成待审变更供你确认；<strong>仅格式规范整理</strong>零 Token 消耗。
+                    </div>
+                    <input
+                      className="plm-input"
+                      placeholder="可选：本次 AI 深度整理重点关注的方向（如：合并重复项目笔记、补齐人物关联链接…）"
+                      value={dreamFocusPrompt}
+                      onChange={(e) => setDreamFocusPrompt(e.target.value)}
+                      disabled={busy}
+                    />
+                    <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                      <button
+                        className="plm-btn plm-btn-subtle plm-btn-sm"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          setError('');
+                          try {
+                            await palimpsestRpc('dream:run', { bodyId: activeBodyId, forceLintOnly: true, mergePolicy: 'auto' });
+                            setNotice('已完成离线格式规范整理');
+                            await loadAll(activeBodyId);
+                          } catch (err) {
+                            setError(err.message);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        仅格式规范整理
+                      </button>
+                      <button
+                        className="plm-btn plm-btn-primary plm-btn-sm"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          setError('');
+                          try {
+                            let modelOverride = null;
+                            if (auditModelKey !== '__default__') {
+                              const [provider, model] = auditModelKey.split('::');
+                              if (provider && model) modelOverride = { provider, model };
+                            }
+                            const run = await palimpsestRpc('dream:run', {
+                              bodyId: activeBodyId,
+                              forceLintOnly: false,
+                              mergePolicy: 'review',
+                              focusPrompt: dreamFocusPrompt.trim(),
+                              modelOverride,
+                            });
+                            setDreamFocusPrompt('');
+                            setNotice(run.status === 'pending_review' ? 'AI 深度整理已生成待确认变更，请展开 Diff 审阅' : `AI 深度整理完成：${run.summary || run.status}`);
+                            await loadAll(activeBodyId);
+                          } catch (err) {
+                            setError(err.message);
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        {busy ? 'AI 深度整理中…' : '运行 AI 深度整理'}
+                      </button>
+                    </div>
                   </div>
                   {dreams.length === 0 ? (
                     <div style={{ color: 'var(--plm-fg-3)', padding: '28px 0', fontSize: 13 }}>暂无整理记录。</div>
                   ) : (
                     <div className="plm-rule-list">
-                      {dreams.map((d) => (
-                        <div key={d.id} className="plm-rule-item">
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                              <strong style={{ fontSize: 13.5 }}>{d.summary || d.id}</strong>
-                              <span className="plm-pill">
-                                {d.status === 'merged' ? '已整理' : d.status === 'pending_review' ? '待确认' : d.status === 'no_changes' ? '无需变更' : d.status}
-                              </span>
-                            </div>
-                            {d.status === 'pending_review' && (
+                      {dreams.map((d) => {
+                        const expanded = expandedDreamId === d.id;
+                        return (
+                          <div key={d.id} className="plm-rule-item" style={{ gap: 6 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                <strong style={{ fontSize: 13.5 }}>{d.summary || d.id}</strong>
+                                <span className="plm-pill">
+                                  {d.status === 'merged' ? '已合并' : d.status === 'pending_review' ? '待确认' : d.status === 'no_changes' ? '无需变更' : d.status}
+                                </span>
+                                <span className="plm-pill" style={{ fontSize: 11 }}>
+                                  {d.trigger === 'lint_only' ? '格式规范' : 'AI 深度整理'}
+                                </span>
+                              </div>
                               <div style={{ display: 'flex', gap: 6 }}>
-                                <button className="plm-btn plm-btn-danger plm-btn-sm" onClick={async () => { await palimpsestRpc('dream:reject', { bodyId: activeBodyId, runId: d.id }); loadAll(activeBodyId); }}>放弃</button>
-                                <button className="plm-btn plm-btn-primary plm-btn-sm" onClick={async () => { await palimpsestRpc('dream:approve', { bodyId: activeBodyId, runId: d.id }); loadAll(activeBodyId); }}>应用</button>
+                                {(d.files?.length > 0 || d.factChanges?.length > 0) && (
+                                  <button className="plm-btn plm-btn-sm" onClick={() => setExpandedDreamId(expanded ? '' : d.id)}>
+                                    {expanded ? '收起变更' : `查看变更 (${d.files?.length || 0})`}
+                                  </button>
+                                )}
+                                {d.status === 'pending_review' && (
+                                  <>
+                                    <button className="plm-btn plm-btn-danger plm-btn-sm" onClick={async () => { await palimpsestRpc('dream:reject', { bodyId: activeBodyId, runId: d.id }); loadAll(activeBodyId); }}>放弃</button>
+                                    <button className="plm-btn plm-btn-primary plm-btn-sm" onClick={async () => { await palimpsestRpc('dream:approve', { bodyId: activeBodyId, runId: d.id }); loadAll(activeBodyId); }}>应用</button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                            <div style={{ fontSize: 12, color: 'var(--plm-fg-3)' }}>
+                              更新 {d.files?.length || 0} 篇记忆
+                              {d.factChanges?.length > 0 ? ` · 时序事实变更 ${d.factChanges.length} 条` : ''}
+                              {d.finishedAt ? ` · ${d.finishedAt.slice(0, 16).replace('T', ' ')}` : ''}
+                            </div>
+                            {expanded && (
+                              <div style={{ marginTop: 4, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                {(d.files || []).map((f, fi) => (
+                                  <div key={fi} style={{ background: 'var(--plm-surface)', borderRadius: 8, padding: '8px 10px', fontFamily: 'var(--plm-mono)', fontSize: 11.5 }}>
+                                    <div style={{ fontWeight: 600, marginBottom: 4 }}>{f.path} (+{f.additions || 0} / -{f.deletions || 0})</div>
+                                    {(f.hunks || []).slice(0, 3).flatMap((h) => h.lines || []).slice(0, 20).map((ln, li) => (
+                                      <div key={li} style={{ color: ln.type === 'add' ? '#15803d' : ln.type === 'del' ? '#dc2626' : 'var(--plm-fg-3)' }}>
+                                        {ln.type === 'add' ? '+' : ln.type === 'del' ? '-' : ' '} {ln.content}
+                                      </div>
+                                    ))}
+                                  </div>
+                                ))}
                               </div>
                             )}
                           </div>
-                          <div style={{ fontSize: 12, color: 'var(--plm-fg-3)' }}>更新 {d.files?.length || 0} 篇记忆</div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </>

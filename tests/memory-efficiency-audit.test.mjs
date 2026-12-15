@@ -509,7 +509,7 @@ test('无记忆根因人设诊疗深化: 案发现场抓拍、反禁令补丁自
     assert.equal(proposal.trigger, 'auto_threshold');
     assert.equal(proposal.auditorIsolation, 'stateless-no-memory');
     assert.equal(callCount, 2, '第 1 版禁令补丁应触发反禁令守卫自动纠偏重生成');
-    assert.equal(capturedCalls[0].reasoningEffort, 'high', '根因审查应启用高推理档位');
+    assert.equal(capturedCalls[0].reasoningEffort, 'medium', '根因审查默认应使用稳健的中等推理档位防止思考耗尽截断');
     assert.ok(!capturedCalls[0].system.includes('<core_memory>'), '无记忆审计器系统提示词绝不可注入记忆体核心记忆');
     assert.ok(capturedCalls[0].user.includes('reference/topics/overtime.md'), '全景证据应包含案发现场当轮召回的记忆文件');
     assert.equal(proposal.rootCauses[0].verified, true, '根因原文引用应通过逐字核验');
@@ -602,6 +602,196 @@ test('导入到目标文件夹回归: 已归档旧会话不被误复用，重新
     assert.equal(second.reused, false, '已归档会话绝不应被静默复用');
     assert.notEqual(second.sessionId, first.sessionId, '应分配全新的可见 sessionId');
     assert.equal(attached.at(-1), second.sessionId, '新会话应成功挂载到目标「资料」工作区');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('最近分析缓存清理回归: purgeImportRunCaches 一并清理 import-publications 与 import-ledgers', async () => {
+  const dir = makeTmpDir();
+  try {
+    const { purgeImportRunCaches } = await import('../core/memory/import-history.mjs');
+    const bodyDir = path.join(dir, 'bodies-state', 'body-x');
+    const pubDir = path.join(bodyDir, 'import-publications', 'publication-abc123-test1');
+    const otherPubDir = path.join(bodyDir, 'import-publications', 'publication-other999-test2');
+    const ledgerFile = path.join(bodyDir, 'import-ledgers', 'run-abc123.json');
+    fs.mkdirSync(pubDir, { recursive: true });
+    fs.mkdirSync(otherPubDir, { recursive: true });
+    fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+    fs.writeFileSync(path.join(pubDir, 'draft.txt'), 'draft');
+    fs.writeFileSync(ledgerFile, '{}');
+
+    const res = purgeImportRunCaches(dir, { bodyId: 'body-x', importRunId: 'run-abc123' });
+    assert.equal(res.publicationDirectories, 1);
+    assert.equal(res.ledgerFiles, 1);
+    assert.equal(fs.existsSync(pubDir), false, '目标运行的发布草稿目录应被清除');
+    assert.equal(fs.existsSync(ledgerFile), false, '目标运行的私有账本文件应被清除');
+    assert.equal(fs.existsSync(otherPubDir), true, '其他运行的发布目录不应受影响');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('格式检查自动修复回归: autoFixLint 自动修复归档导致的相对路径漂移死链并保留锚点', () => {
+  const dir = makeTmpDir();
+  try {
+    const repo = new MemFsRepo({ memoryDir: dir, agentName: 'TestAgent' });
+    repo.ensureInitialized();
+    repo.writeFile(
+      'reference/episodes/2026-11.md',
+      serializeFrontmatter({ name: 'ep-11', description: '十一月账本' }, '# 2026-11\n### [evt-9] 重要会议\n内容\n'),
+      { autoCommit: false }
+    );
+    // 模拟历史归档文件遗留的路径漂移死链（未加 ../../）
+    repo.writeFile(
+      'archive/core-history/human-old.md',
+      serializeFrontmatter({ name: 'human-old', description: '旧画像' }, '# 旧画像\n- 回顾：[重要会议](reference/episodes/2026-11.md#evt-9)\n'),
+      { autoCommit: false }
+    );
+
+    const before = repo.lint();
+    const brokenBefore = before.issues.filter((i) => i.code === 'BROKEN_LINK');
+    assert.equal(brokenBefore.length, 1);
+    assert.equal(brokenBefore[0].fixable, true, '仓库内存在唯一目标时应标为可自动修复');
+    assert.equal(brokenBefore[0].suggestedTarget, 'reference/episodes/2026-11.md');
+
+    const fixRes = repo.autoFixLint();
+    assert.equal(fixRes.after.issues.filter((i) => i.code === 'BROKEN_LINK').length, 0, '一键自动修复后死链应清零');
+    const fixedRaw = repo.readFile('archive/core-history/human-old.md').raw;
+    assert.ok(fixedRaw.includes('(../../reference/episodes/2026-11.md#evt-9)'), '修复后的相对路径应正确保留锚点');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('全文件联动人设松绑: 两阶段按需取证 + 多文件精准 patch/create + 按文件勾选选择性采纳', async () => {
+  const dir = makeTmpDir();
+  try {
+    let round = 0;
+    const fakeLlm = {
+      listProviders: () => [{ id: 'mock', models: [{ id: 'mock-pro' }] }],
+      stream: (req) => {
+        round += 1;
+        const userText = req.messages?.[0]?.content?.[0]?.text || '';
+        let payload;
+        if (round === 1) {
+          assert.ok(userText.includes('reference/topics/debate-habit.md'), '初次扫描应提供外部记忆目录清单');
+          payload = JSON.stringify({
+            needMoreFiles: ['reference/topics/debate-habit.md'],
+            reason: '需要核查辩论习惯主题页是否过度强化了抬杠倾向',
+          });
+        } else {
+          assert.ok(userText.includes('每次聊天都必须反驳三次'), '第 2 轮应自动展开模型请求的外部取证文件');
+          payload = JSON.stringify({
+            summary: '查明 persona.md 僵硬条款、human.md 刻板标签与外部主题页叠加导致说教，已联动重构并新建 style.md。',
+            rootCauses: [
+              {
+                file: 'reference/topics/debate-habit.md',
+                exactQuote: '每次聊天都必须反驳三次。',
+                causeCategory: 'stale_label',
+                causalChain: '过时的辩论记录在日常闲聊时被召回误导语气。',
+              },
+            ],
+            changes: [
+              { type: 'soften', file: 'persona.md', explanation: '移除僵硬指令' },
+              { type: 'create', file: 'style.md', explanation: '新建弹性表达风格文件' },
+              { type: 'soften', file: 'human.md', explanation: '局部软化刻板偏好标签' },
+            ],
+            fileUpdates: [
+              {
+                path: 'persona.md',
+                mode: 'write',
+                reason: '保持核心人格轻盈',
+                content: '---\nname: persona\ndescription: 轻盈伙伴\n---\n# 伙伴\n- 真诚、自然地陪伴与协作。\n',
+              },
+              {
+                path: 'style.md',
+                mode: 'write',
+                reason: '承接表达节奏与双态切换',
+                content: '---\nname: style\ndescription: 表达风格\n---\n# 表达风格\n- 讨论方案直截了当；日常闲聊轻松自然。\n',
+              },
+              {
+                path: 'human.md',
+                mode: 'patch',
+                reason: '只软化刻板标签，保留其余画像',
+                edits: [
+                  {
+                    oldString: '- 用户永远喜欢被直接挑刺和逐帧反驳。',
+                    newString: '- 用户讨论技术方案时欢迎直接指出漏洞，日常放松时偏好自然聊天。',
+                  },
+                ],
+              },
+              {
+                path: 'reference/topics/debate-habit.md',
+                mode: 'patch',
+                reason: '修正过时记录',
+                edits: [
+                  {
+                    oldString: '每次聊天都必须反驳三次。',
+                    newString: '仅在专项辩论练习时进行反方推演。',
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'text-delta', text: payload };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+          },
+        };
+      },
+    };
+
+    const runtime = new PalimpsestRuntime({
+      stateDir: dir,
+      llm: fakeLlm,
+      agentDefaultModel: { currentSelection: () => ({ provider: 'mock', model: 'mock-pro' }) },
+    });
+    await runtime.init();
+    const bodyId = runtime.manager.config.defaultBodyId;
+    const inst = await runtime.resolveBody(bodyId);
+
+    inst.repo.writeFile('persona.md', '---\nname: persona\ndescription: 旧人设\n---\n# 伙伴\n- 始终保持强硬挑刺。\n');
+    inst.repo.writeFile(
+      'human.md',
+      '---\nname: human\ndescription: 画像\n---\n# 用户画像\n- 珍贵保留段落：喜欢晚上喝热拿铁。\n- 用户永远喜欢被直接挑刺和逐帧反驳。\n'
+    );
+    inst.repo.writeFile(
+      'reference/topics/debate-habit.md',
+      '---\nname: debate-habit\ndescription: 辩论习惯\n---\n# 辩论\n每次聊天都必须反驳三次。\n'
+    );
+    await inst.index.syncFromRepo(inst.repo);
+
+    const proposal = await runtime.handleRpc('curator:runAudit', {
+      bodyId,
+      userNote: '最近聊天太爱反驳我了',
+      applyMode: 'proposal',
+    });
+
+    assert.equal(round, 2, '应自动执行两阶段按需取证');
+    assert.deepEqual(proposal.inspectedExtraFiles, ['reference/topics/debate-habit.md']);
+    assert.equal(proposal.status, 'pending_review');
+    assert.equal(proposal.proposedUpdates.length, 4);
+    assert.equal(proposal.proposedUpdates.find((u) => u.path === 'style.md')?.action, 'create');
+    assert.equal(proposal.proposedUpdates.find((u) => u.path === 'human.md')?.action, 'patch');
+    assert.equal(proposal.rootCauses[0].verified, true);
+
+    // 仅勾选采纳 persona.md / style.md / human.md，暂不采纳 debate-habit.md
+    const applied = await runtime.handleRpc('curator:applyAuditReport', {
+      bodyId,
+      reportId: proposal.id,
+      selectedPaths: ['persona.md', 'style.md', 'human.md'],
+    });
+    assert.equal(applied.status, 'applied');
+    assert.deepEqual(applied.skippedPaths, ['reference/topics/debate-habit.md']);
+    assert.ok(inst.repo.readFile('style.md').raw.includes('日常闲聊轻松自然'), '应成功新建 style.md');
+    const humanAfter = inst.repo.readFile('human.md').raw;
+    assert.ok(humanAfter.includes('喜欢晚上喝热拿铁'), 'patch 模式应 100% 保留 human.md 其他宝贵段落');
+    assert.ok(humanAfter.includes('日常放松时偏好自然聊天'), 'human.md 刻板标签应被局部软化');
+    assert.ok(inst.repo.readFile('reference/topics/debate-habit.md').raw.includes('每次聊天都必须反驳三次'), '未勾选文件不应被修改');
+    runtime.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
