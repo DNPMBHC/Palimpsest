@@ -115,6 +115,38 @@ function writeJsonAtomic(file, data) {
   fs.renameSync(tmp, file);
 }
 
+// Session-local LRU. A changed index or import invalidates every cached page.
+export async function searchSessionMemory(session, inst, query, options) {
+  const index = inst.index;
+  const version = [index.revision, index._importGeneration, !!index._importSyncPending].join(':');
+  if (session.searchIndex !== index || session.searchVersion !== version) {
+    if (session.searchIndex && session.searchIndex !== index) session.toolPaths = new Set();
+    session.searchIndex = index;
+    session.searchVersion = version;
+    session.pages = new Map();
+    session.toolPaths ??= new Set();
+  }
+  const pages = session.pages;
+  const key = JSON.stringify([query.trim(), options]);
+  if (pages.has(key)) {
+    const value = pages.get(key);
+    pages.delete(key);
+    pages.set(key, value);
+    return { ...value, debug: { ...value.debug, elapsedMs: 0, cached: true } };
+  }
+  const result = await index.search(query, options);
+  if (!index._importSyncPending) {
+    pages.set(key, result);
+    while (pages.size > 48) pages.delete(pages.keys().next().value);
+    let tokens = 0;
+    for (const [k, page] of [...pages].reverse()) {
+      tokens += page.results.reduce((n,r) => n + (r.tokens || r.snippet.length), 0);
+      if (tokens > 196608) pages.delete(k);
+    }
+  }
+  return result;
+}
+
 export class MemoryBodyManager {
   constructor(options = {}) {
     this.stateDir = expandHome(options.stateDir || process.env.PALIMPSEST_STATE_DIR || '~/.palimpsest');
@@ -183,8 +215,8 @@ export class MemoryBodyManager {
           : existing.bodies[0]?.id || null,
         defaultMergePolicy: existing.defaultMergePolicy || 'auto',
         autoPrefetch: existing.autoPrefetch !== false,
-        prefetchTopK: Number(existing.prefetchTopK ?? 5),
-        prefetchTokenBudget: Number(existing.prefetchTokenBudget ?? 1500),
+        prefetchTopK: Number(existing.prefetchTopK ?? 48),
+        prefetchTokenBudget: Number(existing.prefetchTokenBudget ?? 24000),
         autoDreamStepInterval: Number(existing.autoDreamStepInterval ?? 12),
         personaAuditThreshold: Number(existing.personaAuditThreshold ?? 3),
         bodies: existing.bodies,
@@ -203,8 +235,8 @@ export class MemoryBodyManager {
       defaultBodyId: 'default',
       defaultMergePolicy: options.dreamMode || 'auto',
       autoPrefetch: options.autoPrefetch !== undefined ? Boolean(options.autoPrefetch) : legacy.autoPrefetch !== false,
-      prefetchTopK: Number(options.prefetchTopK ?? legacy.prefetchTopK ?? 5),
-      prefetchTokenBudget: Number(options.prefetchTokenBudget ?? legacy.prefetchTokenBudget ?? 1500),
+      prefetchTopK: Number(options.prefetchTopK ?? legacy.prefetchTopK ?? 48),
+      prefetchTokenBudget: Number(options.prefetchTokenBudget ?? legacy.prefetchTokenBudget ?? 24000),
       autoDreamStepInterval: Number(options.dreamAutoStepInterval ?? legacy.dreamAutoStepInterval ?? 12),
       personaAuditThreshold: Number(options.personaAuditThreshold ?? legacy.personaAuditThreshold ?? 3),
       bodies: [
@@ -355,6 +387,9 @@ export class MemoryBodyManager {
       lastRecall && lastRecall.bodyId === inst.meta.id
         ? [...new Set([...(lastRecall.results || []).map((r) => r.path), ...(lastRecall.facts || []).map((f) => f.source_path?.split('#')[0])].filter(Boolean))].slice(0, 8)
         : [];
+    for (const p of this.recallCooldownBySession.get(sid)?.toolPaths || []) {
+      if (!recalledPaths.includes(p)) recalledPaths.push(p);
+    }
     const frozen = this.frozenPrefixBySession.get(sid);
     return {
       sessionId: sid,
@@ -384,13 +419,13 @@ export class MemoryBodyManager {
     items.unshift(item);
     writeJsonAtomic(file, items.slice(0, 100));
 
-    // 攒满阈值后自动异步触发“无记忆独立根因诊疗提案（proposal）”，不直接覆写人设，待用户审阅 Diff 后一键采纳或驳回
+    // 每个记忆体同时只运行一个后台修复任务。
     const threshold = Number(this.config.personaAuditThreshold ?? 3);
     const pendingItems = items.filter((f) => f.status !== 'resolved');
     if (threshold > 0 && pendingItems.length >= threshold && !this.autoPersonaAuditInFlight.has(inst.meta.id)) {
       const hostServices = this.hostServicesProvider ? this.hostServicesProvider() : null;
       const existingReports = listAuditReports(this._auditReportsFile(inst));
-      const hasPendingProposal = existingReports.some((r) => r.status === 'pending_review');
+      const hasPendingProposal = existingReports.some(r => r.status === 'pending_review' && pendingItems.every(f => r.feedbackIds?.includes(f.id)));
       if (hostServices?.llm && !hasPendingProposal) {
         this.autoPersonaAuditInFlight.add(inst.meta.id);
         Promise.resolve()
@@ -401,10 +436,15 @@ export class MemoryBodyManager {
               feedbackItems: pendingItems,
               systemFrameworkPrompt: this.buildSystemFrameworkInstructions(inst.meta.name),
               reportsFile: this._auditReportsFile(inst),
-              applyMode: 'proposal',
+              applyMode: 'repair',
               trigger: 'auto_threshold',
             })
           )
+          .then(async report => {
+            if (!report.writtenFiles.length) return;
+            this.refreshAfterRepair(inst.meta.id, { summary: '已修复人设记忆', paths: report.writtenFiles });
+            if (report.resolvedFeedbackCount) await this.resolveFeedback(inst.meta.id, report.feedbackIds);
+          })
           .catch((err) => {
             this.logger?.warn?.('[palimpsest] 攒满反馈自动根因诊疗失败:', err?.message || err);
           })
@@ -415,6 +455,13 @@ export class MemoryBodyManager {
     }
 
     return item;
+  }
+
+  async reopenFeedback(bodyId, ids) {
+    const inst = await this.getBodyInstance(bodyId);
+    const file = this._feedbackFile(inst);
+    writeJsonAtomic(file, readJsonSafe(file, []).map(f => ids.includes(f.id)
+      ? { ...f, status: 'pending', resolvedAt: null } : f));
   }
 
   async resolveFeedback(bodyId, ids = []) {
@@ -618,6 +665,7 @@ export class MemoryBodyManager {
       this.config.defaultMergePolicy = patch.defaultMergePolicy;
     }
     if (typeof patch.autoPrefetch === 'boolean') this.config.autoPrefetch = patch.autoPrefetch;
+    if (Number(patch.prefetchTokenBudget) > 0 && Number.isFinite(Number(patch.prefetchTokenBudget))) this.config.prefetchTokenBudget = Number(patch.prefetchTokenBudget);
     if (Number.isFinite(Number(patch.prefetchTopK))) this.config.prefetchTopK = Number(patch.prefetchTopK);
     if (Number.isFinite(Number(patch.autoDreamStepInterval))) {
       this.config.autoDreamStepInterval = Math.max(3, Number(patch.autoDreamStepInterval));
@@ -751,6 +799,19 @@ export class MemoryBodyManager {
   /**
    * 向绑定指定记忆体的活跃会话广播增量变更 <memory_delta>（不破坏已冻结的 System Prefix）
    */
+  refreshAfterRepair(bodyId, delta) {
+    this.broadcastDelta(bodyId, delta);
+    for (const [sid, prefix] of this.frozenPrefixBySession) {
+      if (prefix.bodyId === bodyId) this.frozenPrefixBySession.delete(sid);
+    }
+    for (const [sid, rec] of this.lastRecallBySession) {
+      if (rec.bodyId === bodyId) {
+        this.lastRecallBySession.delete(sid);
+        this.recallCooldownBySession.delete(sid);
+      }
+    }
+  }
+
   broadcastDelta(bodyId, { summary = '', paths = [], commitHash = null } = {}) {
     const cleanSummary = String(summary || '').trim();
     if (!bodyId || !cleanSummary) return;
@@ -792,7 +853,8 @@ export class MemoryBodyManager {
     return [
       `你当前作为拥有长期记忆的个人 AI「${agentName}」与用户对话。`,
       '请保持自然、真诚与记忆连续性，优先依据下方核心记忆、目录索引与每轮自动关联的相关记忆作答。',
-      '【写记忆松绑】：日常对话中流露的生活细节、人际关系、情绪时刻与未完挂念会由后台潜意识引擎自动沉淀，你无需在正常聊天中频繁调用写文件工具，请专注自然对话本身；仅当用户明确要求“立刻记一下”或需要深入查阅特定历史文件时，再按需调用记忆工具。',
+      '涉及人物、偏好、过往经历、承诺或时间线时，先复用当前对话中已读的原文和搜索结果。自动预取只是线索。证据缺失、矛盾或不完整时，在回复前主动调用 palimpsest_memory_search，按人物别名、事件和时间分别查，使用 offset 翻页，用 palimpsest_memory_read 阅读命中附近的上下文和关联文档。直到足以回答或没有新证据。不要重复查询已有且未变化的证据。上下文压缩或记忆更新后可重新取回。查不到就说明缺口。',
+      '【写记忆松绑】：日常对话中流露的生活细节、人际关系、情绪时刻与未完挂念会由后台潜意识引擎自动沉淀，你无需在正常聊天中频繁调用写文件工具，请专注自然对话本身；用户明确要求时再主动写入。',
       '【情感分寸感（Silent Grounding）】：记忆是你自然了解用户的底色，而不是炫耀或审讯档案——请将记住的细节自然融入关心与接话，不要生硬地报日期、文件路径或背诵档案，更不要在无关的轻松场合突兀揭开用户未主动提及的脆弱往事。',
       '【风格反馈原则】：如果用户在对话中表达“这样说话我不舒服 / 太说教 / 语气太硬”等风格或情感反馈，请先自然顺应调整当下回复，并调用 `palimpsest_record_feedback` 记录这条反馈与语境——切勿直接往 `persona.md` 里追加“不要做 XX”的禁令补丁（后续将由客观整理 AI 从根因上为人设松绑）。',
     ].join('\n');
@@ -857,6 +919,8 @@ export class MemoryBodyManager {
 
     const cooldown = this._getOrCreateCooldown(st.sessionId);
     cooldown.turnIndex += 1;
+    const previousReads = [...(cooldown.toolPaths || [])];
+    cooldown.toolPaths = new Set();
 
     const parts = [];
     const deltaBlock = this._consumePendingDeltas(st.sessionId);
@@ -886,33 +950,53 @@ export class MemoryBodyManager {
     }
 
     // 防线 1：纯寒暄/极短确认直接跳过检索，绝不硬凑噪声
-    if (isTrivialChatter(q)) {
+    const effectiveQuery = expandReferentialQuery(q, sessLog.turns);
+    const explicitRecall = /记得|记忆|以前|之前|上次|曾经|回忆|提过|说过|后来|还记|remember|last time/i.test(q) || effectiveQuery !== q;
+    if (!explicitRecall && !(previousReads.length && /^继续[？?。！!]*$/.test(q)) && isTrivialChatter(q)) {
       const combinedOnly = parts.join('\n\n');
       return combinedOnly;
     }
 
-    // 防线 1b：强指代短追问借用上一轮实义词补全查询
-    const effectiveQuery = expandReferentialQuery(q, sessLog.turns);
-
-    // 防线 2：自动预取隔离已常驻 <core_memory> 的核心文件（直查 SQLite 0.05ms，绝不递归扫盘）
-    const corePaths = inst.index.getCorePaths();
-
-    const readGeneration = inst.index._importGeneration || 0;
-    let [searchRes, rawFacts] = await Promise.all([
-      inst.index.search(effectiveQuery, {
-        topK: this.config.prefetchTopK || 5,
-        tokenBudget: this.config.prefetchTokenBudget || 1500,
-        excludePaths: corePaths,
-        strictMode: true,
-        expandLinkedPairs: true,
-      }),
-      Promise.resolve(inst.facts.queryRelevantFacts(effectiveQuery, 5, { minScore: 2 })),
-    ]);
-
-    if (readGeneration !== (inst.index._importGeneration || 0)) {
-      searchRes = await inst.index.search(effectiveQuery, { topK: this.config.prefetchTopK || 5, tokenBudget: this.config.prefetchTokenBudget || 1500, excludePaths: inst.index.getCorePaths(), strictMode: true, expandLinkedPairs: true });
-      rawFacts = inst.facts.queryRelevantFacts(effectiveQuery, 5, { minScore: 2 });
+    // Short continuations can use the preceding tool output already in the conversation.
+    if (previousReads.length && /^(然后呢|后来呢|继续讲|展开说说|再详细点|继续)[？?。！!]*$/.test(q)
+      && cooldown.readRevision === inst.index.revision && cooldown.readGeneration === inst.index._importGeneration
+      && !deltaBlock && !inst.index._importSyncPending) {
+      parts.push('请先沿用上轮已读原文：' + previousReads.slice(0, 12).join('、') + '。上下文缺失或需要新的证据时再搜索或续读。');
+      cooldown.toolPaths = new Set(previousReads);
+      return parts.join('\n\n');
     }
+    const topK = Math.max(1, this.config.prefetchTopK || 48);
+    const budget = Math.max(1, this.config.prefetchTokenBudget || 24000);
+    const retrieve = async () => {
+      const options = { topK, tokenBudget: budget, excludePaths: inst.index.getCorePaths(), strictMode: true, expandLinkedPairs: true };
+      const primary = await searchSessionMemory(cooldown, inst, effectiveQuery, options);
+      const facts = inst.facts.queryRelevantFacts(effectiveQuery, explicitRecall ? 10 : 5, { minScore: 2 });
+      if (!explicitRecall && primary.results.length >= 3) return [primary, facts];
+      const terms = effectiveQuery.replace(/还记得吗|还记得|你记得|记得|之前|以前|上次|说过|提过|关于|请问|remember|last time/gi, ' ')
+        .split(/[，。！？、,!?；;\s]+/).filter(t => t.length >= 2 && t !== effectiveQuery);
+      const queries = [...new Set(terms)].sort((a,b) => b.length - a.length).slice(0, 3);
+      const batches = [primary];
+      for (const query of queries) batches.push(await searchSessionMemory(cooldown, inst, query, options));
+      const results = [];
+      const seen = new Set();
+      let remaining = budget;
+      for (let i = 0; i < Math.max(...batches.map(b => b.results.length)); i++) {
+        for (const batch of batches) {
+          const r = batch.results[i];
+          if (!r || results.length >= topK) continue;
+          const key = r.contentHash || r.path + ':' + r.lineStart;
+          const cost = r.tokens || r.snippet.length;
+          if (seen.has(key) || cost > remaining) continue;
+          remaining -= cost;
+          seen.add(key);
+          results.push(r);
+        }
+      }
+      return [{ ...primary, results }, facts];
+    };
+    const generation = inst.index._importGeneration;
+    let [searchRes, rawFacts] = await retrieve();
+    if (generation !== inst.index._importGeneration) [searchRes, rawFacts] = await retrieve();
 
     // 防线 4：会话级 4 轮冷却去重（最近 4 轮内已完整注入且未修改的内容不重复刷屏）
     const COOLDOWN_TURNS = 4;
@@ -963,6 +1047,11 @@ export class MemoryBodyManager {
       );
     }
 
+    if (explicitRecall) {
+      parts.push(searchRes.results.length || rawFacts.length
+        ? '请复用本轮或上文已读的相关片段。回答历史问题前核对时间和出处，证据不足时继续搜索并读取原文，仍不确定请明确说明。'
+        : '本轮预取没有找到相关证据。回答历史问题前请用记忆搜索工具换关键词核查，仍无证据时说明不确定，不要编造。');
+    }
     const combined = parts.join('\n\n');
     this.lastRecallBySession.set(st.sessionId, {
       bodyId: inst.meta.id,
@@ -1158,6 +1247,7 @@ export class MemoryBodyManager {
         defaultMergePolicy: this.config.defaultMergePolicy,
         autoPrefetch: this.config.autoPrefetch,
         prefetchTopK: this.config.prefetchTopK,
+        prefetchTokenBudget: this.config.prefetchTokenBudget,
         autoDreamStepInterval: this.config.autoDreamStepInterval,
         personaAuditThreshold: this.config.personaAuditThreshold,
       },
@@ -1172,6 +1262,7 @@ export class MemoryBodyManager {
       defaultMergePolicy: this.config.defaultMergePolicy,
       autoPrefetch: this.config.autoPrefetch,
       prefetchTopK: this.config.prefetchTopK,
+      prefetchTokenBudget: this.config.prefetchTokenBudget,
       autoDreamStepInterval: this.config.autoDreamStepInterval,
       personaAuditThreshold: this.config.personaAuditThreshold,
       bodies: this.listBodies(),

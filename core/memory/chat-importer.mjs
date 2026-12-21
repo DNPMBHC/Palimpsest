@@ -1388,7 +1388,6 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
   }
   if (pairs.length === 0) return null;
 
-  let firstUserSeq = null;
   for (let idx = 0; idx < pairs.length; idx += 1) {
     const turn = idx + 1;
     const step = 1;
@@ -1414,7 +1413,7 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
       });
     }
 
-    const userSeq = pushEv({
+    pushEv({
       type: 'user/message',
       data: {
         id: crypto.randomUUID(),
@@ -1424,7 +1423,6 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
       },
       surfaceOp: 'append',
     });
-    if (firstUserSeq === null) firstUserSeq = userSeq;
 
     if (assistant) {
       advanceTo(assistant.timestamp);
@@ -1457,18 +1455,17 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
   if (conv.title) {
     // Preserve source timestamps on message events, but date the title/update
     // event at import time so recency-based host sidebars surface the new row.
+    // DSH v4 铁律：source.kind === 'user' 时 messageSeqs 必须为空数组 []
     curTime = Math.max(curTime, Date.now());
     pushEv({
       type: 'session/title',
       data: {
         title: String(conv.title).slice(0, 120),
-        messageSeqs: firstUserSeq !== null ? [firstUserSeq] : [],
+        messageSeqs: [],
         source: { kind: 'user' },
       },
     });
   }
-  curTime = Math.max(curTime, Date.now());
-  pushEv({ type: 'session/end-seed', data: {} });
 
   const header = {
     version: 4,

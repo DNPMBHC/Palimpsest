@@ -878,6 +878,14 @@ test('记忆链接与真召回回归: 根 MEMORY.md 全图谱连通、过滤目�
     assert.ok(!recallText.includes('reference/episodes/MEMORY.md'), '目录索引 MEMORY.md 不应挤占动态召回位');
 
     // 验证 palimpsest_memory_read 支持 anchor 精准跳转与超大文件防爆分页保护
+    const searchTool = [...harness.tools.entries()].find(([name]) => name.endsWith('_memory_search'))[1];
+    const request = { query: msg.content[0].text, top_k: 1 };
+    const first = await searchTool.execute(request, makeRealCtx('sess-link-audit'));
+    assert.equal(first.count, 1);
+    assert.equal(first.nextOffset, 1);
+    const second = await searchTool.execute({ ...request, offset: first.nextOffset }, makeRealCtx('sess-link-audit'));
+    assert.equal(second.cached, true);
+    assert.notEqual(second.results[0].id, first.results[0].id);
     const readTool = harness.tools.get('palimpsest_memory_read');
     const byAnchor = await readTool.execute(
       { path: 'reference/episodes/2026-06.md', anchor: 'evt-20260604-aa11' },

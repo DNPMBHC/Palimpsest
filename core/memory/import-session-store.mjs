@@ -37,7 +37,10 @@ async function findExistingSession(services, { contentHash, conv, cwd, cached, s
       const saved = await snapshot(services, cached.sessionId);
       if (saved?.session || saved?.header || saved?.meta) return cached.sessionId;
     } catch (error) {
-      if (!/not.found|ENOENT|不存在/i.test(error.message || '')) throw new Error('暂时无法核对已保存会话，请恢复连接后重试');
+      const msg = String(error?.message || '');
+      if (!/not.found|ENOENT|不存在|invalid|corrupt|schema|parse|malformed/i.test(msg)) {
+        throw new Error(`暂时无法核对已保存会话，请恢复连接后重试${msg ? `（${msg}）` : ''}`);
+      }
     }
   }
   if (!canRead) return null;

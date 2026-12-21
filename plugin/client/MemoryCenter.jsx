@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { palimpsestRpc } from './rpc.js';
 import ImportWizardModal from './ImportWizardModal.jsx';
@@ -14,6 +14,60 @@ import {
 } from './store.js';
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+let cachedRadialLensMapUrl = null;
+function getRadialLensMapUrl() {
+  if (cachedRadialLensMapUrl !== null) return cachedRadialLensMapUrl;
+  if (typeof document === 'undefined') {
+    cachedRadialLensMapUrl = '';
+    return '';
+  }
+  try {
+    // 256x256 高精度环形凸透镜法线位移贴图：模拟真实液态玻璃环的内外双坡折射扭曲
+    const size = 256;
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const ctx = c.getContext('2d');
+    if (!ctx) {
+      cachedRadialLensMapUrl = '';
+      return '';
+    }
+    const img = ctx.createImageData(size, size);
+    const data = img.data;
+    const half = size * 0.5;
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const dx = (x + 0.5 - half) / half;
+        const dy = (y + 0.5 - half) / half;
+        const r = Math.hypot(dx, dy);
+        let rVal = 128;
+        let gVal = 128;
+        // 0.42 ~ 0.96 宽柔凸面玻璃环剖面：波峰两侧产生平滑的内聚/外推水波放大扭曲，内外边缘平滑归 128
+        if (r > 0.42 && r < 0.96) {
+          const u = (r - 0.42) / 0.54;
+          const env = Math.sin(u * Math.PI);
+          const slope = Math.sin(u * Math.PI * 2) * env * Math.sqrt(env);
+          const ux = dx / r;
+          const uy = dy / r;
+          rVal = Math.max(0, Math.min(255, Math.round(128 + ux * slope * 126)));
+          gVal = Math.max(0, Math.min(255, Math.round(128 + uy * slope * 126)));
+        }
+        const idx = (y * size + x) * 4;
+        data[idx] = rVal;
+        data[idx + 1] = gVal;
+        data[idx + 2] = 128;
+        data[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    cachedRadialLensMapUrl = c.toDataURL('image/png');
+    return cachedRadialLensMapUrl;
+  } catch {
+    cachedRadialLensMapUrl = '';
+    return '';
+  }
+}
 
 function nodeAccentColor(tier) {
   if (tier === 'core') return 'var(--memory-scene-core-accent)';
@@ -57,6 +111,12 @@ function GraphCanvas({
   const fxEngineRef = useRef(null);
   const hoveredIdRef = useRef(null);
   const nodeDomRefs = useRef(new Map());
+  const arrivalOverlayRef = useRef(null);
+  const beamArrivalRef = useRef(null);
+  const lensPoolRef = useRef([]);
+  const distortedNodesRef = useRef(new Set());
+  const springActiveRef = useRef(false);
+  const lensMapUrl = useMemo(() => getRadialLensMapUrl(), []);
   const edgeDomRefs = useRef(new Map());
   const livePosMapRef = useRef(new Map());
   const expandOriginRef = useRef(null);
@@ -64,6 +124,13 @@ function GraphCanvas({
 
   const highlightSet = useMemo(() => new Set(highlightedPaths || []), [highlightedPaths]);
   const edges = graph?.edges || [];
+  // 稳定结构指纹：仅当层级或可见节点集合真正变化时才触发展开弹簧与视野重置，避免 AI 标签/静默刷新引发闪跳
+  const layoutStructureKey = useMemo(
+    () => `${bloomKey}::${[...layout.nodeMap.keys()].sort().join(',')}`,
+    [bloomKey, layout],
+  );
+  const latestLayoutRef = useRef(layout);
+  latestLayoutRef.current = layout;
 
   const adjacency = useMemo(() => {
     const map = new Map();
@@ -92,7 +159,7 @@ function GraphCanvas({
       x: node.x * ctm.a + ctm.e - rect.left,
       y: node.y * ctm.d + ctm.f - rect.top,
       k: ctm.a,
-      r: ((base?.r || 6) + 1) * ctm.a,
+      r: ((node?.r || base?.r || 6) + 1) * ctm.a,
     };
   }, []);
 
@@ -104,42 +171,46 @@ function GraphCanvas({
     fxDataRef.current = { edges, layout, highlightSet, adjacency };
   }, [edges, layout, highlightSet, adjacency]);
 
-  // 悬停节点：实时在关联边生长极细有机神经丝线与缓慢流光
+  // 悬停节点：暂停其他全局光束，仅保留当前悬停球体与关联边的微光折射及同色系暗房环境光
   useEffect(() => {
     const engine = fxEngineRef.current;
     if (!engine) return;
     if (!hoveredId) {
-      engine.setHoverEdges('', [], resolveNodeScreenPos, false);
+      engine.setFocusNode('', 'external', null);
+      engine.setHoverEdges('', [], resolveNodeScreenPos);
       return;
     }
     const neighbors = adjacency.get(hoveredId) || [];
     const node = layout.nodeMap.get(hoveredId);
-    engine.setHoverEdges(hoveredId, neighbors, resolveNodeScreenPos, node?.tier === 'core');
+    engine.setFocusNode(hoveredId, node?.tier || 'external', resolveNodeScreenPos);
+    engine.setHoverEdges(hoveredId, neighbors, resolveNodeScreenPos);
   }, [hoveredId, adjacency, layout, resolveNodeScreenPos]);
 
-  // JS 二阶阻尼弹簧物理引擎：驱动首次打开与聚合簇下钻/回退的平滑展开
-  useEffect(() => {
+  // JS 二阶阻尼弹簧物理引擎：使用 useLayoutEffect 在首帧绘制前同步归位，彻底消除闪跳
+  useLayoutEffect(() => {
+    const activeLayout = latestLayoutRef.current;
     const reducedMotion = typeof window !== 'undefined'
       && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
-    const nodes = [...layout.nodeMap.values()];
+    const nodes = [...activeLayout.nodeMap.values()];
     if (nodes.length === 0) return undefined;
 
     if (reducedMotion) {
       livePosMapRef.current.clear();
-      nodes.forEach((n) => livePosMapRef.current.set(n.id, { x: n.x, y: n.y }));
+      nodes.forEach((n) => livePosMapRef.current.set(n.id, { x: n.x, y: n.y, scale: 1 }));
       expandOriginRef.current = null;
+      springActiveRef.current = false;
       return undefined;
     }
 
-    const centerX = layout.bounds.x + layout.bounds.w / 2;
-    const centerY = layout.bounds.y + layout.bounds.h / 2;
+    const centerX = activeLayout.bounds.x + activeLayout.bounds.w / 2;
+    const centerY = activeLayout.bounds.y + activeLayout.bounds.h / 2;
     const origin = expandOriginRef.current || { x: centerX, y: centerY };
     expandOriginRef.current = null;
 
-    const maxDist = Math.max(120, Math.hypot(layout.bounds.w, layout.bounds.h) * 0.5);
+    const maxDist = Math.max(120, Math.hypot(activeLayout.bounds.w, activeLayout.bounds.h) * 0.5);
     const startTime = performance.now();
 
-    // 每个节点初始化物理状态（由核心/父簇中心偏移 28%~42% 处平滑舒展到位，克制且流畅）
+    // 每个节点初始化物理状态（由核心/父簇中心偏移 14%~36% 处平滑舒展到位）
     const states = nodes.map((n) => {
       const pull = n.tier === 'core' ? 0.14 : 0.36;
       const sx = n.x + (origin.x - n.x) * pull;
@@ -166,6 +237,39 @@ function GraphCanvas({
     const damping = 23;
     let rafId = 0;
     let prevNow = startTime;
+    springActiveRef.current = true;
+
+    const applyStatesToDom = (allDone = false) => {
+      for (let i = 0; i < states.length; i++) {
+        const s = states[i];
+        livePosMapRef.current.set(s.id, { x: s.x, y: s.y, scale: s.scale });
+        const el = nodeDomRefs.current.get(s.id);
+        if (el) {
+          el.setAttribute(
+            'transform',
+            allDone || s.scale === 1 && s.x === s.tx && s.y === s.ty
+              ? `translate(${s.tx.toFixed(1)}, ${s.ty.toFixed(1)})`
+              : `translate(${s.x.toFixed(2)}, ${s.y.toFixed(2)}) scale(${s.scale.toFixed(3)})`,
+          );
+        }
+      }
+      const curEdges = fxDataRef.current.edges || [];
+      for (let i = 0; i < curEdges.length; i++) {
+        const lineEl = edgeDomRefs.current.get(i);
+        if (!lineEl) continue;
+        const ps = stateById.get(curEdges[i].source);
+        const pt = stateById.get(curEdges[i].target);
+        if (ps && pt) {
+          lineEl.setAttribute('x1', ps.x.toFixed(1));
+          lineEl.setAttribute('y1', ps.y.toFixed(1));
+          lineEl.setAttribute('x2', pt.x.toFixed(1));
+          lineEl.setAttribute('y2', pt.y.toFixed(1));
+        }
+      }
+    };
+
+    // 在浏览器绘制第 1 帧之前同步将所有节点与连线设到初始位置，彻底杜绝终点闪现一帧
+    applyStatesToDom(false);
 
     const step = (now) => {
       const dt = Math.min(0.032, Math.max(0.004, (now - prevNow) / 1000));
@@ -174,13 +278,8 @@ function GraphCanvas({
 
       for (let i = 0; i < states.length; i++) {
         const s = states[i];
-        const el = nodeDomRefs.current.get(s.id);
         if (now - startTime < s.delayMs) {
           anyMoving = true;
-          livePosMapRef.current.set(s.id, { x: s.x, y: s.y });
-          if (el) {
-            el.setAttribute('transform', `translate(${s.x.toFixed(2)}, ${s.y.toFixed(2)}) scale(${s.scale.toFixed(3)})`);
-          }
           continue;
         }
         const ax = (s.tx - s.x) * stiffness - s.vx * damping;
@@ -209,54 +308,214 @@ function GraphCanvas({
         } else {
           anyMoving = true;
         }
-
-        livePosMapRef.current.set(s.id, { x: s.x, y: s.y });
-        if (el) {
-          el.setAttribute(
-            'transform',
-            done
-              ? `translate(${s.tx.toFixed(1)}, ${s.ty.toFixed(1)})`
-              : `translate(${s.x.toFixed(2)}, ${s.y.toFixed(2)}) scale(${s.scale.toFixed(3)})`,
-          );
-        }
       }
 
-      // 同步连线两端坐标，让连线随神经元展开自然拉伸
-      const curEdges = fxDataRef.current.edges || [];
-      for (let i = 0; i < curEdges.length; i++) {
-        const lineEl = edgeDomRefs.current.get(i);
-        if (!lineEl) continue;
-        const ps = stateById.get(curEdges[i].source);
-        const pt = stateById.get(curEdges[i].target);
-        if (ps && pt) {
-          lineEl.setAttribute('x1', ps.x.toFixed(1));
-          lineEl.setAttribute('y1', ps.y.toFixed(1));
-          lineEl.setAttribute('x2', pt.x.toFixed(1));
-          lineEl.setAttribute('y2', pt.y.toFixed(1));
-        }
-      }
+      applyStatesToDom(!anyMoving);
 
       if (anyMoving) {
         rafId = requestAnimationFrame(step);
       } else {
         rafId = 0;
+        springActiveRef.current = false;
       }
     };
 
     rafId = requestAnimationFrame(step);
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
+      springActiveRef.current = false;
     };
-  }, [bloomKey, layout]);
+  }, [layoutStructureKey]);
 
-  // 原生 JS 神经突触动力学与景深柔光引擎（方案 A：暖琥珀红 / 钴蓝冰青极克制交替，稍高活跃度级联微闪）
+  // 原生 WebGL2 沿线极速脉冲 + 圆形棱镜液态玻璃光波 + 附近图案真实透镜扭曲与色差
   useEffect(() => {
     const canvas = fxCanvasRef.current;
     const wrap = graphWrapRef.current;
     if (!canvas || !wrap) return undefined;
 
-    const engine = createSynapticEngine(canvas);
+    const reducedMotion = typeof window !== 'undefined'
+      && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+
+    const resetDistortedNodes = () => {
+      const latestLayout = fxDataRef.current.layout;
+      for (const nodeId of distortedNodesRef.current) {
+        const el = nodeDomRefs.current.get(nodeId);
+        if (!el) continue;
+        el.style.filter = '';
+        if (!springActiveRef.current) {
+          const base = livePosMapRef.current.get(nodeId) || latestLayout?.nodeMap?.get(nodeId);
+          if (base) {
+            el.setAttribute('transform', `translate(${base.x.toFixed(1)}, ${base.y.toFixed(1)})`);
+          }
+        }
+      }
+      distortedNodesRef.current.clear();
+    };
+
+    const syncLensOverlay = (activeWaves) => {
+      const overlay = arrivalOverlayRef.current;
+      if (!overlay || reducedMotion) return;
+      const maxLens = 2;
+      while (lensPoolRef.current.length < maxLens && typeof overlay.ownerDocument?.createElement === 'function') {
+        const el = overlay.ownerDocument.createElement('span');
+        el.className = 'plm-lens-ring';
+        el.setAttribute('aria-hidden', 'true');
+        el.style.opacity = '0';
+        overlay.appendChild(el);
+        lensPoolRef.current.push(el);
+      }
+      const activeShockwaves = (activeWaves || []).filter((w) => w && w.r > 0.5 && w.strength > 0.03);
+      for (let i = 0; i < lensPoolRef.current.length; i++) {
+        const el = lensPoolRef.current[i];
+        const w = activeShockwaves[i];
+        if (!w) {
+          if (el.style.opacity !== '0') {
+            el.style.opacity = '0';
+            el.style.width = '0px';
+            el.style.height = '0px';
+          }
+          continue;
+        }
+        // 纯净正圆液态玻璃透镜遮罩：平滑过渡无硬断层，让波峰经过文字与球体时产生通透的水波放大扭曲
+        const thickness = Math.max(8, (w.thickness || w.baseR * 0.38) * 1.35);
+        const outerR = Math.max(10, w.r + thickness * 0.58);
+        const innerR = Math.max(0, w.r - thickness * 0.65);
+        const diameter = outerR * 2;
+
+        let mask;
+        if (innerR <= 1.2) {
+          mask = 'radial-gradient(circle, #000 0%, #000 58%, transparent 100%)';
+        } else {
+          const inPct = Math.max(0, Math.min(88, (innerR / outerR) * 100)).toFixed(1);
+          const midPct = Math.max(Number(inPct) + 3, Math.min(94, ((innerR + outerR) * 0.5 / outerR) * 100)).toFixed(1);
+          mask = `radial-gradient(circle, transparent ${inPct}%, #000 ${midPct}%, transparent 100%)`;
+        }
+
+        el.style.left = `${w.x.toFixed(1)}px`;
+        el.style.top = `${w.y.toFixed(1)}px`;
+        el.style.width = `${diameter.toFixed(1)}px`;
+        el.style.height = `${diameter.toFixed(1)}px`;
+        el.style.maskImage = mask;
+        el.style.webkitMaskImage = mask;
+        el.style.opacity = `${Math.min(1, w.strength * 1.15).toFixed(3)}`;
+      }
+    };
+
+    const onWavesFrame = (activeWaves) => {
+      syncLensOverlay(activeWaves);
+      if (reducedMotion || !activeWaves || activeWaves.length === 0) {
+        if (distortedNodesRef.current.size > 0) resetDistortedNodes();
+        return;
+      }
+      const latestLayout = fxDataRef.current.layout;
+      if (!latestLayout?.nodeMap) return;
+
+      const nextDistorted = new Set();
+      for (const [nodeId, baseNode] of latestLayout.nodeMap.entries()) {
+        const el = nodeDomRefs.current.get(nodeId);
+        if (!el) continue;
+        const pt = resolveNodeScreenPos(nodeId);
+        if (!pt) continue;
+
+        let pushX = 0;
+        let pushY = 0;
+        let maxWeight = 0;
+        let domAngle = 0;
+        let originScale = 1;
+        let originHighlight = 0;
+        let hasOriginAnim = false;
+
+        for (let i = 0; i < activeWaves.length; i++) {
+          const w = activeWaves[i];
+          if (w.originNodeId === nodeId) {
+            if (w.t === 0 && w.chargeT > 0) {
+              // 第 1 拍：球心向心压缩蓄能（1 -> 0.915）
+              const c = Math.sin(w.chargeT * Math.PI * 0.5);
+              originScale = 1 - 0.085 * c;
+              originHighlight = c * 0.32;
+              hasOriginAnim = true;
+            } else if (w.t > 0 && w.t < 0.38) {
+              // 第 2 拍：冲击波起爆释放，球体带重量感阻尼鼓胀回弹（0.915 -> 1.10 -> 1.0）
+              const u = w.t / 0.38;
+              const recoil = Math.sin(u * Math.PI * 1.12) * Math.pow(1 - u, 1.2);
+              originScale = 1 + 0.10 * recoil - 0.085 * Math.pow(1 - Math.min(1, u * 4.0), 2);
+              originHighlight = Math.pow(1 - u, 1.6) * 0.42;
+              hasOriginAnim = true;
+            }
+            continue;
+          }
+          if (w.r <= 0.5) continue;
+          const dx = pt.x - w.x;
+          const dy = pt.y - w.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 4) continue;
+          const band = Math.max(12, 12.5 * w.k);
+          const diff = dist - w.r;
+          if (Math.abs(diff) > band * 2.3) continue;
+          const weight = Math.exp(-((diff / band) ** 2)) * w.strength;
+          if (weight > 0.03) {
+            const ux = dx / dist;
+            const uy = dy / dist;
+            // 增强液态玻璃波峰经过时的径向折射推拉感
+            const pushSvg = (4.2 * weight) / Math.max(0.6, pt.k || 1);
+            pushX += ux * pushSvg;
+            pushY += uy * pushSvg;
+            if (weight > maxWeight) {
+              maxWeight = weight;
+              domAngle = (Math.atan2(uy, ux) * 180) / Math.PI;
+            }
+          }
+        }
+
+        if (maxWeight > 0.03 || hasOriginAnim) {
+          nextDistorted.add(nodeId);
+          const pos = livePosMapRef.current.get(nodeId) || baseNode;
+          if (!springActiveRef.current) {
+            if (maxWeight > 0.03) {
+              const sx = 1 + 0.11 * maxWeight;
+              const sy = 1 - 0.06 * maxWeight;
+              el.setAttribute(
+                'transform',
+                `translate(${(pos.x + pushX).toFixed(2)}, ${(pos.y + pushY).toFixed(2)}) rotate(${domAngle.toFixed(1)}) scale(${sx.toFixed(3)}, ${sy.toFixed(3)}) rotate(${(-domAngle).toFixed(1)})`,
+              );
+            } else {
+              el.setAttribute(
+                'transform',
+                `translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)}) scale(${originScale.toFixed(3)})`,
+              );
+            }
+          }
+          if (maxWeight > 0.12) {
+            const ca = (1.4 * maxWeight).toFixed(2);
+            const alpha = Math.min(0.45, maxWeight * 0.52).toFixed(2);
+            el.style.filter = `drop-shadow(${-ca}px 0 0.9px rgba(226, 218, 206, ${alpha})) drop-shadow(${ca}px 0 0.9px rgba(154, 190, 236, ${alpha}))`;
+          } else if (originHighlight > 0.04) {
+            el.style.filter = `brightness(${(1 + originHighlight * 0.75).toFixed(2)})`;
+          } else if (el.style.filter) {
+            el.style.filter = '';
+          }
+        }
+      }
+
+      // 立刻复位本帧已脱离波峰的节点
+      for (const prevId of distortedNodesRef.current) {
+        if (nextDistorted.has(prevId)) continue;
+        const el = nodeDomRefs.current.get(prevId);
+        if (!el) continue;
+        el.style.filter = '';
+        if (!springActiveRef.current) {
+          const base = livePosMapRef.current.get(prevId) || latestLayout.nodeMap.get(prevId);
+          if (base) {
+            el.setAttribute('transform', `translate(${base.x.toFixed(1)}, ${base.y.toFixed(1)})`);
+          }
+        }
+      }
+      distortedNodesRef.current = nextDistorted;
+    };
+
+    const engine = createSynapticEngine(canvas, { onWavesFrame });
     fxEngineRef.current = engine;
+    beamArrivalRef.current = null;
 
     const syncSize = () => {
       const rect = wrap.getBoundingClientRect();
@@ -272,43 +531,58 @@ function GraphCanvas({
       ro.observe(wrap);
     }
 
-    const reducedMotion = typeof window !== 'undefined'
-      && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
-
     let timerId = 0;
-    let lastEdgeKey = '';
+    const recentEdgeKeys = [];
 
     const fireCascadeOnce = () => {
       if (reducedMotion || document.visibilityState === 'hidden') return;
-      if (dragRef.current) return;
+      // 鼠标悬停在单独一个球体时，彻底暂停其他全局随机光束
+      if (dragRef.current || hoveredIdRef.current) return;
       const { edges: curEdges, layout: curLayout, highlightSet: curHighlights, adjacency: curAdj } = fxDataRef.current;
       if (!curEdges || curEdges.length === 0 || !curLayout?.nodeMap) return;
 
       const validEdges = curEdges.filter((e) => curLayout.nodeMap.has(e.source) && curLayout.nodeMap.has(e.target));
       if (validEdges.length === 0) return;
 
-      const priority = validEdges.filter((e) => {
+      // 尽量避开最近 5 条已闪过的边，让传递覆盖全图谱更加随机自然
+      const freshEdges = validEdges.filter((e) => {
+        const k1 = `${e.source}->${e.target}`;
+        const k2 = `${e.target}->${e.source}`;
+        return !recentEdgeKeys.includes(k1) && !recentEdgeKeys.includes(k2);
+      });
+      const basePool = freshEdges.length > 0 ? freshEdges : validEdges;
+      const priority = basePool.filter((e) => {
         const sn = curLayout.nodeMap.get(e.source);
         const tn = curLayout.nodeMap.get(e.target);
         return sn?.tier === 'core' || tn?.tier === 'core' || curHighlights.has(sn?.path) || curHighlights.has(tn?.path);
       });
-      const pool = (priority.length > 0 && Math.random() < 0.65) ? priority : validEdges;
-      let picked = pool[Math.floor(Math.random() * pool.length)];
-      if (pool.length > 1 && `${picked.source}->${picked.target}` === lastEdgeKey) {
-        picked = pool[(pool.indexOf(picked) + 1) % pool.length];
-      }
-      lastEdgeKey = `${picked.source}->${picked.target}`;
+      // 仅保留 22% 核心微偏置，78% 在全图谱真实连线中完全随机抽取
+      const pool = (priority.length > 0 && Math.random() < 0.22) ? priority : basePool;
+      const picked = pool[Math.floor(Math.random() * pool.length)];
 
-      const reverse = Math.random() < 0.48;
+      const reverse = Math.random() < 0.5;
       const srcId = reverse ? picked.target : picked.source;
       const dstId = reverse ? picked.source : picked.target;
+      recentEdgeKeys.push(`${srcId}->${dstId}`);
+      if (recentEdgeKeys.length > 5) recentEdgeKeys.shift();
+
+      // 随机跳数（有时 1 跳轻点，有时 2~3 跳随机接力）
+      const hopRoll = Math.random();
+      const maxHops = validEdges.length < 5
+        ? (hopRoll < 0.5 ? 0 : 1)
+        : hopRoll < 0.35
+          ? 0
+          : hopRoll < 0.80
+            ? 1
+            : 2;
 
       engine.spawnCascade({
         srcId,
         dstId,
         resolveNode: resolveNodeScreenPos,
-        maxHops: validEdges.length >= 6 ? 2 : 1,
-        intensity: hoveredIdRef.current ? 0.56 : 0.88,
+        maxHops,
+        intensity: 0.82 + Math.random() * 0.14,
+        onArrive: beamArrivalRef.current,
         nextHopPicker: (currentId, prevId) => {
           const nexts = (curAdj.get(currentId) || []).filter(
             (id) => id !== prevId && curLayout.nodeMap.has(id),
@@ -319,7 +593,7 @@ function GraphCanvas({
             const j = Math.floor(Math.random() * (k + 1));
             [copy[k], copy[j]] = [copy[j], copy[k]];
           }
-          return copy.slice(0, 2);
+          return copy.slice(0, Math.random() < 0.38 ? 2 : 1);
         },
       });
     };
@@ -327,10 +601,11 @@ function GraphCanvas({
     const scheduleNext = (delayMs) => {
       timerId = window.setTimeout(() => {
         fireCascadeOnce();
-        if (Math.random() < 0.25 && (fxDataRef.current.edges?.length || 0) >= 8) {
-          window.setTimeout(() => fireCascadeOnce(), 360);
-        }
-        scheduleNext(2100 + Math.round(Math.random() * 1400));
+        // 有机不规则随机间隔：有时短促接力（1.1~1.9s），有时静谧呼吸（2.7~4.4s）
+        const nextDelay = Math.random() < 0.34
+          ? 1100 + Math.round(Math.random() * 850)
+          : 2700 + Math.round(Math.random() * 1700);
+        scheduleNext(nextDelay);
       }, delayMs);
     };
 
@@ -343,7 +618,11 @@ function GraphCanvas({
       window.clearTimeout(timerId);
       ro?.disconnect();
       engine.dispose();
+      resetDistortedNodes();
+      lensPoolRef.current.forEach((el) => el.remove());
+      lensPoolRef.current = [];
       fxEngineRef.current = null;
+      beamArrivalRef.current = null;
     };
   }, [resolveNodeScreenPos]);
 
@@ -374,7 +653,7 @@ function GraphCanvas({
   useEffect(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
-  }, [layout]);
+  }, [layoutStructureKey]);
 
   useEffect(() => {
     const surface = graphWrapRef.current;
@@ -489,6 +768,20 @@ function GraphCanvas({
           }}
           onPointerCancel={() => { dragRef.current = null; }}
         >
+          {lensMapUrl && (
+            <defs>
+              <filter id="plm-wave-lens" x="0%" y="0%" width="100%" height="100%" colorInterpolationFilters="sRGB">
+                <feImage href={lensMapUrl} result="lensMap" preserveAspectRatio="none" />
+                <feDisplacementMap
+                  in="SourceGraphic"
+                  in2="lensMap"
+                  scale="20"
+                  xChannelSelector="R"
+                  yChannelSelector="G"
+                />
+              </filter>
+            </defs>
+          )}
           <g key={bloomKey}>
           {/* 1. 语义分区框（Letta 风格：极细 1px 实线矩形 + 外侧左上角全大写标题；点阵背景由外层容器静止承载） */}
           {[...externalBoxes, ...coreBoxes].map((b, bIdx) => (
@@ -530,6 +823,8 @@ function GraphCanvas({
             const focusId = hoveredId || selectedNodeId;
             const hl = Boolean(focusId && (e.source === focusId || e.target === focusId));
             const dim = Boolean(focusId && !hl);
+            const ls = springActiveRef.current ? livePosMapRef.current.get(e.source) : null;
+            const lt = springActiveRef.current ? livePosMapRef.current.get(e.target) : null;
             return (
               <line
                 key={i}
@@ -537,10 +832,10 @@ function GraphCanvas({
                   if (el) edgeDomRefs.current.set(i, el);
                   else edgeDomRefs.current.delete(i);
                 }}
-                x1={s.x.toFixed(1)}
-                y1={s.y.toFixed(1)}
-                x2={t.x.toFixed(1)}
-                y2={t.y.toFixed(1)}
+                x1={(ls ? ls.x : s.x).toFixed(1)}
+                y1={(ls ? ls.y : s.y).toFixed(1)}
+                x2={(lt ? lt.x : t.x).toFixed(1)}
+                y2={(lt ? lt.y : t.y).toFixed(1)}
                 stroke={hl ? 'var(--memory-scene-accent)' : 'var(--memory-scene-fg-dim)'}
                 strokeWidth={hl ? 1.2 : 0.85}
                 strokeOpacity={dim ? 0.05 : hl ? 0.45 : 0.2}
@@ -566,16 +861,14 @@ function GraphCanvas({
             const triggerNodeSelect = () => {
               if (isAggregate) {
                 expandOriginRef.current = { x: n.x, y: n.y };
-              } else {
-                fxEngineRef.current?.pulseFromNode?.({
-                  nodeId: n.id,
-                  neighborIds: adjacency.get(n.id) || [],
-                  resolveNode: resolveNodeScreenPos,
-                  isCore: n.tier === 'core',
-                });
               }
               onSelectNode?.(n.id);
             };
+
+            const liveNode = springActiveRef.current ? livePosMapRef.current.get(n.id) : null;
+            const nodeTransform = liveNode
+              ? `translate(${liveNode.x.toFixed(2)}, ${liveNode.y.toFixed(2)}) scale(${(liveNode.scale ?? 1).toFixed(3)})`
+              : `translate(${n.x.toFixed(1)}, ${n.y.toFixed(1)})`;
 
             return (
               <g
@@ -586,7 +879,7 @@ function GraphCanvas({
                 }}
                 data-node={n.id}
                 data-selection-state={isSelected ? 'selected' : isHovered ? 'hover' : 'idle'}
-                transform={`translate(${n.x.toFixed(1)}, ${n.y.toFixed(1)})`}
+                transform={nodeTransform}
                 role="button"
                 tabIndex={0}
                 aria-label={isAggregate ? `${label}，包含 ${n.aggregateCount} 条记忆` : `${label}，${n.path || ''}`}
@@ -616,45 +909,78 @@ function GraphCanvas({
                 <circle r={Math.max(n.r + 6, 16)} fill="transparent" pointerEvents="all" />
                 {isCommitHit && (
                   <circle
-                    r={n.r + 4}
+                    r={n.r + 4.5}
                     fill="none"
                     stroke="var(--memory-scene-accent)"
-                    strokeWidth="1.5"
-                    className="plm-node-ping-ring"
+                    strokeWidth="1.25"
+                    opacity="0.78"
                   />
                 )}
                 {(isHovered || isSelected) && (
                   <circle
-                    r={n.r + 4}
+                    r={n.r + (isAggregate ? 6 : 4)}
                     fill="none"
                     stroke={nodeAccentColor(n.tier)}
-                    strokeWidth="1.2"
+                    strokeWidth="1.15"
                     opacity="0.72"
                   />
                 )}
-                <circle
-                  r={n.r}
-                  fill={nodeFillColor(n.tier, isAggregate)}
-                  stroke={isSelected || isSearchHit ? 'var(--memory-scene-accent)' : 'var(--memory-scene-ring)'}
-                  strokeWidth={isSelected || isSearchHit ? 2 : 1}
-                  strokeDasharray={isAggregate ? '3 2' : undefined}
-                  style={{ transition: 'stroke 220ms ease, stroke-width 220ms ease' }}
-                />
-                {isAggregate && (
-                  <text
-                    y="3.5"
-                    textAnchor="middle"
-                    fill="var(--memory-scene-fg)"
-                    fontSize="8.5"
-                    fontWeight="700"
-                    fontFamily="var(--plm-mono)"
-                    pointerEvents="none"
-                  >
-                    {formatAggregateCount(n.aggregateCount)}
-                  </text>
+                {isAggregate ? (
+                  <g className="plm-agg-capsule">
+                    {/* 方案 A：同心双环星核（极细实线外轨道环 + 3 颗微卫星点 + 深邃实心内核） */}
+                    <circle
+                      r={n.r + 3.4}
+                      fill="none"
+                      stroke={isSelected || isHovered || isSearchHit ? 'var(--memory-scene-accent)' : 'var(--memory-scene-ring)'}
+                      strokeWidth="0.9"
+                      strokeOpacity={isSelected || isHovered || isSearchHit ? 0.78 : 0.42}
+                      style={{ transition: 'stroke 220ms ease, stroke-opacity 220ms ease' }}
+                    />
+                    {[0, 120, 240].map((deg) => {
+                      const rad = ((deg - 45) * Math.PI) / 180;
+                      const orbitR = n.r + 3.4;
+                      return (
+                        <circle
+                          key={deg}
+                          cx={(Math.cos(rad) * orbitR).toFixed(2)}
+                          cy={(Math.sin(rad) * orbitR).toFixed(2)}
+                          r="1.35"
+                          fill={isSelected || isHovered || isSearchHit ? 'var(--memory-scene-accent)' : 'var(--memory-scene-fg-muted)'}
+                          opacity={isSelected || isHovered || isSearchHit ? 0.95 : 0.72}
+                          pointerEvents="none"
+                        />
+                      );
+                    })}
+                    <circle
+                      r={n.r}
+                      fill={nodeFillColor(n.tier, true)}
+                      stroke={isSelected || isSearchHit ? 'var(--memory-scene-accent)' : 'var(--memory-scene-ring)'}
+                      strokeWidth={isSelected || isSearchHit ? 1.8 : 1.15}
+                      style={{ transition: 'stroke 220ms ease, stroke-width 220ms ease' }}
+                    />
+                    <text
+                      y="3.3"
+                      textAnchor="middle"
+                      fill="var(--memory-scene-fg)"
+                      fontSize="8.5"
+                      fontWeight="700"
+                      fontFamily="var(--plm-mono)"
+                      pointerEvents="none"
+                    >
+                      {formatAggregateCount(n.aggregateCount)}
+                    </text>
+                  </g>
+                ) : (
+                  <circle
+                    r={n.r}
+                    fill={nodeFillColor(n.tier, false)}
+                    stroke={isSelected || isSearchHit ? 'var(--memory-scene-accent)' : 'var(--memory-scene-ring)'}
+                    strokeWidth={isSelected || isSearchHit ? 2 : 1}
+                    style={{ transition: 'stroke 220ms ease, stroke-width 220ms ease' }}
+                  />
                 )}
                 <text
-                  y={n.r + 12}
+                  y={n.r + (isAggregate ? 14.5 : 12)}
                   textAnchor="middle"
                   fill={isHovered || isCommitHit || isSelected || isSearchHit ? 'var(--memory-scene-fg)' : 'var(--memory-scene-fg-muted)'}
                   fontWeight={isHovered || isCommitHit || isSelected ? '600' : '400'}
@@ -668,6 +994,8 @@ function GraphCanvas({
           })}
           </g>
         </svg>
+        {/* 正确光学叠层：先由中层反色扭曲底层 SVG 文字/球体，再由顶层 WebGL2 纯净叠加红橙/暖白/冰青蓝棱镜色散光环 */}
+        <div ref={arrivalOverlayRef} className="plm-arrival-overlay" aria-hidden="true" />
         <canvas ref={fxCanvasRef} className="plm-prismatic-canvas" aria-hidden="true" />
       </div>
 
@@ -1709,7 +2037,7 @@ function HistoryPanel({
             {pendingAudits.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div className="plm-view-meta" style={{ fontWeight: 600, color: 'var(--plm-topo-ink-2)' }}>
-                  人设根因松绑提案（{pendingAudits.length}）
+                  待审核的人设修复（{pendingAudits.length}）
                 </div>
                 {pendingAudits.map((rep) => {
                   const paths = (rep.proposedUpdates || []).map((u) => u.path);
@@ -1904,7 +2232,7 @@ function HistoryPanel({
               </div>
               {onOpenAuditModal && (
                 <button type="button" className="plm-btn plm-btn-primary plm-btn-sm" onClick={onOpenAuditModal}>
-                  执行根因诊断
+                  前往人设修复
                 </button>
               )}
             </div>
@@ -2332,6 +2660,7 @@ export default function MemoryCenter() {
   const modalBackdropDownRef = useRef(false);
   const [bodiesTab, setBodiesTab] = useState('list'); // list | create | mount
   const [organizeTab, setOrganizeTab] = useState('audit'); // audit | lint | history
+  const [organization, setOrganization] = useState(null);
   const [lintReport, setLintReport] = useState(null);
   const [feedbackList, setFeedbackList] = useState([]);
   const [auditReports, setAuditReports] = useState([]);
@@ -3366,9 +3695,9 @@ export default function MemoryCenter() {
               {modal === 'organize' && (
                 <div className="plm-tabs">
                   {[
-                    ['history', `AI 深度整理${pendingDreams.length > 0 ? ` (${pendingDreams.length})` : ''}`],
-                    ['audit', `人设根因诊断${auditReports.some((r) => r.status === 'pending_review') ? ' · 待审' : feedbackList.length > 0 ? ` (${feedbackList.length})` : ''}`],
-                    ['lint', '健康体检与维护'],
+                    ['history', `整理${pendingDreams.length > 0 ? ` (${pendingDreams.length})` : ''}`],
+                    ['audit', `人设修复${auditReports.some((r) => r.status === 'pending_review') ? ' · 待审' : feedbackList.length > 0 ? ` (${feedbackList.length})` : ''}`],
+                    ['lint', '维护'],
                   ].map(([k, lbl]) => (
                     <button key={k} className={`plm-tab ${organizeTab === k ? 'active' : ''}`} onClick={() => setOrganizeTab(k)}>
                       {lbl}
@@ -3417,14 +3746,23 @@ export default function MemoryCenter() {
               {modal === 'organize' && organizeTab === 'audit' && (
                 <>
                   <div className="plm-org-card">
-                    <div className="plm-view-body">
-                      由<strong>无记忆独立工作模型</strong>检查当前人设与记忆：反向排查为什么 TA 会那样说话，移除或软化过时、僵硬的规则，生成待审 Diff 提案供你逐文件勾选采纳。
-                    </div>
+                    <div className="plm-imp-h2">人设修复</div>
+                    <div className="plm-view-meta">核对原句后自动修复，支持撤销。未确认的改动留待审核。{status?.settings?.personaAuditThreshold ? `累计 ${status.settings.personaAuditThreshold} 条反馈自动运行。` : '当前仅手动运行。'}</div>
+                  <label className="plm-field">
+                    <span className="plm-field-label">问题描述（可选）</span>
+                    <textarea
+                      className="plm-textarea"
+                      rows={3}
+                      placeholder="留空自动排查，或描述具体问题"
+                      value={auditNote}
+                      onChange={(e) => setAuditNote(e.target.value)}
+                    />
+                  </label>
 
                     {feedbackList.length > 0 && (
                       <details style={{ fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
                         <summary style={{ cursor: 'pointer', fontWeight: 500 }}>
-                          已关联待处理反馈线索（{feedbackList.length} 条，点此展开或移除）
+                          待处理反馈 · {feedbackList.length}
                         </summary>
                         <div className="plm-rule-list" style={{ marginTop: 8 }}>
                           {feedbackList.map((fb) => (
@@ -3467,10 +3805,11 @@ export default function MemoryCenter() {
                         </div>
                       </details>
                     )}
-                  </div>
-
+                    <details className="plm-org-fold">
+                      <summary>修复设置与参考对话</summary>
+                      <div className="plm-org-options">
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
-                    <span>攒满几条反馈后由无记忆模型自动生成待审诊断（0 表示仅手动）</span>
+                    <span>累计反馈后自动修复 · 0 关闭</span>
                     <input
                       type="number"
                       min={0}
@@ -3484,7 +3823,7 @@ export default function MemoryCenter() {
                         if (val === (status?.settings?.personaAuditThreshold ?? 3)) return;
                         try {
                           await palimpsestRpc('settings:update', { personaAuditThreshold: val });
-                          setNotice(val > 0 ? `已设置攒满 ${val} 条反馈自动生成无记忆根因诊断方案` : '已关闭自动根因诊断，仅保留手动触发');
+                          setNotice(val > 0 ? `已设置攒满 ${val} 条反馈自动修复` : '已关闭自动根因诊断，仅保留手动触发');
                           await loadAll(activeBodyId);
                         } catch (err) {
                           setError(err.message);
@@ -3492,17 +3831,6 @@ export default function MemoryCenter() {
                       }}
                     />
                   </div>
-
-                  <label className="plm-field">
-                    <span className="plm-field-label">觉得 TA 最近哪里说话别扭或不舒服？（可选，留空也会主动排查僵硬规则）</span>
-                    <textarea
-                      className="plm-textarea"
-                      rows={3}
-                      placeholder="例如：最近聊日常时太爱给建议和说教了，或者语气太端着不够自然…"
-                      value={auditNote}
-                      onChange={(e) => setAuditNote(e.target.value)}
-                    />
-                  </label>
 
                   {dshSessions.length > 0 && (
                     <details style={{ fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
@@ -3535,7 +3863,6 @@ export default function MemoryCenter() {
                     </details>
                   )}
 
-                  <div style={{ display: 'flex', gap: 12, alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', paddingTop: 4 }}>
                     <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
                       <span>工作模型</span>
                       <select
@@ -3557,6 +3884,8 @@ export default function MemoryCenter() {
                       </select>
                     </label>
 
+                      </div>
+                    </details>
                     <button
                       className="plm-btn plm-btn-primary"
                       disabled={busy}
@@ -3574,11 +3903,11 @@ export default function MemoryCenter() {
                             userNote: auditNote,
                             dshSessionIds: [...auditSessionIds],
                             modelOverride,
-                            applyMode: 'proposal',
+                            applyMode: 'repair',
                           });
                           setAuditNote('');
                           setAuditSessionIds(new Set());
-                          setNotice(rep.status === 'pending_review' ? `已生成无记忆根因诊断方案，请确认 Diff 后采纳：${rep.summary}` : `诊断完成：${rep.summary}`);
+                          setNotice((rep.pagination ? `已检查 ${rep.pagination.pages} 页，` : '') + `已修复 ${rep.repairs?.length || 0} 份文件，${rep.proposedUpdates?.length || 0} 份待审核`);
                           await loadAll(activeBodyId);
                         } catch (err) {
                           setError(err.message);
@@ -3587,17 +3916,17 @@ export default function MemoryCenter() {
                         }
                       }}
                     >
-                      {busy ? '正在排查根因…' : '分析根因并优化'}
+                      {busy ? '正在诊断并修复…' : '自动诊断并修复'}
                     </button>
                   </div>
 
                   {auditReports.length > 0 && (
                     <div style={{ borderTop: '1px solid var(--plm-hairline)', paddingTop: 16 }}>
-                      <div className="plm-field-label" style={{ marginBottom: 8 }}>最近诊断报告与待审方案</div>
+                      <div className="plm-field-label" style={{ marginBottom: 8 }}>最近修复</div>
                       <div className="plm-rule-list">
                         {auditReports.slice(0, 6).map((rep) => {
                           const isPending = rep.status === 'pending_review';
-                          const statusText = isPending ? '待审阅' : rep.status === 'applied' ? '已采纳' : rep.status === 'rejected' ? '已驳回' : rep.status === 'no_changes' ? '无需变更' : '已应用';
+                          const statusText = rep.undoneAt ? '自动修复已撤销' : isPending ? '待审阅' : rep.status === 'applied' ? '已修复' : rep.status === 'rejected' ? '已驳回' : rep.status === 'no_changes' ? '未生成修改' : '已应用';
                           const changeLabel = (t) => (t === 'delete' || t === 'remove' ? '移除' : t === 'soften' ? '软化' : t === 'reframe' ? '重塑' : t === 'demote' ? '下沉' : t === 'create' ? '新建' : '重组');
                           const actionLabel = (a) => (a === 'create' ? '新建' : a === 'patch' ? '精准局部修订' : '整体重构');
                           const deselectedSet = new Set(auditDeselectedByReport[rep.id] || []);
@@ -3605,23 +3934,37 @@ export default function MemoryCenter() {
                           const selectedPathsForRep = allProposedPaths.filter((p) => !deselectedSet.has(p));
                           const catLabel = (c) => ({ rigid_rule: '僵硬指令', rule_conflict: '规则冲突', stale_label: '过时标签', example_bias: '示例偏置', prompt_interaction: '框架叠加' }[c] || '');
                           return (
-                            <div key={rep.id} className="plm-rule-item" style={{ gap: 8 }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                                  <strong style={{ fontSize: 13.5 }}>{rep.summary}</strong>
-                                  <span className="plm-pill">{statusText}</span>
-                                  {rep.auditorIsolation === 'stateless-no-memory' && <span className="plm-pill">无记忆独立审计</span>}
-                                  {rep.trigger === 'auto_threshold' && <span className="plm-pill">攒满自动触发</span>}
+                            <details key={rep.id} className="plm-org-fold" open={isPending || undefined}>
+                              <summary>
+                                <span className="plm-pill">{statusText}</span>{' '}
+                                {rep.repairs?.length > 0 ? `自动修复 ${rep.repairs.length} 份文件` : rep.summary?.slice(0, 42)}
+                                <small>{rep.createdAt?.slice(0, 10)}</small>
+                              </summary>
+                              <div className="plm-org-options">
+                              <div>{rep.summary}</div>
+                              {rep.repairs?.map(f => (
+                                <div key={f.path} className="plm-org-change">
+                                  <strong>{f.path}</strong>
+                                  {f.edits.map((edit, i) => <div key={i}><del>{edit.oldString}</del><ins>{edit.newString || '已移除'}</ins></div>)}
                                 </div>
-                                <span style={{ fontSize: 11.5, color: 'var(--plm-fg-3)', fontFamily: 'var(--plm-mono)', flexShrink: 0 }}>
-                                  {rep.createdAt?.slice(0, 10)}
-                                </span>
-                              </div>
+                              ))}
+                              {rep.repairId && !rep.undoneAt && <button className="plm-btn plm-btn-sm" disabled={busy} onClick={async () => {
+                                setBusy(true);
+                                try {
+                                  await palimpsestRpc('curator:undoRepair', { bodyId: activeBodyId, reportId: rep.id });
+                                  setNotice('已恢复自动修复前的文件');
+                                  await loadAll(activeBodyId);
+                                } catch (err) { setError(err.message); } finally { setBusy(false); }
+                              }}>撤销本次自动修复</button>}
                               {rep.guardrail && !rep.guardrail.passed && (
                                 <div style={{ fontSize: 12, color: 'var(--plm-danger)', padding: '6px 10px', borderRadius: 6, background: 'var(--plm-surface)' }}>
                                   反禁令守卫提示：{rep.guardrail.warnings.join('；')}
                                 </div>
                               )}
+                              <details><summary>排查范围 · {(rep.inspectedFiles || []).length} 份文档</summary>
+                                {(rep.inspectedFiles || []).join('、')}
+                              </details>
+                              {rep.diagnostic && <p>{rep.diagnostic}</p>}
                               {(rep.rootCauses || []).map((rc, i) => (
                                 <div key={i} style={{ fontSize: 12.5, color: 'var(--plm-fg-2)', padding: '6px 10px', borderRadius: 8, background: 'var(--plm-surface)' }}>
                                   <span style={{ fontFamily: 'var(--plm-mono)', fontSize: 11.5, color: 'var(--plm-fg-3)' }}>
@@ -3631,6 +3974,24 @@ export default function MemoryCenter() {
                                   {catLabel(rc.causeCategory) && <span className="plm-pill" style={{ fontSize: 10.5, marginRight: 4 }}>{catLabel(rc.causeCategory)}</span>}
                                   {(rc.exactQuote || rc.quote) && <span>「{rc.exactQuote || rc.quote}」— </span>}
                                   <span>{rc.causalChain || rc.reason}</span>
+                                  {rc.verified && !rep.repairs?.some(f => f.path === rc.file) && (isPending || rep.status === 'no_changes') && rep.trigger !== 'manual_quote' && (
+                                    <details>
+                                      <summary>手动修复这句原文</summary>
+                                      <form onSubmit={async e => {
+                                        e.preventDefault();
+                                        const replacement = new FormData(e.currentTarget).get('replacement');
+                                        setBusy(true);
+                                        try {
+                                          await palimpsestRpc('curator:repairQuote', { bodyId: activeBodyId, reportId: rep.id, causeIndex: i, replacement });
+                                          setNotice('已生成独立的单句修复提案。核对差异后采纳，同一文件的旧提案将失效。');
+                                          await loadAll(activeBodyId);
+                                        } catch (err) { setError(err.message); } finally { setBusy(false); }
+                                      }}>
+                                        <textarea className="plm-input" name="replacement" required maxLength={4000} defaultValue={rc.exactQuote} rows={4} />
+                                        <button disabled={busy} className="plm-btn plm-btn-sm">预览单句修复</button>
+                                      </form>
+                                    </details>
+                                  )}
                                 </div>
                               ))}
                               {(rep.changes || []).length > 0 && (
@@ -3718,7 +4079,7 @@ export default function MemoryCenter() {
                                             reportId: rep.id,
                                             selectedPaths: selectedPathsForRep,
                                           });
-                                          setNotice(`已采纳所选 ${selectedPathsForRep.length} 份文件的根因松绑方案（旧核心文件已自动归档）`);
+                                          setNotice(`已写入并核验 ${selectedPathsForRep.length} 份文件，下轮对话刷新记忆`);
                                           await loadAll(activeBodyId);
                                         } catch (err) {
                                           setError(err.message);
@@ -3732,7 +4093,8 @@ export default function MemoryCenter() {
                                   </div>
                                 </div>
                               )}
-                            </div>
+                              </div>
+                            </details>
                           );
                         })}
                       </div>
@@ -3744,6 +4106,39 @@ export default function MemoryCenter() {
               {/* === 整理记忆：健康体检与维护 === */}
               {modal === 'organize' && organizeTab === 'lint' && (
                 <>
+                  <div className="plm-org-card">
+                    <div className="plm-imp-h2">按主题整理记忆</div>
+                    <p>每批最多 20 份，优先合并碎片。保留原文，确认后写入。</p>
+                    <button className="plm-btn plm-btn-primary" disabled={busy} onClick={async () => {
+                      setBusy(true);
+                      setError('');
+                      try {
+                        const offset = organization?.bodyId === activeBodyId ? organization.next : 0;
+                        const plan = await palimpsestRpc('curator:organize', { bodyId: activeBodyId, offset });
+                        setOrganization({ ...plan, bodyId: activeBodyId });
+                      } catch (err) { setError(err.message); } finally { setBusy(false); }
+                    }}>{organization?.bodyId === activeBodyId && organization?.next ? '跳过本批，预览下一批' : '生成整理预览'}</button>
+                    {organization && organization.bodyId === activeBodyId && <>
+                      <p>本批检查 {organization.scanned} 份，符合条件共 {organization.total} 份。{organization.changes.length ? '请核对下列更改' : '本批无需调整'}</p>
+                      {organization.changes.map(c => <details key={c.path}>
+                        <summary>{c.path} · {c.redirect ? '合并后移除，链接转向 ' + c.redirect : '更新'}</summary>
+                        <pre style={{whiteSpace:'pre-wrap'}}>原文{'\n'}{c.before}</pre>
+                        {c.after && <pre style={{whiteSpace:'pre-wrap'}}>整理后{'\n'}{c.after}</pre>}
+                      </details>)}
+                      {!!organization.changes.length && <button className="plm-btn" disabled={busy} onClick={async () => {
+                        setBusy(true);
+                        setError('');
+                        try {
+                          await palimpsestRpc('curator:applyOrganization', { bodyId: activeBodyId, id: organization.id });
+                          setOrganization(null);
+                          setNotice('记忆已整理并备份');
+                          setLintReport(await palimpsestRpc('memory:lint', { bodyId: activeBodyId }));
+                          await loadAll(activeBodyId);
+                        } catch (err) { setError(err.message); } finally { setBusy(false); }
+                      }}>确认应用本批 {organization.changes.length} 项更改</button>}
+                      <button className="plm-btn" disabled={busy} onClick={() => setOrganization(null)}>取消预览</button>
+                    </>}
+                  </div>
                   {lintReport ? (
                     <div className="plm-org-card">
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
@@ -3818,6 +4213,27 @@ export default function MemoryCenter() {
                     <div className="plm-view-meta" style={{ padding: '20px 0' }}>正在检查记忆格式…</div>
                   )}
 
+                  <details className="plm-org-fold">
+                    <summary>聊天预取与检索索引</summary>
+                    <div className="plm-org-options">
+                  <div className="plm-org-card">
+                    <div className="plm-imp-h2">聊天记忆预取 · 全局</div>
+                    <p>{status?.settings?.autoPrefetch === false ? '当前已关闭' : '当前已开启'} · 最多 {status?.settings?.prefetchTopK} 个片段，预算 {status?.settings?.prefetchTokenBudget} tokens。这是自动预取上限。模型可另外主动搜索和翻页。根据模型上下文容量选择，给对话与回答留出空间。</p>
+                    <div style={{display:'flex',flexWrap:'wrap',gap:8}}>
+                      {[[5,1500],[10,3600],[16,6000],[48,24000],[96,48000],[192,96000],[0,0]].map(([count,budget]) => (
+                        <button key={count} className="plm-btn plm-btn-sm" disabled={busy} onClick={async () => {
+                          setBusy(true);
+                          try {
+                            await palimpsestRpc('settings:update', count
+                              ? { autoPrefetch: true, prefetchTopK: count, prefetchTokenBudget: budget }
+                              : { autoPrefetch: false });
+                            await loadAll(activeBodyId);
+                            setNotice(count ? '已更新全局聊天记忆预取' : '已关闭全局聊天记忆预取');
+                          } catch (err) { setError(err.message); } finally { setBusy(false); }
+                        }}>{count ? count + ' 个片段 · ' + budget + ' tokens' : '关闭预取'}</button>
+                      ))}
+                    </div>
+                  </div>
                   <div className="plm-org-card" style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
                     <div>
                       <div className="plm-imp-h2">混合检索索引维护</div>
@@ -3846,6 +4262,8 @@ export default function MemoryCenter() {
                       {busy ? '重建中…' : '重建检索索引'}
                     </button>
                   </div>
+                    </div>
+                  </details>
                 </>
               )}
 
@@ -3854,11 +4272,11 @@ export default function MemoryCenter() {
                 <>
                   <div className="plm-org-card">
                     <div className="plm-view-body">
-                      <strong>AI 深度整理（Worktree 沙箱）</strong>离线提炼近期对话事实、补齐跨文件双向链接并归档过时事件，默认生成待审变更供你确认；<strong>仅格式规范整理</strong>零 Token 消耗。
+                      <strong>整理近期对话</strong> · 提取事实、补全关联、归档过时事件，确认后写入。
                     </div>
                     <input
                       className="plm-input"
-                      placeholder="可选：本次 AI 深度整理重点关注的方向（如：合并重复项目笔记、补齐人物关联链接…）"
+                      placeholder="整理重点（可选）"
                       value={dreamFocusPrompt}
                       onChange={(e) => setDreamFocusPrompt(e.target.value)}
                       disabled={busy}
@@ -3881,7 +4299,7 @@ export default function MemoryCenter() {
                           }
                         }}
                       >
-                        仅格式规范整理
+                        仅整理格式
                       </button>
                       <button
                         className="plm-btn plm-btn-primary plm-btn-sm"

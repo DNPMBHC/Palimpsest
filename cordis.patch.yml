@@ -4,6 +4,7 @@
       config:
         memoryDir: ''
         autoPrefetch: true
-        prefetchTopK: 5
+        prefetchTopK: 48
+        prefetchTokenBudget: 24000
         dreamMode: auto
         dreamAutoStepInterval: 12

@@ -592,9 +592,9 @@ test('导入到目标文件夹回归: 已归档旧会话不被误复用，重新
     const first = await writeConversationToDshSession(hostServices, conv, targetDir, { stateFile });
     assert.equal(first.reused, false);
     const firstEvents = savedSessions.get(first.sessionId).events;
-    assert.ok(firstEvents.some((e) => e.type === 'session/end-seed'), '导入的 DSH v4 会话应包含 session/end-seed');
+    assert.ok(!firstEvents.some((e) => e.type === 'session/end-seed'), 'isSeeded=false 的导入会话不应写入非法 session/end-seed');
     const titleEv = firstEvents.find((e) => e.type === 'session/title');
-    assert.ok(Array.isArray(titleEv?.data?.messageSeqs) && titleEv.data.messageSeqs.length === 1, 'session/title 应绑定首条用户消息 seq');
+    assert.deepEqual(titleEv?.data?.messageSeqs, [], 'DSH v4 要求 source.kind=user 的 session/title 必须使用空 messageSeqs');
 
     // 模拟用户在 DSH 中归档了第 1 次导入的会话，然后再次导入到同一个「资料」文件夹
     archivedIds.add(first.sessionId);

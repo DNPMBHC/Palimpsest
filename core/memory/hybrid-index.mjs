@@ -509,6 +509,7 @@ export class HybridMemoryIndex {
 
     if (updated > 0 || removed > 0 || forceRebuild) {
       this._sparseCache = null;
+      this.revision = (this.revision || 0) + 1;
     }
 
     const chunkCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM memory_chunks').get().cnt;
@@ -576,13 +577,14 @@ export class HybridMemoryIndex {
       return { query: q, results: [], debug: { elapsedMs: 0, vectorMode: 'none', seeds: [], pprTop: [] } };
     }
 
+    const retired = path => strictMode && /^archive\/(persona-history|core-history)\//i.test(path);
     if (this._importSyncPending) {
       const repo = this._importSyncPending;
       const ignored = new Set(excludePaths || []), terms = [...tokenizeSparse(q).keys()];
       let usedTokens = 0;
       const candidates = [];
       for (const file of repo.listFiles({ includeAssets: false })) {
-        if (!file.isMarkdown || ignored.has(file.path) || /(^|\/)MEMORY\.md$/i.test(file.path) || /^reference\/imports\//i.test(file.path)) continue;
+        if (!file.isMarkdown || retired(file.path) || ignored.has(file.path) || /(^|\/)MEMORY\.md$/i.test(file.path) || /^reference\/imports\//i.test(file.path)) continue;
         for (const chunk of chunkMarkdown(repo.readFile(file.path).raw, file.path)) {
           const text = `${chunk.content} ${chunk.docDescription}`.toLowerCase();
           const score = terms.reduce((n, term) => n + (text.includes(term) ? 1 : 0), 0);
@@ -592,8 +594,8 @@ export class HybridMemoryIndex {
       const results = [];
       for (const candidate of candidates.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))) {
         if (results.length >= topK) break;
-        if (usedTokens + candidate.tokens > tokenBudget) continue;
-        usedTokens += candidate.tokens; results.push(candidate);
+        if (tokenBudget > 0 && usedTokens + candidate.tokens > tokenBudget) continue;
+        usedTokens += candidate.tokens; results.push({ ...candidate, snippet: candidate.content });
       }
       return { query: q, results, usedTokens, totalCandidates: candidates.length, debug: { elapsedMs: Date.now() - t0, vectorMode: 'active-version-fallback', seeds: [], pprTop: [] } };
     }
@@ -611,7 +613,7 @@ export class HybridMemoryIndex {
       return { query: q, results: [], debug: { elapsedMs: Date.now() - t0, vectorMode: 'empty', seeds: [], pprTop: [] } };
     }
     const chunkMap = new Map(allChunks.map((c) => [c.id, c]));
-    const visibleChunks = excluded ? allChunks.filter((c) => !excluded.has(c.path)) : allChunks;
+    const visibleChunks = allChunks.filter(c => !excluded?.has(c.path) && !retired(c.path));
     const visibleIdSet = new Set(visibleChunks.map((c) => c.id));
 
     if (visibleChunks.length === 0) {
@@ -619,6 +621,7 @@ export class HybridMemoryIndex {
     }
 
     // ===== 通路 ①：FTS5 trigram + 克制停用词短词回退 =====
+    const depth = Math.min(1024, Math.max(20, Math.ceil(topK * 2)));
     const ftsScores = new Map();
     const ftsQuery = sanitizeFtsTrigramQuery(q);
     if (ftsQuery) {
@@ -629,9 +632,9 @@ export class HybridMemoryIndex {
              FROM memory_chunks_fts
              WHERE memory_chunks_fts MATCH ?
              ORDER BY rank_val ASC
-             LIMIT 30`
+             LIMIT ?`
           )
-          .all(ftsQuery);
+          .all(ftsQuery, Math.max(30, depth));
         for (const r of rows) {
           if (!visibleIdSet.has(r.id)) continue;
           const score = 1 / (1 + Math.max(0, 10 + Number(r.rank_val || 0)));
@@ -751,8 +754,8 @@ export class HybridMemoryIndex {
     const pprFileRankMap = new Map(pprRankedFiles.map(([p], idx) => [p, idx + 1]));
 
     const candidateIds = new Set([
-      ...ftsRanked.slice(0, 20).map(([id]) => id),
-      ...vecRanked.slice(0, 20).map(([id]) => id),
+      ...ftsRanked.slice(0, depth).map(([id]) => id),
+      ...vecRanked.slice(0, depth).map(([id]) => id),
     ]);
     const chunksByPath = new Map();
     for (const c of visibleChunks) {
@@ -891,7 +894,7 @@ export class HybridMemoryIndex {
             if (isDirIndexPath(e.target_path)) continue;
             const partner = findChunkByPathAnchor(e.target_path, e.target_anchor);
             if (!partner || selectedIds.has(partner.id)) continue;
-            if (strictMode && partner.sensitive) continue;
+            if (strictMode && (partner.sensitive || retired(partner.path))) continue;
             const pItem = toResultItem(partner, { linkedVia: 'summary->fact' });
             if (tokenBudget <= 0 || usedTokens + pItem.tokens <= tokenBudget) {
               extras.push(pItem);
@@ -908,7 +911,7 @@ export class HybridMemoryIndex {
             if (isDirIndexPath(e.source_path) || /^timeline\/events\.md$/i.test(e.source_path)) continue;
             const partner = findChunkByPathAnchor(e.source_path, e.source_anchor, item.anchor);
             if (!partner || selectedIds.has(partner.id)) continue;
-            if (strictMode && partner.sensitive) continue;
+            if (strictMode && (partner.sensitive || retired(partner.path))) continue;
             const pItem = toResultItem(partner, { linkedVia: 'fact->summary' });
             if (tokenBudget <= 0 || usedTokens + pItem.tokens <= tokenBudget) {
               extras.push(pItem);
