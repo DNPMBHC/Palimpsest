@@ -2672,6 +2672,31 @@ export default function MemoryCenter() {
   const [modelsInfo, setModelsInfo] = useState({ available: true, options: [], defaultSelection: null });
   const [dshSessions, setDshSessions] = useState([]);
   const [auditSessionIds, setAuditSessionIds] = useState(() => new Set());
+  const [auditJob, setAuditJob] = useState(null); // { jobId, status, stage, pages, requests, maxRequests, message }
+  const auditPollTimerRef = useRef(null);
+  const mountedRef = useRef(true);
+  const activeAuditJobIdRef = useRef('');
+  const stopAuditPolling = () => {
+    if (auditPollTimerRef.current) {
+      clearTimeout(auditPollTimerRef.current);
+      auditPollTimerRef.current = null;
+    }
+  };
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      activeAuditJobIdRef.current = '';
+      stopAuditPolling();
+    };
+  }, []);
+  useEffect(() => {
+    // 切换记忆体时停止旧任务轮询并清理追踪引用，避免过期回调覆盖新视图
+    activeAuditJobIdRef.current = '';
+    stopAuditPolling();
+    setAuditJob(null);
+    setBusy(false);
+  }, [activeBodyId]);
   const [editingBodyId, setEditingBodyId] = useState('');
   const [editBodyName, setEditBodyName] = useState('');
   const [editBodyTagline, setEditBodyTagline] = useState('');
@@ -3886,38 +3911,103 @@ export default function MemoryCenter() {
 
                       </div>
                     </details>
-                    <button
-                      className="plm-btn plm-btn-primary"
-                      disabled={busy}
-                      onClick={async () => {
-                        setBusy(true);
-                        setError('');
-                        try {
-                          let modelOverride = null;
-                          if (auditModelKey !== '__default__') {
-                            const [provider, model] = auditModelKey.split('::');
-                            if (provider && model) modelOverride = { provider, model };
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <button
+                        className="plm-btn plm-btn-primary"
+                        disabled={busy || auditJob?.status === 'running'}
+                        onClick={async () => {
+                          stopAuditPolling();
+                          setBusy(true);
+                          setError('');
+                          setNotice('');
+                          try {
+                            let modelOverride = null;
+                            if (auditModelKey !== '__default__') {
+                              const [provider, model] = auditModelKey.split('::');
+                              if (provider && model) modelOverride = { provider, model };
+                            }
+                            const { jobId } = await palimpsestRpc('curator:startAudit', {
+                              bodyId: activeBodyId,
+                              userNote: auditNote,
+                              dshSessionIds: [...auditSessionIds],
+                              modelOverride,
+                              applyMode: 'repair',
+                            });
+                            const startedBodyId = activeBodyId;
+                            activeAuditJobIdRef.current = jobId;
+                            setAuditJob({ jobId, status: 'running', stage: 'preparing', pages: 0, requests: 0, maxRequests: 40, message: '正在收集待排查文档与反馈证据…' });
+
+                            const poll = async () => {
+                              try {
+                                const st = await palimpsestRpc('curator:auditJobStatus', { jobId });
+                                if (!mountedRef.current || activeAuditJobIdRef.current !== jobId) return;
+                                setAuditJob(st);
+                                if (st.status === 'running') {
+                                  auditPollTimerRef.current = setTimeout(poll, 1500);
+                                  return;
+                                }
+                                activeAuditJobIdRef.current = '';
+                                stopAuditPolling();
+                                setBusy(false);
+                                if (st.status === 'completed' && st.report) {
+                                  const rep = st.report;
+                                  setAuditNote('');
+                                  setAuditSessionIds(new Set());
+                                  setNotice((rep.pagination ? `已检查 ${rep.pagination.pages} 页，` : '') + `已修复 ${rep.repairs?.length || 0} 份文件，${rep.proposedUpdates?.length || 0} 份待审核`);
+                                  await loadAll(startedBodyId);
+                                } else if (st.status === 'cancelled') {
+                                  setNotice('已取消诊断任务');
+                                } else if (st.status === 'error') {
+                                  setError(st.error || '诊断失败');
+                                }
+                              } catch (pollErr) {
+                                if (!mountedRef.current || activeAuditJobIdRef.current !== jobId) return;
+                                activeAuditJobIdRef.current = '';
+                                stopAuditPolling();
+                                setBusy(false);
+                                setAuditJob(null);
+                                setError(pollErr.message);
+                              }
+                            };
+                            auditPollTimerRef.current = setTimeout(poll, 1000);
+                          } catch (err) {
+                            stopAuditPolling();
+                            setAuditJob(null);
+                            setError(err.message);
+                            setBusy(false);
                           }
-                          const rep = await palimpsestRpc('curator:runAudit', {
-                            bodyId: activeBodyId,
-                            userNote: auditNote,
-                            dshSessionIds: [...auditSessionIds],
-                            modelOverride,
-                            applyMode: 'repair',
-                          });
-                          setAuditNote('');
-                          setAuditSessionIds(new Set());
-                          setNotice((rep.pagination ? `已检查 ${rep.pagination.pages} 页，` : '') + `已修复 ${rep.repairs?.length || 0} 份文件，${rep.proposedUpdates?.length || 0} 份待审核`);
-                          await loadAll(activeBodyId);
-                        } catch (err) {
-                          setError(err.message);
-                        } finally {
-                          setBusy(false);
-                        }
-                      }}
-                    >
-                      {busy ? '正在诊断并修复…' : '自动诊断并修复'}
-                    </button>
+                        }}
+                      >
+                        {auditJob?.status === 'running' ? '正在诊断并修复…' : busy ? '正在提交…' : '自动诊断并修复'}
+                      </button>
+                      {auditJob?.status === 'running' && (
+                        <button
+                          className="plm-btn plm-btn-sm"
+                          onClick={async () => {
+                            try {
+                              const res = await palimpsestRpc('curator:cancelAudit', { jobId: auditJob.jobId });
+                              if (res && typeof res === 'object') {
+                                setAuditJob(res);
+                                if (res.status !== 'running') {
+                                  activeAuditJobIdRef.current = '';
+                                  stopAuditPolling();
+                                  setBusy(false);
+                                }
+                              }
+                            } catch (err) {
+                              setError(err.message);
+                            }
+                          }}
+                        >
+                          取消诊断
+                        </button>
+                      )}
+                    </div>
+                    {auditJob?.status === 'running' && (
+                      <div style={{ fontSize: 12, color: 'var(--plm-fg-2)', marginTop: 6 }}>
+                        {auditJob.message || '正在执行无记忆根因诊断…'}
+                      </div>
+                    )}
                   </div>
 
                   {auditReports.length > 0 && (

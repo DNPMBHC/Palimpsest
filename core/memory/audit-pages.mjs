@@ -13,17 +13,51 @@ function split(text) {
   if (cut < mid * 0.6) cut = mid;
   if (/[\uDC00-\uDFFF]/.test(text[cut])) cut++;
   let start = cut - Math.min(600, Math.floor(cut / 4));
-  if (/[\uDC00-\uDFFF]/.test(text[start])) start++;
+  if (/[\uDC00-\uDFFF]/.test(text[start]) && start < cut) start++;
   return [text.slice(0, cut), text.slice(start)];
 }
 
-export async function auditPages({ docs, evidence, model, ask, signal }) {
+export async function auditPages({
+  docs, evidence, model, ask, signal,
+  maxRequests,
+  maxDurationMs = 600000,
+  onProgress = () => {},
+}) {
   const causes = new Map(), patches = new Map(), conflicts = new Set();
   const context = getWorkBudget(model).contextTokens;
   const output = Math.min(6144, Math.max(384, Math.floor(context / 5)));
   const room = Math.max(128, getWorkBudget(model, output).inputBudget - 160);
   let outputLimit = output;
-  let learned = room, pages = 0, evidencePages = 0, route, brief = '', carry = '';
+  let learned = room, pages = 0, evidencePages = 0, requests = 0, route, brief = '', carry = '';
+  const startedAt = Date.now();
+
+  const limitDurationMs = Math.max(1000, Number(maxDurationMs) || 600000);
+  const reportProgress = (stage, extra = {}) => {
+    try {
+      onProgress({
+        stage,
+        pages,
+        evidencePages,
+        requests,
+        maxRequests: limitRequests,
+        elapsedMs: Date.now() - startedAt,
+        ...extra,
+      });
+    } catch { /* ignore progress callback errors */ }
+  };
+  const checkLimits = (currentFile) => {
+    if (signal?.aborted) throw new Error('诊断已取消');
+    if (requests >= limitRequests) {
+      const err = new Error(`分页诊断请求次数已达上限（${limitRequests} 次），已停止以免长时间阻塞`);
+      err.code = 'AUDIT_MAX_REQUESTS';
+      throw err;
+    }
+    if (Date.now() - startedAt >= limitDurationMs) {
+      const err = new Error(`分页诊断耗时已超过上限（${Math.round(limitDurationMs / 1000)} 秒），已停止以免长时间阻塞`);
+      err.code = 'AUDIT_TIMEOUT';
+      throw err;
+    }
+  };
   const notes = Math.max(32, Math.min(800, Math.floor(room / 12)));
 
   async function visit(file, text, retry = '') {
@@ -39,6 +73,9 @@ export async function auditPages({ docs, evidence, model, ask, signal }) {
       const over = cost > learned;
       try {
         if (!over) {
+          checkLimits(file);
+          requests++;
+          reportProgress(file ? 'scanning_doc' : 'digesting_evidence', { currentFile: file || '' });
           response = await ask({ systemPrompt, userPrompt, maxTokens, reasoningEffort: 'low' });
           outputLimit = Math.min(outputLimit, maxTokens);
           break;
@@ -64,7 +101,7 @@ export async function auditPages({ docs, evidence, model, ask, signal }) {
       return;
     }
 
-    const { diagnosis: data } = response;
+    const data = response?.diagnosis;
     if (!data || typeof data !== 'object' || (!data.summary && !Array.isArray(data.fileUpdates) && !Array.isArray(data.rootCauses)))
       throw new Error('分页诊断未返回有效结果，未写入记忆');
     route = response.route || route;
@@ -77,11 +114,13 @@ export async function auditPages({ docs, evidence, model, ask, signal }) {
     carry = clip(data.summary || carry, notes);
     const valid = new Set();
     for (const c of Array.isArray(data.rootCauses) ? data.rootCauses : []) {
-      const quote = c?.exactQuote || c?.quote;
-      if (c?.file !== file || typeof quote !== 'string' || !quote.trim() || !text.includes(quote)) continue;
+      const exactQuote = typeof c?.exactQuote === 'string' ? c.exactQuote : '';
+      const quote = exactQuote || (typeof c?.quote === 'string' ? c.quote : '');
+      if (c?.file !== file || !quote.trim() || !text.includes(quote)) continue;
+      const normalized = exactQuote ? c : { ...c, exactQuote: quote };
       const id = key(file, quote);
       valid.add(id);
-      causes.set(id, c);
+      causes.set(id, normalized);
     }
     for (const u of Array.isArray(data.fileUpdates) ? data.fileUpdates : []) {
       if (u?.path !== file || !Array.isArray(u.edits)) continue;
@@ -96,16 +135,27 @@ export async function auditPages({ docs, evidence, model, ask, signal }) {
         patches.set(id, { file, oldString, newString });
       }
     }
-    if (!retry && [...valid].some(id => !patches.has(id))) {
+    const hasRetryBudget = requests < limitRequests && (Date.now() - startedAt) < (limitDurationMs - 2000);
+    if (!retry && hasRetryBudget && [...valid].some(id => !patches.has(id))) {
       await visit(file, text, '请给已定位的问题补充逐字替换 edits，无法确认则跳过。');
     }
   }
 
   // Keep the working set small even when a single document spans thousands of pages.
+  const pageWidth = () => Math.max(512, Math.min(32000, Math.floor((learned - estimateTextTokens(instructions) - 3 * notes - 100) / 1.5)));
+  const evidenceText = evidence.filter(Boolean).join('\n');
+  const digestEvidence = estimateTextTokens(evidenceText) > notes;
+  // Allow for page overlap and retries, while keeping a hard default ceiling.
+  const stride = Math.floor(pageWidth() * 0.75);
+  let expectedPages = digestEvidence ? Math.ceil(evidenceText.length / stride) : 0;
+  for (const raw of docs.values()) expectedPages += Math.ceil(raw.length / stride);
+  const defaultLimit = Math.min(256, Math.max(40, expectedPages * 2));
+  const limitRequests = Math.max(1, Number(maxRequests) || defaultLimit);
+
   async function scan(file, raw) {
     let start = 0;
     while (start < raw.length) {
-      const width = Math.max(512, Math.min(32000, Math.floor((learned - estimateTextTokens(instructions) - 3 * notes - 100) / 1.5)));
+      const width = pageWidth();
       let end = Math.min(start + width, raw.length);
       if (end < raw.length) {
         const newline = start + raw.slice(start, end).lastIndexOf('\n');
@@ -118,8 +168,7 @@ export async function auditPages({ docs, evidence, model, ask, signal }) {
       if (/[\uDC00-\uDFFF]/.test(raw[start])) start++;
     }
   }
-  const evidenceText = evidence.filter(Boolean).join('\n');
-  if (estimateTextTokens(evidenceText) > notes) await scan('', evidenceText);
+  if (digestEvidence) await scan('', evidenceText);
   else brief = evidenceText;
   for (const [file, raw] of docs) await scan(file, raw);
   const grouped = new Map();
@@ -130,8 +179,9 @@ export async function auditPages({ docs, evidence, model, ask, signal }) {
   }
   const fileUpdates = [...grouped].map(([path, edits]) => ({ path, mode: 'patch', edits }));
   return { route, diagnosis: {
-    summary: '已检查 ' + docs.size + ' 份文件，共 ' + pages + ' 页，定位 ' + causes.size + ' 条原文。'
+    summary: '已检查 ' + docs.size + ' 份文件（文档 ' + pages + ' 页'
+      + (evidencePages ? '，背景证据 ' + evidencePages + ' 页' : '') + '），定位 ' + causes.size + ' 条原文。'
       + (conflicts.size ? conflicts.size + ' 处修订冲突已跳过。' : ''),
-    rootCauses: [...causes.values()], fileUpdates, pagination: { pages, evidencePages, conflicts: conflicts.size },
+    rootCauses: [...causes.values()], fileUpdates, pagination: { pages, evidencePages, requests, maxRequests: limitRequests, conflicts: conflicts.size },
   } };
 }

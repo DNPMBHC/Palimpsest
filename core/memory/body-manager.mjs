@@ -610,6 +610,14 @@ export class MemoryBodyManager {
     const inst = this.instances.get(bodyId);
     const stateDirToClean = inst?.stateDir || path.join(this.stateDir, 'bodies-state', bodyId);
     if (inst) {
+      if (inst.sessionTranscripts) {
+        for (const st of inst.sessionTranscripts.values()) {
+          if (st.debounceTimer) {
+            clearTimeout(st.debounceTimer);
+            st.debounceTimer = null;
+          }
+        }
+      }
       inst.index?.close();
       this.instances.delete(bodyId);
     }

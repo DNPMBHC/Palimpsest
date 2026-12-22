@@ -40,20 +40,42 @@ async function replaceBatch(inst, changes, message) {
     await index.syncFromRepo(repo);
     repo.commitAll(message);
   } catch (err) {
-    for (const c of changes) repo.writeFile(c.path, c.before, { autoCommit: false });
-    await index.syncFromRepo(repo);
+    const rollbackErrors = [];
+    for (const c of changes) {
+      try {
+        repo.writeFile(c.path, c.before, { autoCommit: false });
+      } catch (rbErr) {
+        rollbackErrors.push(rbErr);
+      }
+    }
+    try {
+      await index.syncFromRepo(repo);
+    } catch (rbErr) {
+      rollbackErrors.push(rbErr);
+    }
+    if (rollbackErrors.length) err.rollbackError = rollbackErrors[0];
     throw err;
   }
 }
 
-export async function repairBatch(inst, reportsFile, updates) {
+export async function repairBatch(inst, reportsFile, updates, signal) {
   const id = crypto.randomUUID();
   const file = backupFile(reportsFile, id);
   const changes = updates.map(({ path, before, after }) => ({ path, before, after }));
   await inst.repo.withWriteLock(async () => {
+    if (signal?.aborted) throw new Error("诊断已取消");
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     fs.writeFileSync(file, JSON.stringify({ bodyId: inst.meta.id, changes }), { flag: 'wx', mode: 0o600 });
-    await replaceBatch(inst, changes, 'memory: repair verified persona rules');
+    try {
+      await replaceBatch(inst, changes, 'memory: repair verified persona rules');
+    } catch (err) {
+      try {
+        fs.rmSync(file, { force: true });
+      } catch {
+        // ignore cleanup failure
+      }
+      throw err;
+    }
   });
   return id;
 }

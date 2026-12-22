@@ -104,8 +104,20 @@ export async function applyOrganization(inst, plan, backup) {
       await index.syncFromRepo(repo);
       repo.commitAll('memory: organize reviewed documents');
     } catch (err) {
-      for (const c of plan.changes) repo.writeFile(c.path, c.before, { autoCommit: false });
-      await index.syncFromRepo(repo);
+      const rollbackErrors = [];
+      for (const c of plan.changes) {
+        try {
+          repo.writeFile(c.path, c.before, { autoCommit: false });
+        } catch (rbErr) {
+          rollbackErrors.push(rbErr);
+        }
+      }
+      try {
+        await index.syncFromRepo(repo);
+      } catch (rbErr) {
+        rollbackErrors.push(rbErr);
+      }
+      if (rollbackErrors.length) err.rollbackError = rollbackErrors[0];
       throw err;
     }
     return paths;

@@ -82,10 +82,11 @@ export async function ensureBodiesLoaded() {
   return refreshBodies();
 }
 
-export async function refreshSessionState(sessionId) {
+export async function refreshSessionState(sessionId, { signal } = {}) {
   const sid = String(sessionId || '__default__');
   const prev = sessionMap.get(sid);
-  const st = await palimpsestRpc('session:getState', { sessionId: sid });
+  const st = await palimpsestRpc('session:getState', { sessionId: sid }, { signal });
+  if (signal?.aborted) return st;
   sessionMap.set(sid, st);
   if (sessionStateChanged(prev, st)) {
     notify();
@@ -101,11 +102,13 @@ export function retainSessionSync(sessionId) {
   const sid = String(sessionId);
   let entry = sessionPollers.get(sid);
   if (!entry) {
+    const controller = new AbortController();
     entry = {
       refs: 0,
+      controller,
       timer: setInterval(() => {
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-        refreshSessionState(sid).catch(() => {});
+        refreshSessionState(sid, { signal: controller.signal }).catch(() => {});
       }, 4000),
     };
     sessionPollers.set(sid, entry);
@@ -117,6 +120,7 @@ export function retainSessionSync(sessionId) {
     cur.refs -= 1;
     if (cur.refs <= 0) {
       clearInterval(cur.timer);
+      cur.controller?.abort();
       sessionPollers.delete(sid);
     }
   };

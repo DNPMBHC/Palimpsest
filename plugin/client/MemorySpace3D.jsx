@@ -695,10 +695,20 @@ export default function MemorySpace3D({
         el.className = `plm-3d-label${node.tier === 'core' ? ' is-core' : node.tier === 'skill' ? ' is-skill' : ''}${node.kind === 'aggregate' ? ' is-aggregate' : ''}`;
         const code = SECTOR_CODES[node.group] ? SECTOR_CODES[node.group].replace('SEC-', '') : 'EX';
         const title = node.label || node.path || node.id;
-        const countBadge = node.kind === 'aggregate'
-          ? `<span class="plm-3d-label-count">${node.aggregateCount || 0}</span>`
-          : '';
-        el.innerHTML = `<span class="plm-3d-label-code">${code}</span><span class="plm-3d-label-title">${title}</span>${countBadge}`;
+        const codeEl = document.createElement('span');
+        codeEl.className = 'plm-3d-label-code';
+        codeEl.textContent = String(code ?? '');
+        const titleEl = document.createElement('span');
+        titleEl.className = 'plm-3d-label-title';
+        titleEl.textContent = String(title ?? '');
+        el.appendChild(codeEl);
+        el.appendChild(titleEl);
+        if (node.kind === 'aggregate') {
+          const countEl = document.createElement('span');
+          countEl.className = 'plm-3d-label-count';
+          countEl.textContent = String(node.aggregateCount || 0);
+          el.appendChild(countEl);
+        }
         el.addEventListener('click', (ev) => {
           ev.stopPropagation();
           onSelectNodeRef.current?.(node.id);
@@ -729,7 +739,12 @@ export default function MemorySpace3D({
       for (const sec of sectorAnchors) {
         const el = document.createElement('div');
         el.className = 'plm-sector-tag';
-        el.innerHTML = `<strong>${sec.code}</strong><span>${sec.name}</span>`;
+        const strongEl = document.createElement('strong');
+        strongEl.textContent = String(sec.code ?? '');
+        const nameEl = document.createElement('span');
+        nameEl.textContent = String(sec.name ?? '');
+        el.appendChild(strongEl);
+        el.appendChild(nameEl);
         sectorContainer.appendChild(el);
         sectorElems.push({ ...sec, el });
       }

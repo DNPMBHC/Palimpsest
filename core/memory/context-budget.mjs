@@ -14,7 +14,7 @@ export function getWorkBudget(model = null, requestedOutput = 8192, inputText = 
   const availableOutput = Math.floor(contextTokens - safetyTokens - inputTokens);
   return {
     contextTokens, safetyTokens, inputTokens,
-    outputTokens: Math.min(outputTokens, availableOutput),
+    outputTokens: Math.max(0, Math.min(outputTokens, availableOutput)),
     inputBudget: Math.max(0, contextTokens - safetyTokens - outputTokens),
   };
 }
