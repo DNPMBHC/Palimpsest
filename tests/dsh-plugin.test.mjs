@@ -1314,3 +1314,67 @@ test('DSH 0.3.x / 0.4.0-alpha.1 新契约回归: tools.include 隔离、isConcur
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('DSH Client 严格 Cordis inject 回归: 未声明在 inject 中的服务（modules / layout）不得裸读', () => {
+  const code = fs.readFileSync(path.join(ROOT, 'lib/client.js'), 'utf8');
+  let loaded = null;
+  const noop = () => {};
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(mod) {
+          loaded = mod;
+        },
+      },
+    },
+    document: {
+      head: { appendChild: noop },
+      querySelector: () => null,
+      createElement: () => ({ dataset: {}, textContent: '', remove: noop }),
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox, { filename: 'lib/client.js' });
+  assert.ok(loaded, 'lib/client.js 应调用 window.__ModuleLoader__.load');
+  const mod = loaded.factory((id) => {
+    if (id === 'react') return { createElement: noop, useState: () => [null, noop], useEffect: noop, useLayoutEffect: noop, useMemo: (f) => f(), useCallback: (f) => f, useRef: () => ({ current: null }), Fragment: 'F', forwardRef: (f) => f, memo: (f) => f, createContext: () => ({}) };
+    if (id === 'react/jsx-runtime') return { jsx: noop, jsxs: noop, Fragment: 'F' };
+    if (id === 'react-dom') return { createPortal: noop };
+    throw new Error(`unexpected require: ${id}`);
+  });
+  const allowed = new Set(mod.inject || []);
+  const registered = [];
+  const rawServices = {
+    slots: {
+      inject: (_name, fn) => fn(),
+      register: (meta) => { registered.push(meta.name); return noop; },
+    },
+    locale: { register: () => noop, bind: () => (k) => k },
+    modules: { subscribeModules: noop, activeRecords: () => [] },
+    layout: { selectPanel: noop },
+  };
+  const strictCtx = new Proxy(
+    {
+      effect: (fn) => fn() || noop,
+      inject: (deps, cb) => cb(rawServices),
+      get: (name) => rawServices[name],
+    },
+    {
+      get(target, prop) {
+        if (typeof prop === 'string' && prop in target) return target[prop];
+        if (typeof prop === 'string' && (prop === 'modules' || prop === 'layout' || (prop in rawServices && !allowed.has(prop)))) {
+          throw new Error(`cannot get property "${prop}" without inject`);
+        }
+        return allowed.has(prop) ? rawServices[prop] : undefined;
+      },
+    }
+  );
+  assert.doesNotThrow(() => mod.apply(strictCtx), '客户端插件不得裸读未 inject 的 ctx.modules 或 ctx.layout');
+  assert.ok(registered.includes('main'));
+  assert.ok(registered.includes('sidebar.panellist'));
+});

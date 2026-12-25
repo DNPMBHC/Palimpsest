@@ -55,6 +55,22 @@ function PalimpsestNavIcon({ size = 16 } = {}) {
 export const name = 'palimpsest-ui';
 export const inject = ['slots', 'locale'];
 
+function readOptionalService(ctx, serviceName) {
+  if (!ctx) return null;
+  if (typeof ctx.get === 'function') {
+    try {
+      return ctx.get(serviceName) || null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return ctx[serviceName] || null;
+  } catch {
+    return null;
+  }
+}
+
 export function apply(ctx) {
   // 1. 注册中英文词典
   let t = (key) => LOCALE_DICTIONARIES.zh[key] || key;
@@ -70,9 +86,10 @@ export function apply(ctx) {
   //    旧版 DSH（如 0.2.2-rc.1）或独立预览模式无该能力时自动兜底注入并在卸载时移除
   ctx.effect(() => {
     if (typeof document === 'undefined') return () => {};
+    const modulesService = readOptionalService(ctx, 'modules');
     const hostManagesStyles =
-      (typeof ctx.modules?.subscribeModules === 'function' &&
-        typeof ctx.modules?.activeRecords === 'function') ||
+      (typeof modulesService?.subscribeModules === 'function' &&
+        typeof modulesService?.activeRecords === 'function') ||
       Boolean(typeof document.querySelector === 'function' && document.querySelector('style[data-plugin="palimpsest"]'));
     if (hostManagesStyles) return () => {};
     const style = document.createElement('style');
@@ -89,7 +106,7 @@ export function apply(ctx) {
     const disposers = [];
 
     // 动态追踪 layout 服务，避免 ui-layout 晚于 palimpsest-ui 启动时永久丢失「记忆中心」直达入口
-    let layoutService = ctx.layout || null;
+    let layoutService = readOptionalService(ctx, 'layout');
     if (typeof ctx.inject === 'function') {
       try {
         const disposeLayout = ctx.inject(['layout'], (scope) => {
@@ -106,9 +123,9 @@ export function apply(ctx) {
       }
     }
     const openMemoryCenter =
-      typeof ctx.layout?.selectPanel === 'function' || typeof ctx.inject === 'function'
+      typeof layoutService?.selectPanel === 'function' || typeof ctx.inject === 'function'
         ? () => {
-            const svc = layoutService || ctx.layout;
+            const svc = layoutService || readOptionalService(ctx, 'layout');
             if (typeof svc?.selectPanel === 'function') svc.selectPanel(PANEL_ID);
           }
         : undefined;
