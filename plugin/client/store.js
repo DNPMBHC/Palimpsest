@@ -284,16 +284,17 @@ export function retainBadgeSync() {
   };
 }
 
-export async function refreshSessionState(sessionId, { force = false, maxAgeMs = 0 } = {}) {
+export async function refreshSessionState(sessionId, { force = false, maxAgeMs = 0, signal } = {}) {
   const sid = String(sessionId || '__default__');
   const prev = sessionMap.get(sid);
   if (!force && maxAgeMs > 0 && prev && Date.now() - (sessionFetchedAt.get(sid) || 0) < maxAgeMs) {
     return prev;
   }
-  if (!force && sessionInFlight.has(sid)) {
+  if (!force && !signal && sessionInFlight.has(sid)) {
     return sessionInFlight.get(sid);
   }
-  const task = palimpsestRpc('session:getState', { sessionId: sid }).then((st) => {
+  const task = palimpsestRpc('session:getState', { sessionId: sid }, { signal }).then((st) => {
+    if (signal?.aborted) return st;
     const latestPrev = sessionMap.get(sid);
     sessionMap.set(sid, st);
     sessionFetchedAt.set(sid, Date.now());
@@ -303,10 +304,12 @@ export async function refreshSessionState(sessionId, { force = false, maxAgeMs =
     }
     return st;
   });
-  sessionInFlight.set(sid, task);
-  task.finally(() => {
-    if (sessionInFlight.get(sid) === task) sessionInFlight.delete(sid);
-  }).catch(() => {});
+  if (!signal) {
+    sessionInFlight.set(sid, task);
+    task.finally(() => {
+      if (sessionInFlight.get(sid) === task) sessionInFlight.delete(sid);
+    }).catch(() => {});
+  }
   return task;
 }
 
@@ -318,11 +321,13 @@ export function retainSessionSync(sessionId) {
   const sid = String(sessionId);
   let entry = sessionPollers.get(sid);
   if (!entry) {
+    const controller = new AbortController();
     entry = {
       refs: 0,
+      controller,
       timer: setInterval(() => {
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-        refreshSessionState(sid, { force: true }).catch(() => {});
+        refreshSessionState(sid, { force: true, signal: controller.signal }).catch(() => {});
       }, 4000),
     };
     sessionPollers.set(sid, entry);
@@ -334,6 +339,7 @@ export function retainSessionSync(sessionId) {
     cur.refs -= 1;
     if (cur.refs <= 0) {
       clearInterval(cur.timer);
+      cur.controller?.abort();
       sessionPollers.delete(sid);
     }
   };

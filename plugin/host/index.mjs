@@ -195,6 +195,92 @@ export class PalimpsestRuntime {
     this.importJobs = new Map(); // jobId -> { id, status, stage, current, total, message, result, error, createdAt }
     this.importHistory = new ImportHistoryStore(this.manager.stateDir);
     this.importJobControllers = new Map(); // jobId -> AbortController
+    // 人设修复异步任务进度表与中止控制器（避免单次长耗时 POST 触发 Failed to fetch）
+    this.auditJobs = new Map(); // jobId -> { id, bodyId, status, stage, pages, evidencePages, requests, maxRequests, message, report, error, errorCode, createdAt, updatedAt }
+    this.auditJobControllers = new Map(); // jobId -> AbortController
+  }
+
+  _pruneAuditJobs() {
+    const now = Date.now();
+    for (const [id, j] of this.auditJobs.entries()) {
+      if (j.status !== 'running' && now - j.createdAt > 60 * 60 * 1000) {
+        this.auditJobs.delete(id);
+        this.auditJobControllers.delete(id);
+      }
+    }
+    if (this.auditJobs.size > 20) {
+      for (const [id, j] of this.auditJobs.entries()) {
+        if (this.auditJobs.size <= 20) break;
+        if (j?.status === 'running') continue;
+        this.auditJobs.delete(id);
+        this.auditJobControllers.delete(id);
+      }
+    }
+  }
+
+  _serializeAuditJob(job) {
+    if (!job) return null;
+    return {
+      jobId: job.id,
+      bodyId: job.bodyId,
+      status: job.status,
+      stage: job.stage,
+      pages: job.pages,
+      evidencePages: job.evidencePages,
+      requests: job.requests,
+      maxRequests: job.maxRequests,
+      message: job.message,
+      report: job.report,
+      error: job.error,
+      errorCode: job.errorCode,
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+    };
+  }
+
+  async _executePersonaAudit(bodyId, params = {}, { signal, onProgress } = {}) {
+    const inst = await this.resolveBody(bodyId);
+    const selected = new Set((params.dshSessionIds || []).slice(0, 3));
+    const key = turnKey;
+    const available = (await this.manager.listFeedback(inst.meta.id, { includeResolved: false }))
+      .filter((f) => hasEvidence(f.evidenceSnapshot) && (!selected.size || selected.has(key(f.evidenceSnapshot))));
+    const pendingFeedback = selected.size
+      ? available
+      : available.length
+        ? available.filter((f) => f.evidenceSnapshot.sessionId === available[0].evidenceSnapshot.sessionId)
+        : [];
+    const sampleConversations = [...selected]
+      .map((id) => inst.history.read({ id }))
+      .filter((r) => r && !pendingFeedback.some((f) => key(f.evidenceSnapshot) === key(r)))
+      .map((evidenceSnapshot) => ({ evidenceSnapshot, messages: evidenceSnapshot.turns }));
+    const applyMode = ['proposal', 'repair'].includes(params.applyMode) ? params.applyMode : 'auto';
+    const report = await runRootCausePersonaAudit({
+      hostServices: this.hostServices,
+      bodyInstance: inst,
+      userNote: String(params.userNote || '').trim(),
+      feedbackItems: pendingFeedback,
+      sampleConversations,
+      modelOverride: params.modelOverride || null,
+      reportsFile: this.manager._auditReportsFile(inst),
+      applyMode,
+      trigger: 'manual',
+      signal,
+      onProgress,
+    });
+    if (signal?.aborted) throw new Error('诊断已取消');
+    if (report.resolvedFeedbackCount && pendingFeedback.length > 0) {
+      await this.manager.resolveFeedback(
+        inst.meta.id,
+        pendingFeedback.map((f) => f.id)
+      );
+    }
+    if (applyMode !== 'proposal' && report.writtenFiles?.length > 0) {
+      this.manager.refreshAfterRepair(inst.meta.id, {
+        summary: `无记忆根因诊疗已更新 ${report.writtenFiles.join(', ')}`,
+        paths: report.writtenFiles,
+      });
+    }
+    return report;
   }
 
   _pruneImportJobs() {
@@ -686,6 +772,14 @@ export class PalimpsestRuntime {
       }
     }
     this.importJobControllers.clear();
+    for (const ctrl of this.auditJobControllers.values()) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    }
+    this.auditJobControllers.clear();
     for (const b of this.uploadBatches.values()) {
       this._disposeBatch(b);
     }
@@ -1775,12 +1869,12 @@ export class PalimpsestRuntime {
         const inst = await this.resolveBody(bodyId);
         const plan = inst.organization;
         if (!plan || plan.id !== params.id || !plan.changes.length) throw new Error('请重新生成整理预览');
-        inst.organization = null;
         const paths = await applyOrganization(inst, plan, changes => {
           const dir = path.join(this.manager.stateDir, 'organization-backups');
           fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
           fs.writeFileSync(path.join(dir, plan.id + '.json'), JSON.stringify({ bodyId, changes }), { flag: 'wx', mode: 0o600 });
         });
+        inst.organization = null;
         this.manager.broadcastDelta(inst.meta.id, { summary: '已整理主题记忆', paths });
         return { paths };
       }
@@ -1806,41 +1900,104 @@ export class PalimpsestRuntime {
         return { sessions: inst.history.list() };
       }
       case 'curator:runAudit': {
+        return this._executePersonaAudit(bodyId, params);
+      }
+
+      case 'curator:startAudit': {
+        this._pruneAuditJobs();
         const inst = await this.resolveBody(bodyId);
-        const selected = new Set((params.dshSessionIds || []).slice(0,3));
-        const key = turnKey;
-        const available = (await this.manager.listFeedback(inst.meta.id, { includeResolved: false }))
-          .filter(f => hasEvidence(f.evidenceSnapshot) && (!selected.size || selected.has(key(f.evidenceSnapshot))));
-        const pendingFeedback = selected.size ? available : available.filter(f =>
-          f.evidenceSnapshot.sessionId === available[0].evidenceSnapshot.sessionId);
-        const sampleConversations = [...selected].map(id => inst.history.read({id}))
-          .filter(r => r && !pendingFeedback.some(f => key(f.evidenceSnapshot) === key(r)))
-          .map(evidenceSnapshot => ({evidenceSnapshot, messages:evidenceSnapshot.turns}));
-        const applyMode = ['proposal','repair'].includes(params.applyMode) ? params.applyMode : 'auto';
-        const report = await runRootCausePersonaAudit({
-          hostServices: this.hostServices,
-          bodyInstance: inst,
-          userNote: String(params.userNote || '').trim(),
-          feedbackItems: pendingFeedback,
-          sampleConversations,
-          modelOverride: params.modelOverride || null,
-          reportsFile: this.manager._auditReportsFile(inst),
-          applyMode,
-          trigger: 'manual',
+        const jobId = `audit-job-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+        const controller = new AbortController();
+        const job = {
+          id: jobId,
+          bodyId: inst.meta.id,
+          status: 'running',
+          stage: 'preparing',
+          pages: 0,
+          evidencePages: 0,
+          requests: 0,
+          maxRequests: 40,
+          message: '正在收集待排查文档与反馈证据…',
+          report: null,
+          error: '',
+          errorCode: '',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+        this.auditJobs.set(jobId, job);
+        this.auditJobControllers.set(jobId, controller);
+
+        this._executePersonaAudit(inst.meta.id, params, {
+          signal: controller.signal,
+          onProgress: (p = {}) => {
+            if (job.status !== 'running') return;
+            job.stage = p.stage || job.stage;
+            if (Number.isFinite(p.pages)) job.pages = p.pages;
+            if (Number.isFinite(p.evidencePages)) job.evidencePages = p.evidencePages;
+            if (Number.isFinite(p.requests)) job.requests = p.requests;
+            if (Number.isFinite(p.maxRequests)) job.maxRequests = p.maxRequests;
+            if (p.stage === 'digesting_evidence') {
+              job.message = `正在摘要背景证据（第 ${job.evidencePages + 1} 页，请求 ${job.requests}/${job.maxRequests}）…`;
+            } else if (p.stage === 'scanning_doc') {
+              job.message = `正在逐页排查 ${p.currentFile || '记忆文档'}（已检查 ${job.pages} 页，请求 ${job.requests}/${job.maxRequests}）…`;
+            } else {
+              job.message = '正在执行无记忆根因诊断与修复…';
+            }
+            job.updatedAt = Date.now();
+          },
+        }).then((report) => {
+          if (job.status !== 'running') return;
+          job.status = 'completed';
+          job.stage = 'done';
+          job.report = report;
+          if (report?.pagination) {
+            job.pages = report.pagination.pages || job.pages;
+            job.evidencePages = report.pagination.evidencePages || job.evidencePages;
+            job.requests = report.pagination.requests || job.requests;
+          }
+          job.message = '人设诊断与修复已完成';
+          job.updatedAt = Date.now();
+        }).catch((err) => {
+          if (controller.signal.aborted || job.status === 'cancelled') {
+            job.status = 'cancelled';
+            job.stage = 'cancelled';
+            job.message = '已取消诊断任务';
+            job.error = '';
+          } else {
+            job.status = 'error';
+            job.stage = 'error';
+            job.error = err?.message || String(err);
+            job.errorCode = err?.code || '';
+            job.message = job.error;
+          }
+          job.updatedAt = Date.now();
+        }).finally(() => {
+          if (this.auditJobControllers.get(jobId) === controller) {
+            this.auditJobControllers.delete(jobId);
+          }
         });
-        if (report.resolvedFeedbackCount && pendingFeedback.length > 0) {
-          await this.manager.resolveFeedback(
-            inst.meta.id,
-            pendingFeedback.map((f) => f.id)
-          );
+
+        return { jobId, status: job.status, stage: job.stage };
+      }
+
+      case 'curator:auditJobStatus': {
+        const job = this.auditJobs.get(String(params.jobId || ''));
+        if (!job) throw new Error('未找到对应的诊断任务，可能已过期或服务已重启');
+        return this._serializeAuditJob(job);
+      }
+
+      case 'curator:cancelAudit': {
+        const jobId = String(params.jobId || '');
+        const job = this.auditJobs.get(jobId);
+        if (!job) return { ok: false, status: 'not_found' };
+        if (job.status === 'running') {
+          job.status = 'cancelled';
+          job.stage = 'cancelled';
+          job.message = '正在取消诊断任务…';
+          job.updatedAt = Date.now();
+          this.auditJobControllers.get(jobId)?.abort();
         }
-        if (applyMode !== 'proposal' && report.writtenFiles?.length > 0) {
-          this.manager.refreshAfterRepair(inst.meta.id, {
-            summary: `无记忆根因诊疗已更新 ${report.writtenFiles.join(', ')}`,
-            paths: report.writtenFiles,
-          });
-        }
-        return report;
+        return this._serializeAuditJob(job);
       }
 
       case 'curator:undoRepair': {
@@ -2672,8 +2829,16 @@ export function apply(ctx, config = {}) {
         fetch: async (request) => {
           try {
             await readyPromise;
-            const body = await request.json().catch(() => ({}));
-            const result = await runtime.handleRpc(body.method, body.params || {});
+            let body;
+            try {
+              body = await request.json();
+            } catch {
+              return new Response(JSON.stringify({ ok: false, error: '请求体不是有效的 JSON', code: 'INVALID_JSON' }), {
+                status: 400,
+                headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+              });
+            }
+            const result = await runtime.handleRpc(body?.method, body?.params || {});
             return new Response(JSON.stringify({ ok: true, result }), {
               status: 200,
               headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },

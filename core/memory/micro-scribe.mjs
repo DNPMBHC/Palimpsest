@@ -370,7 +370,7 @@ export async function runMicroScribe({
           }
         }
       } else if (upd.mode === 'update' && upd.old_snippet && existingRaw.includes(String(upd.old_snippet))) {
-        const replaced = existingRaw.replace(String(upd.old_snippet), content);
+        const replaced = existingRaw.replace(String(upd.old_snippet), () => content);
         bodyInstance.repo.writeFile(targetPath, replaced, { autoCommit: false });
         writtenPaths.add(targetPath);
         deltaSummaries.push(`再巩固总结：${targetPath}`);

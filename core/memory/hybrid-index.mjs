@@ -415,42 +415,12 @@ export class HybridMemoryIndex {
     const existingMap = new Map(existingRows.map((r) => [r.path, r.content_hash]));
     const currentSet = new Set(files.map((f) => f.path));
 
-    if (forceRebuild) {
-      this.db.exec('DELETE FROM memory_chunks; DELETE FROM memory_files; DELETE FROM memory_edges; DELETE FROM memory_anchor_edges;');
-      existingMap.clear();
-    }
-
     let removed = 0;
     let updated = 0;
     let skipped = 0;
 
-    // 删除已不存在文件的 chunks
-    const delFile = this.db.prepare('DELETE FROM memory_files WHERE path = ?');
-    const delChunks = this.db.prepare('DELETE FROM memory_chunks WHERE path = ?');
-    const delAnchorEdges = this.db.prepare('DELETE FROM memory_anchor_edges WHERE source_path = ?');
-    for (const oldPath of existingMap.keys()) {
-      if (!currentSet.has(oldPath)) {
-        delChunks.run(oldPath);
-        delAnchorEdges.run(oldPath);
-        delFile.run(oldPath);
-        removed += 1;
-      }
-    }
-
-    const upsertFile = this.db.prepare(
-      `INSERT INTO memory_files (path, content_hash, tier, updated_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(path) DO UPDATE SET content_hash=excluded.content_hash, tier=excluded.tier, updated_at=excluded.updated_at`
-    );
-    const insChunk = this.db.prepare(
-      `INSERT INTO memory_chunks (path, heading, anchor, salience, tone, sensitive, doc_description, line_start, line_end, content, content_hash, embedding, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    const insAnchorEdge = this.db.prepare(
-      `INSERT OR IGNORE INTO memory_anchor_edges (source_path, source_anchor, target_path, target_anchor)
-       VALUES (?, ?, ?, ?)`
-    );
-
+    // 先在事务外完成文件读取、分块与异步 embedder 计算，避免 SQLite 事务跨越 await
+    const pendingWrites = [];
     for (const f of files) {
       if (!forceRebuild && existingMap.get(f.path) === f.contentHash) {
         skipped += 1;
@@ -467,44 +437,88 @@ export class HybridMemoryIndex {
           vectors = null;
         }
       }
+      pendingWrites.push({ f, chunks, vectors });
+    }
+    const graph = repo.getGraphData();
 
-      delChunks.run(f.path);
-      delAnchorEdges.run(f.path);
-      for (let i = 0; i < chunks.length; i += 1) {
-        const c = chunks[i];
-        const blob = vectors && vectors[i] ? float32ToBuffer(vectors[i]) : null;
-        insChunk.run(
-          c.path,
-          c.heading,
-          c.anchor || '',
-          c.salience || 'low',
-          c.tone || '',
-          c.sensitive ? 1 : 0,
-          c.docDescription || '',
-          c.lineStart,
-          c.lineEnd,
-          c.content,
-          c.contentHash,
-          blob,
-          f.updatedAt
-        );
-        for (const link of extractAnchorLinks(c.content, f.path)) {
-          insAnchorEdge.run(f.path, c.anchor || '', link.targetPath, link.targetAnchor || '');
+    // 使用 SAVEPOINT 保证原子提交（兼容外层已有事务），异常时完整回滚避免索引半清空
+    const savepoint = 'palimpsest_sync_repo';
+    this.db.exec(`SAVEPOINT ${savepoint}`);
+    try {
+      if (forceRebuild) {
+        this.db.exec('DELETE FROM memory_chunks; DELETE FROM memory_files; DELETE FROM memory_edges; DELETE FROM memory_anchor_edges;');
+        existingMap.clear();
+      }
+
+      // 删除已不存在文件的 chunks
+      const delFile = this.db.prepare('DELETE FROM memory_files WHERE path = ?');
+      const delChunks = this.db.prepare('DELETE FROM memory_chunks WHERE path = ?');
+      const delAnchorEdges = this.db.prepare('DELETE FROM memory_anchor_edges WHERE source_path = ?');
+      for (const oldPath of existingMap.keys()) {
+        if (!currentSet.has(oldPath)) {
+          delChunks.run(oldPath);
+          delAnchorEdges.run(oldPath);
+          delFile.run(oldPath);
+          removed += 1;
         }
       }
-      upsertFile.run(f.path, f.contentHash, f.tier, f.updatedAt);
-      updated += 1;
-    }
 
-    // 重建图谱边表（毫秒级，始终与最新链接保持一致）
-    const graph = repo.getGraphData();
-    this.db.exec('DELETE FROM memory_edges;');
-    const insEdge = this.db.prepare(
-      'INSERT OR REPLACE INTO memory_edges (source, target, kind, weight) VALUES (?, ?, ?, ?)'
-    );
-    for (const e of graph.edges) {
-      const w = e.kind === 'link' ? 1.0 : 0.45;
-      insEdge.run(e.source, e.target, e.kind, w);
+      const upsertFile = this.db.prepare(
+        `INSERT INTO memory_files (path, content_hash, tier, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(path) DO UPDATE SET content_hash=excluded.content_hash, tier=excluded.tier, updated_at=excluded.updated_at`
+      );
+      const insChunk = this.db.prepare(
+        `INSERT INTO memory_chunks (path, heading, anchor, salience, tone, sensitive, doc_description, line_start, line_end, content, content_hash, embedding, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const insAnchorEdge = this.db.prepare(
+        `INSERT OR IGNORE INTO memory_anchor_edges (source_path, source_anchor, target_path, target_anchor)
+         VALUES (?, ?, ?, ?)`
+      );
+
+      for (const { f, chunks, vectors } of pendingWrites) {
+        delChunks.run(f.path);
+        delAnchorEdges.run(f.path);
+        for (let i = 0; i < chunks.length; i += 1) {
+          const c = chunks[i];
+          const blob = vectors && vectors[i] ? float32ToBuffer(vectors[i]) : null;
+          insChunk.run(
+            c.path,
+            c.heading,
+            c.anchor || '',
+            c.salience || 'low',
+            c.tone || '',
+            c.sensitive ? 1 : 0,
+            c.docDescription || '',
+            c.lineStart,
+            c.lineEnd,
+            c.content,
+            c.contentHash,
+            blob,
+            f.updatedAt
+          );
+          for (const link of extractAnchorLinks(c.content, f.path)) {
+            insAnchorEdge.run(f.path, c.anchor || '', link.targetPath, link.targetAnchor || '');
+          }
+        }
+        upsertFile.run(f.path, f.contentHash, f.tier, f.updatedAt);
+        updated += 1;
+      }
+
+      // 重建图谱边表（毫秒级，始终与最新链接保持一致）
+      this.db.exec('DELETE FROM memory_edges;');
+      const insEdge = this.db.prepare(
+        'INSERT OR REPLACE INTO memory_edges (source, target, kind, weight) VALUES (?, ?, ?, ?)'
+      );
+      for (const e of graph.edges) {
+        const w = e.kind === 'link' ? 1.0 : 0.45;
+        insEdge.run(e.source, e.target, e.kind, w);
+      }
+      this.db.exec(`RELEASE ${savepoint}`);
+    } catch (err) {
+      this.db.exec(`ROLLBACK TO ${savepoint}; RELEASE ${savepoint}`);
+      throw err;
     }
 
     if (updated > 0 || removed > 0 || forceRebuild) {

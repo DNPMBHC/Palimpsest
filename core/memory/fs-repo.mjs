@@ -644,11 +644,11 @@ export class MemFsRepo {
     fs.writeFileSync(fullPath, String(content ?? ''), 'utf8');
     let commitHash = null;
     if (autoCommit && this.isGitRepo(baseDir)) {
-      this.runGit(['add', norm], { cwd: baseDir });
+      this.runGit(['add', '--', norm], { cwd: baseDir });
       const status = this.runGit(['status', '--porcelain', '--', norm], { cwd: baseDir, allowFailure: true }).trim();
       if (status) {
         const msg = commitMessage || `memory: update ${norm}`;
-        this.runGit(['commit', '-m', msg], { cwd: baseDir });
+        this.runGit(['commit', '-m', msg, '--only', '--', norm], { cwd: baseDir });
         commitHash = this.runGit(['rev-parse', '--short', 'HEAD'], { cwd: baseDir, allowFailure: true }).trim();
       }
     }
@@ -663,7 +663,7 @@ export class MemFsRepo {
     if (!raw.includes(oldString)) {
       throw new Error(`在 ${norm} 中未找到匹配的目标片段`);
     }
-    const updated = replaceAll ? raw.split(oldString).join(newString) : raw.replace(oldString, newString);
+    const updated = replaceAll ? raw.split(oldString).join(newString) : raw.replace(oldString, () => newString);
     return this.writeFile(norm, updated, {
       commitMessage: commitMessage || `memory: edit ${norm}`,
       autoCommit,
@@ -677,10 +677,10 @@ export class MemFsRepo {
     fs.unlinkSync(fullPath);
     let commitHash = null;
     if (autoCommit && this.isGitRepo(baseDir)) {
-      this.runGit(['add', '-A', norm], { cwd: baseDir });
-      const status = this.runGit(['status', '--porcelain'], { cwd: baseDir, allowFailure: true }).trim();
+      this.runGit(['add', '-A', '--', norm], { cwd: baseDir });
+      const status = this.runGit(['status', '--porcelain', '--', norm], { cwd: baseDir, allowFailure: true }).trim();
       if (status) {
-        this.runGit(['commit', '-m', commitMessage || `memory: delete ${norm}`], { cwd: baseDir });
+        this.runGit(['commit', '-m', commitMessage || `memory: delete ${norm}`, '--only', '--', norm], { cwd: baseDir });
         commitHash = this.runGit(['rev-parse', '--short', 'HEAD'], { cwd: baseDir, allowFailure: true }).trim();
       }
     }

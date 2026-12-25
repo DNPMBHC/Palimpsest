@@ -47,6 +47,7 @@ test('小窗口完整修复超长单行、跨文件和尾部，合并超过十�
   const bodyInstance = { repo, meta: { id: 'demo', name: 'demo' }, index: { syncFromRepo: async () => {} } };
   const opts = { feedbackItems: [{evidenceSnapshot:{recalled:[{path:'persona.md',snippet:raw},{path:'style.md',snippet:'规则第99号必须反驳'}]}}], bodyInstance, hostServices, reportsFile: path.join(dir, 'reports.json'), applyMode: 'repair', userNote: '讨论'.repeat(5000) };
   const report = await runRootCausePersonaAudit(opts);
+  assert.ok(report.pagination.maxRequests > 40 && report.pagination.maxRequests <= 256);
   assert.ok(calls > 10 && report.pagination.pages > 10 && report.pagination.evidencePages > 1);
   assert.equal(report.status, 'applied');
   assert.equal(repo.readFile('persona.md').raw, raw.replaceAll('必须反驳', '按需讨论'));
@@ -62,6 +63,17 @@ test('小窗口完整修复超长单行、跨文件和尾部，合并超过十�
   await assert.rejects(runRootCausePersonaAudit(opts), /模拟中断/);
   assert.equal(repo.readFile('persona.md').raw, raw);
   hostServices.llm.stream = original;
+  const lock = repo.withWriteLock;
+  for (const applyMode of ['repair', 'auto']) {
+    const controller = new AbortController();
+    repo.withWriteLock = async callback => {
+      controller.abort();
+      return callback();
+    };
+    await assert.rejects(runRootCausePersonaAudit({ ...opts, applyMode, signal: controller.signal }), /诊断已取消/);
+    assert.equal(repo.readFile('persona.md').raw, raw);
+  }
+  repo.withWriteLock = lock;
   const resumed = await runRootCausePersonaAudit(opts);
   assert.ok(resumed.pagination.reused > 10);
   assert.equal(bodyInstance.auditPageCache, undefined);
@@ -123,4 +135,43 @@ test('只发送本轮片段，拒绝补读、同文件未召回段落与新建�
   assert.equal(calls,1);
   assert.deepEqual(report.rootCauses,[]);
   assert.deepEqual(report.proposedUpdates,[]);
+});
+
+test('auditPages 达到 maxRequests 上限时触发熔断并抛出 AUDIT_MAX_REQUESTS', async () => {
+  let calls = 0;
+  const text = '规则A必须反驳\n' + '甲'.repeat(2000) + '\n规则B必须反驳\n' + '乙'.repeat(2000);
+  await assert.rejects(
+    auditPages({
+      docs: new Map([['persona.md', text]]),
+      evidence: [],
+      model: { contextWindow: 4096 },
+      maxRequests: 1,
+      ask: async ({ userPrompt }) => {
+        calls++;
+        throw Object.assign(new Error('context'), { code: 'WORK_MODEL_CONTEXT' });
+      },
+    }),
+    (err) => err.code === 'AUDIT_MAX_REQUESTS'
+  );
+  assert.equal(calls, 1);
+});
+
+test('auditPages 收到 abort signal 时停止继续请求模型', async () => {
+  const ac = new AbortController();
+  let calls = 0;
+  await assert.rejects(
+    auditPages({
+      docs: new Map([['persona.md', '第一段规则'], ['style.md', '第二段规则']]),
+      evidence: [],
+      model: { contextWindow: 32768 },
+      signal: ac.signal,
+      ask: async () => {
+        calls++;
+        ac.abort();
+        return { diagnosis: { summary: 'ok', rootCauses: [], fileUpdates: [] } };
+      },
+    }),
+    /诊断已取消/
+  );
+  assert.equal(calls, 1);
 });
