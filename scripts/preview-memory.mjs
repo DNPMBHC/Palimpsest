@@ -7,8 +7,11 @@
  *   PALIMPSEST_MEMORY_DIR=... npm run preview
  */
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import esbuild from 'esbuild';
@@ -188,6 +191,26 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/plugin-client.js') {
     res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(fs.readFileSync(path.join(ROOT, 'lib/client.js'), 'utf8'));
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/palimpsest/backup/upload') {
+    let tmpFile = '';
+    try {
+      const rawName = req.headers['x-palimpsest-filename'] || url.searchParams.get('filename') || 'backup.palimpsest.zip';
+      let filename = 'backup.palimpsest.zip';
+      try { filename = decodeURIComponent(String(rawName)); } catch { filename = String(rawName); }
+      if (!/\.zip$/i.test(filename)) throw new Error('仅支持 .palimpsest.zip / .zip 格式的智能体备份包');
+      tmpFile = path.join(os.tmpdir(), `palimpsest-backup-${crypto.randomUUID()}.zip`);
+      await pipeline(req, fs.createWriteStream(tmpFile));
+      const result = await runtime.registerBackupFile(tmpFile, { filename, isTempFile: true });
+      tmpFile = '';
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: true, result }));
+    } catch (err) {
+      if (tmpFile) { try { fs.rmSync(tmpFile, { force: true }); } catch { /* ignore */ } }
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: err?.message || String(err) }));
+    }
     return;
   }
   if (req.method === 'POST' && url.pathname === '/api/palimpsest/rpc') {

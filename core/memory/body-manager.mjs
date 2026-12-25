@@ -210,19 +210,34 @@ export class MemoryBodyManager {
   _loadOrMigrateRegistry(options = {}) {
     const existing = readJsonSafe(this.registryPath, null);
     if (existing && Array.isArray(existing.bodies)) {
-      return {
+      let migrated = false;
+      const seenUids = new Set();
+      const bodies = existing.bodies.map((b) => {
+        const rawUid = typeof b?.agentUid === 'string' ? b.agentUid.trim() : '';
+        if (rawUid && !seenUids.has(rawUid)) {
+          seenUids.add(rawUid);
+          return b;
+        }
+        migrated = true;
+        const nextUid = crypto.randomUUID();
+        seenUids.add(nextUid);
+        return { ...b, agentUid: nextUid };
+      });
+      const reg = {
         defaultMode: existing.defaultMode || 'body',
-        defaultBodyId: existing.bodies.some((b) => b.id === existing.defaultBodyId)
+        defaultBodyId: bodies.some((b) => b.id === existing.defaultBodyId)
           ? existing.defaultBodyId
-          : existing.bodies[0]?.id || null,
+          : bodies[0]?.id || null,
         defaultMergePolicy: existing.defaultMergePolicy || 'auto',
         autoPrefetch: existing.autoPrefetch !== false,
         prefetchTopK: Number(existing.prefetchTopK ?? 48),
         prefetchTokenBudget: Number(existing.prefetchTokenBudget ?? 24000),
         autoDreamStepInterval: Number(existing.autoDreamStepInterval ?? 12),
         personaAuditThreshold: Number(existing.personaAuditThreshold ?? 3),
-        bodies: existing.bodies,
+        bodies,
       };
+      if (migrated) writeJsonAtomic(this.registryPath, reg);
+      return reg;
     }
 
     // 兼容迁移旧版 plugin-settings.json
@@ -244,6 +259,7 @@ export class MemoryBodyManager {
       bodies: [
         {
           id: 'default',
+          agentUid: crypto.randomUUID(),
           name: info.name,
           tagline: info.tagline,
           color: BODY_COLORS[0],
@@ -255,6 +271,48 @@ export class MemoryBodyManager {
     };
     writeJsonAtomic(this.registryPath, reg);
     return reg;
+  }
+
+  getBodyStateDir(bodyId) {
+    return bodyId === 'default' && fs.existsSync(path.join(this.stateDir, 'memory-index.sqlite'))
+      ? this.stateDir
+      : path.join(this.stateDir, 'bodies-state', bodyId);
+  }
+
+  closeBodyInstance(bodyId) {
+    const inst = this.instances.get(bodyId);
+    if (!inst) return;
+    if (inst.sessionTranscripts) {
+      for (const st of inst.sessionTranscripts.values()) {
+        if (st.debounceTimer) {
+          clearTimeout(st.debounceTimer);
+          st.debounceTimer = null;
+        }
+      }
+    }
+    inst.history?.close();
+    inst.index?.close();
+    this.instances.delete(bodyId);
+  }
+
+  async reloadBodyInstance(bodyId) {
+    this.closeBodyInstance(bodyId);
+    this.lastActivityByBody.delete(bodyId);
+    this.lastScribeByBody.delete(bodyId);
+    for (const [sid, prefix] of this.frozenPrefixBySession.entries()) {
+      if (prefix.bodyId === bodyId) this.frozenPrefixBySession.delete(sid);
+    }
+    for (const [sid, rec] of this.lastRecallBySession.entries()) {
+      if (rec.bodyId === bodyId) {
+        this.lastRecallBySession.delete(sid);
+        this.recallCooldownBySession.delete(sid);
+      }
+    }
+    return this.getBodyInstance(bodyId);
+  }
+
+  reloadSessionsFromDisk() {
+    this.sessionBindings = new Map(Object.entries(readJsonSafe(this.sessionsPath, {})));
   }
 
   _saveRegistry() {
@@ -307,10 +365,7 @@ export class MemoryBodyManager {
       return this.instances.get(meta.id);
     }
 
-    const bodyStateDir =
-      meta.id === 'default' && fs.existsSync(path.join(this.stateDir, 'memory-index.sqlite'))
-        ? this.stateDir
-        : path.join(this.stateDir, 'bodies-state', meta.id);
+    const bodyStateDir = this.getBodyStateDir(meta.id);
     fs.mkdirSync(bodyStateDir, { recursive: true });
 
     const repo = new MemFsRepo({
@@ -506,25 +561,27 @@ export class MemoryBodyManager {
     });
   }
 
-  async createBody({ name, tagline = '', personaPrompt = '', color = '' } = {}) {
+  async createBody({ name, tagline = '', personaPrompt = '', color = '', agentUid = '', preferredId = '', createdAt = '' } = {}) {
     const cleanName = String(name || '').trim();
     if (!cleanName) throw new Error('记忆体名称不能为空');
 
-    let id = slugifyId(cleanName);
+    const baseId = slugifyId(preferredId || cleanName);
+    let id = baseId;
     while (this.config.bodies.some((b) => b.id === id)) {
-      id = `${slugifyId(cleanName)}-${crypto.randomBytes(2).toString('hex')}`;
+      id = `${baseId}-${crypto.randomBytes(2).toString('hex')}`;
     }
 
     const memoryDir = path.join(this.stateDir, 'bodies', id, 'memory');
     const chosenColor = color || BODY_COLORS[this.config.bodies.length % BODY_COLORS.length];
     const meta = {
       id,
+      agentUid: String(agentUid || '').trim() || crypto.randomUUID(),
       name: cleanName,
       tagline: String(tagline || '').trim(),
       color: chosenColor,
       memoryDir,
       mounted: false,
-      createdAt: new Date().toISOString(),
+      createdAt: String(createdAt || '').trim() || new Date().toISOString(),
     };
 
     this.config.bodies.push(meta);
@@ -578,6 +635,7 @@ export class MemoryBodyManager {
 
     const meta = {
       id,
+      agentUid: crypto.randomUUID(),
       name: finalName,
       tagline: String(tagline || '').trim() || guessed.tagline,
       color: BODY_COLORS[this.config.bodies.length % BODY_COLORS.length],
@@ -1230,6 +1288,7 @@ export class MemoryBodyManager {
       return {
         empty: true,
         bodyId: null,
+        agentUid: '',
         agentName: '',
         tagline: '',
         color: '#2563eb',
@@ -1259,6 +1318,7 @@ export class MemoryBodyManager {
     const coreFiles = files.filter((f) => f.tier === 'core' && f.isMarkdown);
     return {
       bodyId: inst.meta.id,
+      agentUid: inst.meta.agentUid || '',
       agentName: inst.meta.name,
       tagline: inst.meta.tagline,
       color: inst.meta.color,

@@ -1,6 +1,6 @@
 {
   "name": "palimpsest",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Palimpsest（重卷 / 叠书）— DeepSeek Harness 四层混合长程记忆插件（MemFS v2 Git + SQLite FTS5/HippoRAG 2 + 双时态事实 + 本地 Worktree 梦境引擎）",
   "license": "GPL-3.0-only",
   "type": "module",

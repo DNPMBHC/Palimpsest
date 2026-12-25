@@ -102,3 +102,33 @@ export async function palimpsestUpload(file, { bodyId = '', signal } = {}) {
   }
   return json.result;
 }
+
+export async function palimpsestUploadBackup(file, { signal } = {}) {
+  const headers = {
+    'Content-Type': 'application/octet-stream',
+    'X-Palimpsest-Filename': encodeURIComponent(file.name || 'backup.palimpsest.zip'),
+  };
+  let res;
+  try {
+    res = await fetch(resolvePalimpsestEndpoint('/api/palimpsest/backup/upload'), {
+      method: 'POST',
+      headers,
+      credentials: 'same-origin',
+      body: file,
+      signal,
+    });
+  } catch (err) {
+    throw wrapNetworkError(err, '上传备份包失败：');
+  }
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    throw new Error(`上传备份包失败（HTTP ${res.status}，服务返回了非 JSON 响应）`);
+  }
+  if (!res.ok || !json?.ok) {
+    throw new Error(json?.error || `上传备份包失败（HTTP ${res.status}）`);
+  }
+  return json.result;
+}

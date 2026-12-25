@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const IGNORE_DIRS = new Set(['node_modules', '.git', 'app/dist', 'release', 'data', '.palimpsest']);
+const IGNORE_DIRS = new Set(['node_modules', '.git', 'app/dist', 'release', 'data', '.palimpsest', '.preview-state']);
 
 const FORBIDDEN_PATTERNS = [
   { name: 'OpenAI/DeepSeek API Key', regex: /\bsk-[A-Za-z0-9]{20,}\b/g },

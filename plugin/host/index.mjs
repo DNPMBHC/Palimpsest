@@ -29,6 +29,13 @@ import { initializeImportJob, updateImportJobProgress, findResumableImportJob, g
 import { rollbackImportPublication } from '../../core/memory/import-publisher.mjs';
 import { MemoryBodyManager, searchSessionMemory } from '../../core/memory/body-manager.mjs';
 import {
+  analyzeAgentConflict,
+  estimateExportSizes,
+  exportAgentsBackup,
+  importAgentsBackup,
+  inspectBackupArchive,
+} from '../../core/memory/agent-backup.mjs';
+import {
   getDshArchivedSessionIds,
   listDshHostSessions,
   listDshWorkspaces,
@@ -191,6 +198,8 @@ export class PalimpsestRuntime {
     });
     // 临时存放用户上传解析出来的压缩包/文件批次（供向导第 2 步筛选勾选，不落盘污染）
     this.uploadBatches = new Map(); // batchId -> { filename, createdAt, archive, tempFile }
+    // 临时存放待导入的智能体备份包批次
+    this.backupBatches = new Map(); // batchId -> { filename, filePath, tempFile, createdAt }
     // 异步提取/整理任务进度表与中止控制器
     this.importJobs = new Map(); // jobId -> { id, status, stage, current, total, message, result, error, createdAt }
     this.importHistory = new ImportHistoryStore(this.manager.stateDir);
@@ -757,6 +766,56 @@ export class PalimpsestRuntime {
     };
   }
 
+  _disposeBackupBatch(batch) {
+    if (!batch) return;
+    if (batch.tempFile) {
+      try {
+        fs.rmSync(batch.tempFile, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  _pruneBackupBatches() {
+    const now = Date.now();
+    for (const [id, b] of this.backupBatches.entries()) {
+      if (now - b.createdAt > 2 * 60 * 60 * 1000) {
+        this._disposeBackupBatch(b);
+        this.backupBatches.delete(id);
+      }
+    }
+    while (this.backupBatches.size > 6) {
+      const oldest = this.backupBatches.keys().next().value;
+      const b = this.backupBatches.get(oldest);
+      this._disposeBackupBatch(b);
+      this.backupBatches.delete(oldest);
+    }
+  }
+
+  async registerBackupFile(filePath, { filename = '', isTempFile = false } = {}) {
+    this._pruneBackupBatches();
+    const abs = path.resolve(filePath);
+    const displayName = String(filename || path.basename(abs));
+    let preview;
+    try {
+      preview = inspectBackupArchive(abs, { runtime: this });
+    } catch (err) {
+      if (isTempFile) {
+        try { fs.rmSync(abs, { force: true }); } catch { /* ignore */ }
+      }
+      throw err;
+    }
+    const batchId = `bk-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+    this.backupBatches.set(batchId, {
+      filename: displayName,
+      filePath: abs,
+      tempFile: isTempFile ? abs : null,
+      createdAt: Date.now(),
+    });
+    return { batchId, filename: displayName, ...preview };
+  }
+
   async init() {
     await this.manager.init();
     return this.manager.getBodySummary(this.manager.config.defaultBodyId);
@@ -784,6 +843,10 @@ export class PalimpsestRuntime {
       this._disposeBatch(b);
     }
     this.uploadBatches.clear();
+    for (const b of this.backupBatches.values()) {
+      this._disposeBackupBatch(b);
+    }
+    this.backupBatches.clear();
     this.manager.close();
   }
 
@@ -843,6 +906,78 @@ export class PalimpsestRuntime {
         return this.manager.updateBody(params.bodyId || bodyId, params || {});
       case 'bodies:delete':
         return this.manager.deleteBody(params.bodyId, { deleteFiles: Boolean(params.deleteFiles) });
+
+      // --- 智能体完整备份与恢复（排除已归档会话、保留 agentUid、冲突差异合并/覆盖） ---
+      case 'backup:estimate': {
+        const est = await estimateExportSizes({
+          runtime: this,
+          bodyIds: Array.isArray(params.bodyIds) ? params.bodyIds : [],
+        });
+        const { mode: directoryPickerMode } = resolveDirectoryPickerMode(this.hostServices);
+        return {
+          ...est,
+          defaultExportDir: path.join(os.homedir(), 'Palimpsest-Backups'),
+          canPickDirectory: directoryPickerMode !== 'none',
+          directoryPickerMode,
+        };
+      }
+      case 'backup:export':
+        return exportAgentsBackup({
+          runtime: this,
+          bodyIds: Array.isArray(params.bodyIds) ? params.bodyIds : [],
+          selection: params.selection || {},
+          outputDir: params.outputDir || path.join(os.homedir(), 'Palimpsest-Backups'),
+          filename: params.filename || '',
+        });
+      case 'backup:inspectLocal': {
+        const rawPath = String(params.filePath || '').trim();
+        if (!rawPath) throw new Error('请输入备份文件路径');
+        const expanded = rawPath === '~' ? os.homedir() : rawPath.startsWith('~/') ? path.join(os.homedir(), rawPath.slice(2)) : path.resolve(rawPath);
+        if (!fs.existsSync(expanded) || !fs.statSync(expanded).isFile()) {
+          throw new Error(`未找到备份文件：${expanded}`);
+        }
+        if (!/\.zip$/i.test(expanded)) {
+          throw new Error('请选择 .palimpsest.zip 或 .zip 格式的备份文件');
+        }
+        return this.registerBackupFile(expanded, { filename: path.basename(expanded), isTempFile: false });
+      }
+      case 'backup:analyzeConflict': {
+        const batch = this.backupBatches.get(String(params.batchId || ''));
+        if (!batch) throw new Error('备份包预览已过期，请重新选择备份文件');
+        return analyzeAgentConflict({
+          runtime: this,
+          zipPath: batch.filePath,
+          agentUid: String(params.agentUid || ''),
+          localBodyId: String(params.localBodyId || ''),
+        });
+      }
+      case 'backup:import': {
+        const batchId = String(params.batchId || '');
+        const batch = this.backupBatches.get(batchId);
+        if (!batch) throw new Error('备份包预览已过期，请重新选择备份文件');
+        const res = await importAgentsBackup({
+          runtime: this,
+          zipPath: batch.filePath,
+          decisions: params.decisions || {},
+          workspaceId: String(params.workspaceId || ''),
+          workspaceCwd: String(params.workspaceCwd || ''),
+        });
+        this.importHistory = new ImportHistoryStore(this.manager.stateDir);
+        if (params.keepBatch !== true) {
+          this._disposeBackupBatch(batch);
+          this.backupBatches.delete(batchId);
+        }
+        return res;
+      }
+      case 'backup:disposeBatch': {
+        const batchId = String(params.batchId || '');
+        const batch = this.backupBatches.get(batchId);
+        if (batch) {
+          this._disposeBackupBatch(batch);
+          this.backupBatches.delete(batchId);
+        }
+        return { disposed: Boolean(batch) };
+      }
 
       // --- 会话模式绑定（无记忆工作模式 <-> 指定记忆体） ---
       case 'session:getState':
@@ -2916,10 +3051,63 @@ export function apply(ctx, config = {}) {
         },
       });
 
+      const MAX_BACKUP_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB
+      const disposeBackupUpload = scope.connection.fetch.register({
+        path: '/api/palimpsest/backup/upload',
+        methods: ['POST'],
+        requestBody: 'streaming',
+        fetch: async (request) => {
+          let tmpFile = '';
+          try {
+            await readyPromise;
+            const url = new URL(request.url, 'http://localhost');
+            const rawName = request.headers.get('x-palimpsest-filename') || url.searchParams.get('filename') || 'backup.palimpsest.zip';
+            let filename = 'backup.palimpsest.zip';
+            try {
+              filename = decodeURIComponent(rawName);
+            } catch {
+              filename = rawName;
+            }
+            if (!/\.zip$/i.test(filename)) {
+              throw new Error('仅支持 .palimpsest.zip / .zip 格式的智能体备份包');
+            }
+            if (!request.body) throw new Error('缺少上传文件流');
+
+            tmpFile = path.join(os.tmpdir(), `palimpsest-backup-${crypto.randomUUID()}.zip`);
+            let writtenBytes = 0;
+            const ws = fs.createWriteStream(tmpFile);
+            const nodeReadable = Readable.fromWeb(request.body);
+            nodeReadable.on('data', (chunk) => {
+              writtenBytes += chunk.length;
+              if (writtenBytes > MAX_BACKUP_UPLOAD_BYTES) {
+                nodeReadable.destroy(new Error('备份包超过 4GB 上限'));
+              }
+            });
+            await pipeline(nodeReadable, ws);
+
+            const result = await runtime.registerBackupFile(tmpFile, { filename, isTempFile: true });
+            tmpFile = '';
+            return new Response(JSON.stringify({ ok: true, result }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+            });
+          } catch (err) {
+            if (tmpFile) {
+              try { fs.rmSync(tmpFile, { force: true }); } catch { /* ignore */ }
+            }
+            return new Response(JSON.stringify({ ok: false, error: err?.message || String(err), code: err?.code || '' }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+            });
+          }
+        },
+      });
+
       return () => {
         disposeRpc?.();
         disposeUpload?.();
+        disposeBackupUpload?.();
       };
-    }, 'palimpsest: /api/palimpsest/rpc & /api/palimpsest/upload');
+    }, 'palimpsest: /api/palimpsest/rpc, /api/palimpsest/upload & /api/palimpsest/backup/upload');
   });
 }

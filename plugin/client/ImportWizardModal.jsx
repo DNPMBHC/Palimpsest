@@ -11,7 +11,7 @@ import { getActiveCenterBodyId, getBodiesSnapshot, refreshBadgeSummary, refreshB
 /**
  * 远程 Web / Linux 无桌面环境内置目录浏览器（基于 DSH 0.2.3+ directoryPicker browse 原语）
  */
-function DirectoryBrowserModal({
+export function DirectoryBrowserModal({
   title = '选择文件夹',
   initialPath = '',
   darkMode = false,

@@ -66,6 +66,7 @@ body[data-ds-dark-theme] .plm-dsh-popover,
 .plm-root[data-plm-theme="dark"],
 .plm-modal-backdrop[data-plm-theme="dark"],
 .plm-dsh-popover[data-plm-theme="dark"] {
+  color-scheme: dark;
   --plm-bg: var(--dsw-alias-bg-base, #141518);
   --plm-surface: var(--dsw-alias-bg-subtle, #1b1c20);
   --plm-canvas: #111216;

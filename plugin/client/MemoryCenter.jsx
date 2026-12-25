@@ -3,6 +3,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { DshPortal, useDshDarkMode, useDshMobile } from './dsh-compat.jsx';
 import { palimpsestRpc } from './rpc.js';
 import ImportWizardModal from './ImportWizardModal.jsx';
+import BackupPanel from './BackupPanel.jsx';
 import { GROUP_ORDER, computeGraphLayout } from './graph-layout.mjs';
 import { wheelZoomFactor } from './scene-interaction.mjs';
 import { buildGraphHierarchy, createGraphSceneView } from './graph-hierarchy.mjs';
@@ -15,6 +16,8 @@ import {
 } from './store.js';
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const EMPTY_COMMITS = [];
+const EMPTY_HISTORY = { bodyId: '', commits: EMPTY_COMMITS, heatmap: { cells: [] } };
 
 let cachedRadialLensMapUrl = null;
 function getRadialLensMapUrl() {
@@ -1610,7 +1613,7 @@ function HistoryPanel({
   onDeleteFeedback,
   onOpenAuditModal,
 }) {
-  const commits = history?.commits || [];
+  const commits = history?.commits || EMPTY_COMMITS;
   const pendingDreams = useMemo(() => dreams.filter((d) => d.status === 'pending_review'), [dreams]);
 
   const [deckTab, setDeckTab] = useState('history'); // history | pending | rules
@@ -1672,7 +1675,15 @@ function HistoryPanel({
   }, [deckTab, activeDream, diff]);
 
   useEffect(() => {
-    if (!selectedHash) return;
+    setSelectedDate('');
+    setSelectedHash(commits[0]?.hash || '');
+    setDiff(null);
+    setDiffState('idle');
+    setExpandedFiles(new Set());
+  }, [bodyId]);
+
+  useEffect(() => {
+    if (!selectedHash || !commits.some((c) => c.hash === selectedHash)) return;
     let active = true;
     setDiff(null);
     setDiffState('loading');
@@ -1697,7 +1708,7 @@ function HistoryPanel({
     return () => {
       active = false;
     };
-  }, [bodyId, selectedHash, diffRequest]);
+  }, [bodyId, selectedHash, diffRequest, commits]);
 
   const toggleFileExpand = (filePath) => {
     setExpandedFiles((prev) => {
@@ -2642,7 +2653,7 @@ export default function MemoryCenter({ useTheme, useMobile, useMediaQuery, useDo
   const [files, setFiles] = useState([]);
   const [graph, setGraph] = useState({ nodes: [], edges: [] });
   const [graphLoading, setGraphLoading] = useState(true);
-  const [history, setHistory] = useState({ commits: [], heatmap: { cells: [] } });
+  const [history, setHistory] = useState(EMPTY_HISTORY);
   const [facts, setFacts] = useState([]);
   const [openLoops, setOpenLoops] = useState([]);
   const [dreams, setDreams] = useState([]);
@@ -2678,7 +2689,8 @@ export default function MemoryCenter({ useTheme, useMobile, useMediaQuery, useDo
   // 弹窗：import | organize | bodies
   const [modal, setModal] = useState('');
   const modalBackdropDownRef = useRef(false);
-  const [bodiesTab, setBodiesTab] = useState('list'); // list | create | mount
+  const [bodiesTab, setBodiesTab] = useState('list'); // list | create | mount | backup
+  const [backupPreselectBodyId, setBackupPreselectBodyId] = useState('');
   const [organizeTab, setOrganizeTab] = useState('audit'); // audit | lint | history
   const [organization, setOrganization] = useState(null);
   const [lintReport, setLintReport] = useState(null);
@@ -2765,7 +2777,7 @@ export default function MemoryCenter({ useTheme, useMobile, useMediaQuery, useDo
       if (st.empty || !st.bodyId) {
         setFiles([]);
         setGraph({ nodes: [], edges: [] });
-        setHistory({ commits: [], heatmap: { cells: [] } });
+        setHistory(EMPTY_HISTORY);
         setFacts([]);
         setOpenLoops([]);
         setDreams([]);
@@ -2794,7 +2806,7 @@ export default function MemoryCenter({ useTheme, useMobile, useMediaQuery, useDo
       ]);
       setFiles(fl);
       setGraph(gr);
-      setHistory(hi);
+      setHistory({ ...hi, bodyId: st.bodyId });
       setFacts(fa);
       setOpenLoops(loops || []);
       setDreams(dr);
@@ -2822,6 +2834,7 @@ export default function MemoryCenter({ useTheme, useMobile, useMediaQuery, useDo
     setQuickOpen(false);
     setRecallRes(null);
     setActiveCommitPaths([]);
+    setHistory(EMPTY_HISTORY);
     setRecentActivity({ paths: [], kind: 'idle', at: 0 });
     loadAll(activeBodyId);
   }, [activeBodyId]);
@@ -3165,8 +3178,9 @@ export default function MemoryCenter({ useTheme, useMobile, useMediaQuery, useDo
                   onOpenFile={(p) => openQuickFile(p)}
                 />
                 <HistoryPanel
+                  key={activeBodyId}
                   bodyId={activeBodyId}
-                  history={history}
+                  history={history.bodyId === activeBodyId ? history : EMPTY_HISTORY}
                   fileMetaMap={fileMetaMap}
                   dreams={dreams}
                   pendingAudits={auditReports.filter((r) => r.status === 'pending_review')}
@@ -3808,6 +3822,7 @@ export default function MemoryCenter({ useTheme, useMobile, useMediaQuery, useDo
                     ['list', `已有 AI (${bodies.length})`],
                     ['create', '新建 AI'],
                     ['mount', '接入本地目录'],
+                    ['backup', '备份与导入'],
                   ].map(([k, lbl]) => (
                     <button
                       key={k}
@@ -3815,6 +3830,7 @@ export default function MemoryCenter({ useTheme, useMobile, useMediaQuery, useDo
                       onClick={() => {
                         resetDeleteFlow();
                         setEditingBodyId('');
+                        if (k !== 'backup') setBackupPreselectBodyId('');
                         setBodiesTab(k);
                       }}
                     >
@@ -4712,6 +4728,15 @@ export default function MemoryCenter({ useTheme, useMobile, useMediaQuery, useDo
                                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: 14 }}>
                                     <span className="plm-dsh-dot" style={{ background: b.color || '#2563eb' }} />
                                     <span>{b.name}</span>
+                                    {b.agentUid && (
+                                      <span
+                                        className="plm-pill"
+                                        title={`内置编号（导入导出时保留）：${b.agentUid}`}
+                                        style={{ fontFamily: 'var(--plm-mono)', fontSize: 10.5 }}
+                                      >
+                                        #{String(b.agentUid).slice(0, 8)}
+                                      </span>
+                                    )}
                                     {b.isDefault && <span className="plm-pill plm-pill-ok">默认</span>}
                                     {b.mounted && <span className="plm-pill">外部目录</span>}
                                   </div>
@@ -4764,6 +4789,16 @@ export default function MemoryCenter({ useTheme, useMobile, useMediaQuery, useDo
                                       设为默认
                                     </button>
                                   )}
+                                  <button
+                                    className="plm-btn plm-btn-sm"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setBackupPreselectBodyId(b.id);
+                                      setBodiesTab('backup');
+                                    }}
+                                  >
+                                    导出
+                                  </button>
                                   <button
                                     className="plm-btn plm-btn-danger plm-btn-sm"
                                     disabled={busy}
@@ -4920,6 +4955,27 @@ export default function MemoryCenter({ useTheme, useMobile, useMediaQuery, useDo
                     </button>
                   </div>
                 </div>
+              )}
+              {/* === 管理记忆 AI：Tab 4 备份与导入 === */}
+              {modal === 'bodies' && bodiesTab === 'backup' && (
+                <BackupPanel
+                  bodies={bodies}
+                  preselectBodyId={backupPreselectBodyId}
+                  darkMode={darkMode}
+                  useDocumentPortal={useDocumentPortal}
+                  setParentNotice={setNotice}
+                  setParentError={setError}
+                  onImported={async (res, targetBodyId) => {
+                    await refreshBodies();
+                    const nextId = targetBodyId || activeBodyId;
+                    if (nextId) {
+                      setActiveBodyId(nextId);
+                      setActiveCenterBodyId(nextId);
+                      await loadAll(nextId);
+                    }
+                    setNotice(`备份导入完成，已恢复 ${res.importedCount} 个智能体`);
+                  }}
+                />
               )}
             </div>
           </div>
