@@ -1,3 +1,5 @@
+import { hasEvidence, turnKey } from '../../core/memory/turn-history.mjs';
+import { splitMemory } from '../../core/memory/split.mjs';
 import { normalizeWorkModelError, isWorkModelServiceError } from '../../core/memory/work-model-errors.mjs';
 import { ImportHistoryStore, bodyStateDirectory, readLedgerAnalyses, readLedgerWindows, readArchiveAnalysis, readArchivePreviewSources, purgeImportRunCaches } from '../../core/memory/import-history.mjs';
 /**
@@ -85,20 +87,31 @@ function run(argv) {
   return ObjC.unwrap(urls.objectAtIndex(0).path);
 }`;
 
-async function pickSystemDirectory(hostServices = {}, promptText = '选择导入对话的目标文件夹') {
-  // 1. 优先复用 DeepSeek Harness 原生 ctx.directoryPicker 能力（跨 macOS / Windows / Linux）
+function resolveDirectoryPickerMode(hostServices = {}) {
   const picker = hostServices?.directoryPicker;
-  if (picker && typeof picker.capability === 'function') {
-    const cap = picker.capability();
-    if (cap?.kind === 'native' && typeof cap.pick === 'function') {
-      const controller = new AbortController();
-      const picked = await cap.pick(controller.signal);
-      return { path: picked || null, cancelled: !picked, backend: 'dsh-native' };
-    }
+  const cap = picker && typeof picker.capability === 'function' ? picker.capability() : null;
+  if (cap?.kind === 'native' && typeof cap.pick === 'function') return { mode: 'native', cap };
+  if (cap?.kind === 'browse' && typeof cap.list === 'function') return { mode: 'browse', cap };
+  // 仅当宿主未挂载 directoryPicker 服务时（如独立预览模式）才使用 macOS JXA 兜底，避免远程 Web 连接误弹宿主机桌面窗口
+  if (!cap && process.platform === 'darwin') return { mode: 'native', cap: null };
+  return { mode: 'none', cap };
+}
+
+async function pickSystemDirectory(hostServices = {}, promptText = '选择导入对话的目标文件夹') {
+  const { mode, cap } = resolveDirectoryPickerMode(hostServices);
+  // 1. 优先复用 DeepSeek Harness 原生 ctx.directoryPicker 能力（跨 macOS / Windows / Linux）
+  if (mode === 'native' && cap?.kind === 'native' && typeof cap.pick === 'function') {
+    const controller = new AbortController();
+    const picked = await cap.pick(controller.signal);
+    return { path: picked || null, cancelled: !picked, backend: 'dsh-native' };
+  }
+
+  if (mode === 'browse') {
+    throw new Error('当前处于远程浏览模式，请使用内置目录浏览器选择文件夹');
   }
 
   // 2. macOS 兜底（当宿主未挂载 directoryPicker 服务时，如独立预览模式）
-  if (process.platform === 'darwin') {
+  if (mode === 'native' && process.platform === 'darwin') {
     const { stdout } = await execFileAsync('osascript', ['-l', 'JavaScript', '-e', MAC_CHOOSE_DIR_JXA, promptText], {
       timeout: 5 * 60 * 1000,
     });
@@ -116,6 +129,7 @@ function resolveSessionId(ctxObj) {
   return (
     ctxObj?.agent?.session?.id ||
     ctxObj?.agent?.sessionId ||
+    (typeof ctxObj?.agent?.id === 'string' && ctxObj.agent.id ? ctxObj.agent.id : null) ||
     ctxObj?.session?.id ||
     ctxObj?.scope?.session?.id ||
     (typeof ctxObj?.scope === 'string' ? ctxObj.scope : null) ||
@@ -163,6 +177,7 @@ export class PalimpsestRuntime {
     this.hostServices = {
       llm: options.llm || null,
       agentDefaultModel: options.agentDefaultModel || null,
+      auxiliaryModel: options.auxiliaryModel || null,
       sessionQuery: options.sessionQuery || null,
       sessionPersistence: options.sessionPersistence || null,
       workspaceRegistry: options.workspaceRegistry || null,
@@ -740,6 +755,61 @@ export class PalimpsestRuntime {
         return this.manager.getSessionState(params.sessionId);
       case 'session:setState':
         return this.manager.setSessionState(params.sessionId, params || {});
+      case 'sessions:bindings': {
+        const bodyById = new Map(this.manager.config.bodies.map((b) => [b.id, b]));
+        const bindings = {};
+        for (const [sid, raw] of this.manager.sessionBindings.entries()) {
+          if (!sid || sid === '__default__' || !raw) continue;
+          const mode = raw.mode || this.manager.config.defaultMode || 'body';
+          const b = mode === 'body' ? bodyById.get(raw.bodyId || this.manager.config.defaultBodyId) : null;
+          bindings[sid] = {
+            mode,
+            locked: Boolean(raw.locked),
+            bodyId: b?.id || null,
+            bodyName: b?.name || '',
+            bodyColor: b?.color || '#2563eb',
+          };
+        }
+        return {
+          defaultMode: this.manager.config.defaultMode,
+          defaultBodyId: this.manager.config.defaultBodyId,
+          bindings,
+        };
+      }
+      case 'badge:summary': {
+        const activeImports = [];
+        for (const j of this.importJobs.values()) {
+          if (j && (j.status === 'running' || j.status === 'paused')) {
+            const pct = Number.isFinite(j.current) && j.total > 0
+              ? Math.max(0, Math.min(99, Math.round((j.current / j.total) * 100)))
+              : 0;
+            activeImports.push({ id: j.id, status: j.status, stage: j.stage || '', pct });
+          }
+        }
+        let pendingFeedbackCount = 0;
+        let pendingDreamCount = 0;
+        for (const body of this.manager.config.bodies) {
+          const inst = this.manager.instances.get(body.id);
+          if (!inst) continue;
+          try {
+            const fbs = await this.manager.listFeedback(body.id, { includeResolved: false });
+            pendingFeedbackCount += Array.isArray(fbs) ? fbs.length : 0;
+          } catch {
+            // ignore
+          }
+          try {
+            const runs = inst.dream?.listRuns?.() || [];
+            pendingDreamCount += runs.filter((r) => r?.status === 'pending_review').length;
+          } catch {
+            // ignore
+          }
+        }
+        return {
+          activeImports,
+          pendingFeedbackCount,
+          pendingDreamCount,
+        };
+      }
 
       // --- 兼容旧版目录挂载（直接挂载为新记忆体并设为默认） ---
       case 'memory:switchDir':
@@ -762,11 +832,20 @@ export class PalimpsestRuntime {
         const inst = await this.resolveBody(bodyId);
         return inst.repo.resolveLink(params.fromPath || '', params.href || '');
       }
+      case 'memory:split': {
+        const inst = await this.resolveBody(bodyId);
+        const result = await splitMemory(inst, params);
+        this.manager.refreshAfterRepair(inst.meta.id, {summary:'已拆分文档并更新索引',paths:result.paths});
+        return result;
+      }
       case 'memory:write': {
         const inst = await this.resolveBody(bodyId);
         return inst.repo.withWriteLock(async () => {
           const res = inst.repo.writeFile(params.path, params.content, { commitMessage: params.commitMessage });
           await inst.index.syncFromRepo(inst.repo);
+          if (/^(persona|human|style)\.md$/i.test(res.path)) {
+            this.manager.refreshAfterRepair(inst.meta.id,{summary:'核心资料已更新',paths:[res.path]});
+          }
           return res;
         });
       }
@@ -1092,19 +1171,50 @@ export class PalimpsestRuntime {
       }
 
       case 'import:listWorkspaces': {
-        const cap = this.hostServices.directoryPicker?.capability?.();
-        const canPickDirectory = Boolean((cap?.kind === 'native' && typeof cap.pick === 'function') || process.platform === 'darwin');
+        const { mode: directoryPickerMode } = resolveDirectoryPickerMode(this.hostServices);
+        const canPickDirectory = directoryPickerMode !== 'none';
         const defaultImportDir = path.join(os.homedir(), 'Palimpsest-Imports');
         return {
           workspaces: listDshWorkspaces(this.hostServices),
           defaultImportDir,
           defaultArchiveDir: path.join(defaultImportDir, 'memory-archive'),
           canPickDirectory,
+          directoryPickerMode,
         };
       }
 
       case 'import:pickDirectory': {
         return await pickSystemDirectory(this.hostServices, params.prompt || '选择目标文件夹');
+      }
+
+      case 'directory:list': {
+        const { mode, cap } = resolveDirectoryPickerMode(this.hostServices);
+        if (mode !== 'browse' || typeof cap?.list !== 'function') {
+          throw new Error('当前宿主环境未启用内置目录浏览服务');
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(new Error('读取目录超时')), 20000);
+        try {
+          const targetPath = params.path ? String(params.path) : undefined;
+          return await cap.list(targetPath, controller.signal);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      case 'directory:create': {
+        const { mode, cap } = resolveDirectoryPickerMode(this.hostServices);
+        if (mode !== 'browse' || typeof cap?.createDirectory !== 'function') {
+          throw new Error('当前宿主环境未启用内置目录创建服务');
+        }
+        const parentPath = String(params.path || '').trim();
+        const name = String(params.name || '').trim();
+        if (!parentPath || !name) throw new Error('请填写新建文件夹名称');
+        if (name === '.' || name === '..' || /[/\\]/.test(name)) {
+          throw new Error('文件夹名称只能是单个目录名，不能包含 / 或 \\ 或为 . / ..');
+        }
+        const createdPath = await cap.createDirectory(parentPath, name);
+        return { path: createdPath };
       }
 
       case 'import:inspectArchive': {
@@ -1240,7 +1350,7 @@ export class PalimpsestRuntime {
             ? path.join(inst.stateDir, 'import-checkpoints')
             : '';
         const sourceSignature = hashValue(['selection', inst?.meta?.id || null, selectedConversations.map((c) => [c.id, hashValue([c.title, c.createdAt, c.updatedAt, isArchivedConv(c), c.messages]), getPlan(c)]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
-          params.modelOverride || null, resolvedArchiveDir, params.workspaceCwd || '']);
+          params.modelOverride || null, resolvedArchiveDir, params.workspaceId || '', params.workspaceCwd || '']);
         const analysisGeneration = this.importHistory.analysisGeneration(sourceSignature, resolvedArchiveDir);
         const signature = analysisGeneration ? hashValue([sourceSignature, analysisGeneration]) : sourceSignature;
         const existingJob = findResumableImportJob(this.importJobs, this.importJobControllers, signature, params.resumeJobId);
@@ -1283,11 +1393,13 @@ export class PalimpsestRuntime {
             job.stage = 'saving-sessions';
             job.message = `正在将 ${toSaveDsh.length} 条对话写入左侧历史对话列表…`;
             const allWs = listDshWorkspaces(this.hostServices);
-            const firstValidWs = allWs.find((w) => w.exists) || allWs[0];
+            const selectedWs = params.workspaceId ? allWs.find((w) => w.id === String(params.workspaceId)) : null;
+            const firstValidWs = selectedWs || allWs.find((w) => w.exists) || allWs[0];
             const targetCwd =
               String(params.workspaceCwd || '').trim() ||
               firstValidWs?.path ||
               path.join(os.homedir(), 'Palimpsest-Imports');
+            const targetWorkspaceId = String(params.workspaceId || '').trim();
             resolvedTargetWorkspaceCwd = targetCwd;
             for (let i = 0; i < toSaveDsh.length; i += 1) {
               if (jobCtrl.signal.aborted) throw new Error('导入任务已取消');
@@ -1301,7 +1413,10 @@ export class PalimpsestRuntime {
               this._updateImportJobIfCurrent(job, jobCtrl, { stage: 'saving-sessions', sourceDocuments: [{ ...c, windowId: `conversation-${c.id}` }], replaceDocuments: true });
               job.current = i + 1;
               job.message = `正在写入第 ${i + 1}/${toSaveDsh.length} 条左侧历史对话：《${c.title || '未命名对话'}》`;
-              const written = await writeConversationToDshSession(this.hostServices, c, targetCwd, { stateFile: path.join(this.manager.stateDir, 'session-imports.json') });
+              const written = await writeConversationToDshSession(this.hostServices, c, targetCwd, {
+                stateFile: path.join(this.manager.stateDir, 'session-imports.json'),
+                workspaceId: targetWorkspaceId,
+              });
               if (written) {
                 if (!written.attached && this.hostServices.workspaceRegistry) unattachedCount += 1;
                 const shouldBind = Boolean(p.bindToBody && inst?.meta?.id);
@@ -1686,20 +1801,21 @@ export class PalimpsestRuntime {
         return listAuditReports(this.manager._auditReportsFile(inst));
       }
 
+      case 'curator:recalls': {
+        const inst = await this.resolveBody(bodyId);
+        return { sessions: inst.history.list() };
+      }
       case 'curator:runAudit': {
         const inst = await this.resolveBody(bodyId);
-        const pendingFeedback = await this.manager.listFeedback(inst.meta.id, { includeResolved: false });
-        const sampleConversations = [];
-        if (Array.isArray(params.dshSessionIds)) {
-          for (const sid of params.dshSessionIds.slice(0, 3)) {
-            try {
-              const c = await readDshHostSession(this.hostServices, sid);
-              if (c) sampleConversations.push(c);
-            } catch {
-              // ignore
-            }
-          }
-        }
+        const selected = new Set((params.dshSessionIds || []).slice(0,3));
+        const key = turnKey;
+        const available = (await this.manager.listFeedback(inst.meta.id, { includeResolved: false }))
+          .filter(f => hasEvidence(f.evidenceSnapshot) && (!selected.size || selected.has(key(f.evidenceSnapshot))));
+        const pendingFeedback = selected.size ? available : available.filter(f =>
+          f.evidenceSnapshot.sessionId === available[0].evidenceSnapshot.sessionId);
+        const sampleConversations = [...selected].map(id => inst.history.read({id}))
+          .filter(r => r && !pendingFeedback.some(f => key(f.evidenceSnapshot) === key(r)))
+          .map(evidenceSnapshot => ({evidenceSnapshot, messages:evidenceSnapshot.turns}));
         const applyMode = ['proposal','repair'].includes(params.applyMode) ? params.applyMode : 'auto';
         const report = await runRootCausePersonaAudit({
           hostServices: this.hostServices,
@@ -1707,7 +1823,6 @@ export class PalimpsestRuntime {
           userNote: String(params.userNote || '').trim(),
           feedbackItems: pendingFeedback,
           sampleConversations,
-          systemFrameworkPrompt: this.manager.buildSystemFrameworkInstructions(inst.meta.name),
           modelOverride: params.modelOverride || null,
           reportsFile: this.manager._auditReportsFile(inst),
           applyMode,
@@ -1797,6 +1912,12 @@ export function apply(ctx, config = {}) {
     runtime.hostServices.agentDefaultModel = scope.agentDefaultModel;
     scope.effect(() => () => {
       if (runtime.hostServices.agentDefaultModel === scope.agentDefaultModel) runtime.hostServices.agentDefaultModel = null;
+    });
+  });
+  ctx.inject(['auxiliaryModel'], (scope) => {
+    runtime.hostServices.auxiliaryModel = scope.auxiliaryModel;
+    scope.effect(() => () => {
+      if (runtime.hostServices.auxiliaryModel === scope.auxiliaryModel) runtime.hostServices.auxiliaryModel = null;
     });
   });
   ctx.inject(['sessionQuery'], (scope) => {
@@ -1952,16 +2073,32 @@ export function apply(ctx, config = {}) {
   });
 
   // 3. 注册 8 个一等公民记忆工具：
-  //    - 通过 when() 按会话动态显隐，在「无记忆工作模式」下彻底隐藏工具声明与调用
-  //    - 执行时通过 resolveSessionId(exec) 自动路由到当前会话绑定的那个记忆体
+  //    - DSH 0.3.x / 0.4.x：经 ctx.tools.include({ get, getAll }) 按会话作用域实时显隐（无记忆模式彻底隐藏）
+  //    - DSH 0.2.x 回退：当宿主无 include() 时自动回退 ctx.tools.register(def, { when })
+  //    - 全部工具声明 host: 'independent'（兼容 SSH 远程执行主机）、只读工具声明 isConcurrencySafe、并提供原生工具卡片呈现
   ctx.inject(['tools'], (scope) => {
-    const registerRaw = (def) => {
-      if (typeof scope.tools?.register === 'function') {
-        return scope.tools.register(def, {
-          when: (toolCtx = {}) => runtime.isMemoryEnabledForSession(resolveSessionId(toolCtx)),
-        });
-      }
-      return () => {};
+    const trimLabel = (val, max = 42) => {
+      const s = String(val || '').replace(/\s+/g, ' ').trim();
+      return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+    };
+    const clipDiffText = (val, max = 12000) => {
+      const s = String(val ?? '');
+      return s.length > max ? `${s.slice(0, max)}\n…（内容较长，预览已截断）` : s;
+    };
+
+    const isToolEnabledForScope = (viewScope) => {
+      if (!viewScope || typeof viewScope !== 'object') return true;
+      const sid =
+        viewScope?.agent?.session?.id ||
+        viewScope?.agent?.sessionId ||
+        (typeof viewScope?.agent?.id === 'string' && viewScope.agent.id ? viewScope.agent.id : '') ||
+        viewScope?.session?.id ||
+        viewScope?.sessionId ||
+        viewScope?.scope?.session?.id ||
+        (typeof viewScope?.scope === 'string' ? viewScope.scope : '') ||
+        (typeof viewScope?.id === 'string' && viewScope?.ctx ? viewScope.id : '');
+      if (!sid) return true;
+      return runtime.isMemoryEnabledForSession(sid);
     };
 
     const requireBody = async (exec) => {
@@ -1972,316 +2109,550 @@ export function apply(ctx, config = {}) {
       return inst;
     };
 
-    scope.effect(() => {
-      const disposers = [
-        registerRaw({
-          name: 'palimpsest_memory_search',
-          description: '在当前记忆体的长期记忆库执行混合检索（SQLite FTS5 trigram + CJK 稀疏向量 + HippoRAG 2 图谱多跳联想）。',
-          parameters: {
-            type: 'object',
-            properties: {
-              query: { type: 'string', description: '检索关键词或自然语言问题' },
-              top_k: { type: 'integer', minimum: 1, maximum: 192, description: '每页片段上限，默认 32' },
-              offset: { type: 'integer', minimum: 0, description: '继续检索时使用上一页返回的 offset，默认 0' },
-              token_budget: { type: 'integer', minimum: 512, maximum: 96000, description: '单页预算，默认 24000。根据剩余上下文选择' },
-            },
-            required: ['query'],
-            additionalProperties: false,
+    const toolDefs = [
+      {
+        name: 'palimpsest_memory_search',
+        description: '在当前记忆体的长期记忆库执行混合检索（SQLite FTS5 trigram + CJK 稀疏向量 + HippoRAG 2 图谱多跳联想）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            query: { type: 'string', description: '检索关键词或自然语言问题' },
+            top_k: { type: 'integer', minimum: 1, maximum: 192, description: '每页片段上限，默认 32' },
+            offset: { type: 'integer', minimum: 0, description: '继续检索时使用上一页返回的 offset，默认 0' },
+            token_budget: { type: 'integer', minimum: 512, maximum: 96000, description: '单页预算，默认 24000。根据剩余上下文选择' },
           },
-          output: {
-            schema: { type: 'object', additionalProperties: true },
-            render: (_args, val) => [{ type: 'text', text: val?.formatted || '未命中记忆。' }],
-          },
-          allowParallel: () => true,
-          async execute(args, exec) {
-            const inst = await requireBody(exec);
-            const session = runtime.manager._getOrCreateCooldown(resolveSessionId(exec));
-            const count = Math.min(192, Math.max(1, Math.floor(args.top_k || 32)));
-            const budget = Math.min(96000, Math.max(512, Math.floor(args.token_budget || 24000)));
-            const offset = Math.max(0, Math.floor(args.offset || 0));
-            const ranked = await searchSessionMemory(session, inst, args.query, {
-              topK: Math.max(256, offset + count + 1), tokenBudget: 0,
-            });
-            const results = [];
-            let used = 0;
-            for (const r of ranked.results.slice(offset, offset + count)) {
-              if (results.length && used + r.tokens > budget) break;
-              results.push(r);
-              used += r.tokens;
-              session.readRevision = inst.index.revision;
-              session.readGeneration = inst.index._importGeneration;
-              session.toolPaths.add(r.path);
-              if (r.contentHash) session.chunks.set(r.contentHash, session.turnIndex);
-            }
-            const nextOffset = offset + results.length < ranked.results.length ? offset + results.length : null;
-            const res = { ...ranked, results };
-            if (res.results?.length > 0) {
-              runtime.manager.recordActivity(inst.meta.id, {
-                paths: res.results.map((r) => r.path),
-                kind: 'search',
-                query: args.query,
-              });
-            }
-            const formatted =
-              res.results.length === 0
-                ? '未检索到匹配记忆。'
-                : res.results
-                    .map(
-                      (r, i) =>
-                        `[${i + 1}] ${r.path}${r.heading ? ` > ${r.heading}` : ''} (L${r.lineStart}-L${r.lineEnd}, RRF=${r.rrfScore}${r.viaGraphAssociation ? ', 图谱联想' : ''})\n${r.snippet}`
-                    )
-                    .join('\n\n');
-            const footer = nextOffset === null ? '本次命中已读完，证据不足时可换关键词。' : '还有相关片段，继续时使用 offset=' + nextOffset;
-            return { bodyId: inst.meta.id, count: results.length, nextOffset, cached: !!res.debug.cached, elapsedMs: res.debug.elapsedMs, results, formatted: formatted + '\n' + footer };
-          },
+          required: ['query'],
+          additionalProperties: false,
+        },
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: (_args, val) => [{ type: 'text', text: val?.formatted || '未命中记忆。' }],
+          presentationMeta: (args, val) => ({
+            query: trimLabel(args?.query, 60),
+            count: Number(val?.count || 0),
+            cached: Boolean(val?.cached),
+            paths: Array.isArray(val?.results) ? [...new Set(val.results.map((r) => r?.path).filter(Boolean))].slice(0, 6) : [],
+          }),
+        },
+        host: 'independent',
+        isConcurrencySafe: () => true,
+        presentCall: (args) => ({
+          card: 'generic',
+          kind: 'search',
+          title: args?.query ? `检索记忆 · ${trimLabel(args.query)}` : '检索记忆',
         }),
-
-        registerRaw({
-          name: 'palimpsest_memory_read',
-          description: '读取当前记忆体仓库中指定相对路径的 Markdown 文件，可按行号区间或事件锚点（如 evt-20260604-71ae）精确读取。',
-          parameters: {
-            type: 'object',
-            properties: {
-              path: { type: 'string', description: '相对路径，如 persona.md 或 reference/episodes/2026-06.md' },
-              start_line: { type: 'number' },
-              end_line: { type: 'number' },
-              anchor: { type: 'string', description: '可选：事件或段落锚点 ID（如 evt-20260604-71ae），自动定位并读取该条完整记录' },
-            },
-            required: ['path'],
-            additionalProperties: false,
-          },
-          output: {
-            schema: { type: 'object', additionalProperties: true },
-            render: (_args, val) => [{ type: 'text', text: val?.content || '' }],
-          },
-          allowParallel: () => true,
-          async execute(args, exec) {
-            const inst = await requireBody(exec);
-            let startLine = args.start_line;
-            let endLine = args.end_line;
-            const rawAnchor = String(args.anchor || '').replace(/^#/, '').trim();
-            if (rawAnchor && !startLine && !endLine) {
-              const full = inst.repo.readFile(args.path);
-              const lines = String(full.raw || '').split('\n');
-              const hitIdx = lines.findIndex((l) => l.includes(`[${rawAnchor}]`) || l.includes(`#${rawAnchor}`));
-              if (hitIdx !== -1) {
-                startLine = Math.max(1, hitIdx + 1);
-                let stop = Math.min(lines.length, hitIdx + 35);
-                for (let j = hitIdx + 1; j < stop; j += 1) {
-                  if (/^#{1,3}\s+/.test(lines[j])) {
-                    stop = j;
-                    break;
-                  }
-                }
-                endLine = Math.max(startLine, stop);
-              }
-            }
-            const f = inst.repo.readFile(args.path, { startLine, endLine });
-            const session = runtime.manager._getOrCreateCooldown(resolveSessionId(exec));
+        presentResult: (args, result) => {
+          if (result?.isError) return { card: 'generic', title: '检索记忆失败' };
+          const meta = result?.meta && typeof result.meta === 'object' ? result.meta : null;
+          const q = trimLabel(meta?.query || args?.query, 36);
+          const count = Number(meta?.count ?? 0);
+          return {
+            card: 'generic',
+            title: count > 0
+              ? `检索记忆 · ${q || '长期记忆'}（命中 ${count} 条）`
+              : `检索记忆 · ${q || '长期记忆'}（未命中）`,
+          };
+        },
+        async execute(args, exec) {
+          const inst = await requireBody(exec);
+          const session = runtime.manager._getOrCreateCooldown(resolveSessionId(exec));
+          const count = Math.min(192, Math.max(1, Math.floor(args.top_k || 32)));
+          const budget = Math.min(96000, Math.max(512, Math.floor(args.token_budget || 24000)));
+          const offset = Math.max(0, Math.floor(args.offset || 0));
+          const ranked = await searchSessionMemory(session, inst, args.query, {
+            topK: Math.max(256, offset + count + 1), tokenBudget: 0,
+          });
+          const results = [];
+          let used = 0;
+          for (const r of ranked.results.slice(offset, offset + count)) {
+            if (results.length && used + r.tokens > budget) break;
+            results.push(r);
+            used += r.tokens;
             session.readRevision = inst.index.revision;
             session.readGeneration = inst.index._importGeneration;
-            (session.toolPaths ??= new Set()).add(f.path);
-            runtime.manager.recordActivity(inst.meta.id, { paths: [f.path], kind: 'read' });
-            let content = f.slice;
-            let truncated = false;
-            // 超大账本/时间轴文件未指定行区间时自动分页保护，避免单次读盘撑爆模型上下文
-            if (!startLine && !endLine && content.length > 24000) {
-              const firstLines = String(f.raw || '').split('\n').slice(0, 120).join('\n');
-              content = `${firstLines}\n\n...（文件共 ${f.lines} 行 / ${content.length} 字符，已安全截取 L1-L120。请传 start_line/end_line 或 anchor，或先用 palimpsest_memory_search 定位具体行号）`;
-              truncated = true;
+            session.toolPaths.add(r.path);
+            if (!r.sensitive && session.evidenceBody === inst.meta.id) session.evidence.push({path:r.path, snippet:r.snippet});
+            if (r.contentHash) session.chunks.set(r.contentHash, session.turnIndex);
+          }
+          const nextOffset = offset + results.length < ranked.results.length ? offset + results.length : null;
+          const res = { ...ranked, results };
+          if (res.results?.length > 0) {
+            runtime.manager.recordActivity(inst.meta.id, {
+              paths: res.results.map((r) => r.path),
+              kind: 'search',
+              query: args.query,
+            });
+          }
+          const formatted =
+            res.results.length === 0
+              ? '未检索到匹配记忆。'
+              : res.results
+                  .map(
+                    (r, i) =>
+                      `[${i + 1}] ${r.path}${r.heading ? ` > ${r.heading}` : ''} (L${r.lineStart}-L${r.lineEnd}, RRF=${r.rrfScore}${r.viaGraphAssociation ? ', 图谱联想' : ''})\n${r.snippet}`
+                  )
+                  .join('\n\n');
+          const footer = nextOffset === null ? '本次命中已读完，证据不足时可换关键词。' : '还有相关片段，继续时使用 offset=' + nextOffset;
+          return { bodyId: inst.meta.id, count: results.length, nextOffset, cached: !!res.debug.cached, elapsedMs: res.debug.elapsedMs, results, formatted: formatted + '\n' + footer };
+        },
+      },
+
+      {
+        name: 'palimpsest_memory_read',
+        description: '读取当前记忆体仓库中指定相对路径的 Markdown 文件，可按行号区间或事件锚点（如 evt-20260604-71ae）精确读取。',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: '相对路径，如 persona.md 或 reference/episodes/2026-06.md' },
+            start_line: { type: 'number' },
+            end_line: { type: 'number' },
+            anchor: { type: 'string', description: '可选：事件或段落锚点 ID（如 evt-20260604-71ae），自动定位并读取该条完整记录' },
+          },
+          required: ['path'],
+          additionalProperties: false,
+        },
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: (_args, val) => [{ type: 'text', text: val?.content || '' }],
+          presentationMeta: (args, val) => ({
+            path: String(val?.path || args?.path || ''),
+            lines: Number(val?.lines || 0),
+            truncated: Boolean(val?.truncated),
+            anchor: String(args?.anchor || ''),
+          }),
+        },
+        host: 'independent',
+        isConcurrencySafe: () => true,
+        presentCall: (args) => {
+          const p = trimLabel(args?.path, 48) || '记忆文件';
+          const suffix = args?.anchor
+            ? ` #${trimLabel(args.anchor, 24)}`
+            : args?.start_line
+              ? ` (L${args.start_line}${args.end_line ? `-L${args.end_line}` : ''})`
+              : '';
+          return {
+            card: 'generic',
+            kind: 'read',
+            title: `读取记忆 · ${p}${suffix}`,
+          };
+        },
+        presentResult: (args, result) => {
+          if (result?.isError) return { card: 'generic', title: `读取记忆失败 · ${trimLabel(args?.path, 40)}` };
+          const meta = result?.meta && typeof result.meta === 'object' ? result.meta : null;
+          const p = trimLabel(meta?.path || args?.path, 48) || '记忆文件';
+          return {
+            card: 'generic',
+            title: `读取记忆 · ${p}${meta?.truncated ? '（已分页）' : ''}`,
+          };
+        },
+        async execute(args, exec) {
+          const inst = await requireBody(exec);
+          let startLine = args.start_line;
+          let endLine = args.end_line;
+          const rawAnchor = String(args.anchor || '').replace(/^#/, '').trim();
+          if (rawAnchor && !startLine && !endLine) {
+            const full = inst.repo.readFile(args.path);
+            const lines = String(full.raw || '').split('\n');
+            const hitIdx = lines.findIndex((l) => l.includes(`[${rawAnchor}]`) || l.includes(`#${rawAnchor}`));
+            if (hitIdx !== -1) {
+              startLine = Math.max(1, hitIdx + 1);
+              let stop = Math.min(lines.length, hitIdx + 35);
+              for (let j = hitIdx + 1; j < stop; j += 1) {
+                if (/^#{1,3}\s+/.test(lines[j])) {
+                  stop = j;
+                  break;
+                }
+              }
+              endLine = Math.max(startLine, stop);
             }
-            return { bodyId: inst.meta.id, path: f.path, lines: f.lines, truncated, content };
-          },
-        }),
+          }
+          const f = inst.repo.readFile(args.path, { startLine, endLine });
+          const session = runtime.manager._getOrCreateCooldown(resolveSessionId(exec));
+          session.readRevision = inst.index.revision;
+          session.readGeneration = inst.index._importGeneration;
+          (session.toolPaths ??= new Set()).add(f.path);
+          runtime.manager.recordActivity(inst.meta.id, { paths: [f.path], kind: 'read' });
+          let content = f.slice;
+          let truncated = false;
+          // 超大账本/时间轴文件未指定行区间时自动分页保护，避免单次读盘撑爆模型上下文
+          if (!startLine && !endLine && content.length > 24000) {
+            const firstLines = String(f.raw || '').split('\n').slice(0, 120).join('\n');
+            content = `${firstLines}\n\n...（文件共 ${f.lines} 行 / ${content.length} 字符，已安全截取 L1-L120。请传 start_line/end_line 或 anchor，或先用 palimpsest_memory_search 定位具体行号）`;
+            truncated = true;
+          }
+          if (!f.meta?.sensitive && session.evidenceBody === inst.meta.id) {
+            const snippet = truncated ? f.raw.split('\n').slice(0,120).join('\n')
+              : f.raw.split('\n').slice(Math.max(0,(startLine || 1)-1), endLine || undefined).join('\n');
+            session.evidence.push({path:f.path, snippet});
+          }
+          return { bodyId: inst.meta.id, path: f.path, lines: f.lines, truncated, content };
+        },
+      },
 
-        registerRaw({
-          name: 'palimpsest_memory_write',
-          description: '创建或更新当前记忆体的记忆文件（串行写锁保护，自动 Git 提交并刷新混合检索索引）。',
-          parameters: {
-            type: 'object',
-            properties: {
-              path: { type: 'string' },
-              content: { type: 'string' },
-              commit_message: { type: 'string' },
-            },
-            required: ['path', 'content'],
-            additionalProperties: false,
+      {
+        name: 'palimpsest_memory_write',
+        description: '创建或更新当前记忆体的记忆文件（串行写锁保护，自动 Git 提交并刷新混合检索索引）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string' },
+            content: { type: 'string' },
+            commit_message: { type: 'string' },
           },
-          output: {
-            schema: { type: 'object', additionalProperties: true },
-            render: (_args, val) => [{ type: 'text', text: `已保存 [${val.bodyName}] ${val.path}（提交 ${val.commitHash || '无变更'}）` }],
+          required: ['path', 'content'],
+          additionalProperties: false,
+        },
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: (_args, val) => [{ type: 'text', text: `已保存 [${val.bodyName}] ${val.path}（提交 ${val.commitHash || '无变更'}）` }],
+          presentationMeta: (args, val) => {
+            const p = String(val?.path || args?.path || '');
+            const oldText = typeof val?.previousContent === 'string' ? val.previousContent : null;
+            const newText = clipDiffText(args?.content ?? '');
+            return {
+              path: p,
+              bodyName: String(val?.bodyName || ''),
+              oldText,
+              newText,
+              diffs: [{ path: p, oldText, newText }],
+            };
           },
-          async execute(args, exec) {
-            const inst = await requireBody(exec);
-            return inst.repo.withWriteLock(async () => {
-              const res = inst.repo.writeFile(args.path, args.content, { commitMessage: args.commit_message });
-              await inst.index.syncFromRepo(inst.repo);
-              runtime.manager.recordActivity(inst.meta.id, { paths: [res.path], kind: 'write' });
-              runtime.manager.broadcastDelta(inst.meta.id, {
-                summary: `已写入记忆文件 ${res.path}`,
-                paths: [res.path],
-                commitHash: res.commitHash,
-              });
-              return { bodyId: inst.meta.id, bodyName: inst.meta.name, path: res.path, commitHash: res.commitHash };
-            });
-          },
-        }),
-
-        registerRaw({
-          name: 'palimpsest_memory_edit',
-          description: '精确替换当前记忆体文件中的指定片段并自动 Git 提交。',
-          parameters: {
-            type: 'object',
-            properties: {
-              path: { type: 'string' },
-              old_string: { type: 'string' },
-              new_string: { type: 'string' },
-              commit_message: { type: 'string' },
-            },
-            required: ['path', 'old_string', 'new_string'],
-            additionalProperties: false,
-          },
-          output: {
-            schema: { type: 'object', additionalProperties: true },
-            render: (_args, val) => [{ type: 'text', text: `已更新 [${val.bodyName}] ${val.path}（提交 ${val.commitHash || '无变更'}）` }],
-          },
-          async execute(args, exec) {
-            const inst = await requireBody(exec);
-            return inst.repo.withWriteLock(async () => {
-              const res = inst.repo.editFile(args.path, {
-                oldString: args.old_string,
-                newString: args.new_string,
-                commitMessage: args.commit_message,
-              });
-              await inst.index.syncFromRepo(inst.repo);
-              runtime.manager.broadcastDelta(inst.meta.id, {
-                summary: `已更新记忆文件 ${res.path}`,
-                paths: [res.path],
-                commitHash: res.commitHash,
-              });
-              return { bodyId: inst.meta.id, bodyName: inst.meta.name, path: res.path, commitHash: res.commitHash };
-            });
-          },
-        }),
-
-        registerRaw({
-          name: 'palimpsest_memory_lint',
-          description: '体检当前记忆体 MemFS v2 健康度（检查 frontmatter、核心块 limit 占比、死链、目录索引和未提交变更）。',
-          parameters: { type: 'object', properties: {}, additionalProperties: false },
-          output: {
-            schema: { type: 'object', additionalProperties: true },
-            render: (_args, val) => [{ type: 'text', text: JSON.stringify(val, null, 2) }],
-          },
-          allowParallel: () => true,
-          async execute(_args, exec) {
-            const inst = await requireBody(exec);
-            return inst.repo.lint();
-          },
-        }),
-
-        registerRaw({
-          name: 'palimpsest_record_fact',
-          description: '在当前记忆体记录或演化一条双时态结构化事实（同名 subject+predicate 旧值自动标为 superseded 并保留完整演化链与出处）。',
-          parameters: {
-            type: 'object',
-            properties: {
-              subject: { type: 'string' },
-              predicate: { type: 'string' },
-              object: { type: 'string' },
-              valid_from: { type: 'string' },
-              source_path: { type: 'string' },
-              source_quote: { type: 'string' },
-            },
-            required: ['subject', 'predicate', 'object', 'source_path'],
-            additionalProperties: false,
-          },
-          output: {
-            schema: { type: 'object', additionalProperties: true },
-            render: (_args, val) => [
-              { type: 'text', text: `已${val.action === 'superseded' ? '演化并取代旧事实' : '记录事实'}：${val.fact.subject} · ${val.fact.predicate} = ${val.fact.object}` },
-            ],
-          },
-          async execute(args, exec) {
-            const inst = await requireBody(exec);
-            const res = inst.facts.upsertFact({
-              subject: args.subject,
-              predicate: args.predicate,
-              object: args.object,
-              validFrom: args.valid_from,
-              sourcePath: args.source_path,
-              sourceQuote: args.source_quote,
-            });
+        },
+        host: 'independent',
+        presentCall: (args) => {
+          const p = String(args?.path || '记忆文件');
+          return {
+            card: 'diff',
+            title: `写入记忆 · ${trimLabel(p, 48)}`,
+            diffs: [{ path: p, oldText: null, newText: clipDiffText(args?.content ?? '') }],
+          };
+        },
+        presentResult: (args, result) => {
+          const p = String(result?.meta?.path || args?.path || '记忆文件');
+          if (result?.isError) return { card: 'generic', title: `写入记忆失败 · ${trimLabel(p, 44)}` };
+          const meta = result?.meta && typeof result.meta === 'object' ? result.meta : null;
+          return {
+            card: 'diff',
+            title: `已保存记忆 · ${trimLabel(p, 48)}`,
+            diffs: [{
+              path: p,
+              oldText: typeof meta?.oldText === 'string' ? meta.oldText : null,
+              newText: typeof meta?.newText === 'string' ? meta.newText : clipDiffText(args?.content ?? ''),
+            }],
+          };
+        },
+        async execute(args, exec) {
+          const inst = await requireBody(exec);
+          return inst.repo.withWriteLock(async () => {
+            let previousContent = null;
+            try {
+              const existing = inst.repo.readFile(args.path);
+              if (typeof existing?.raw === 'string') previousContent = clipDiffText(existing.raw);
+            } catch {
+              previousContent = null;
+            }
+            const res = inst.repo.writeFile(args.path, args.content, { commitMessage: args.commit_message });
+            await inst.index.syncFromRepo(inst.repo);
+            runtime.manager.recordActivity(inst.meta.id, { paths: [res.path], kind: 'write' });
             runtime.manager.broadcastDelta(inst.meta.id, {
-              summary: `事实更新：${args.subject} · ${args.predicate} = ${args.object}`,
-              paths: [args.source_path],
+              summary: `已写入记忆文件 ${res.path}`,
+              paths: [res.path],
+              commitHash: res.commitHash,
             });
-            return res;
-          },
-        }),
+            return { bodyId: inst.meta.id, bodyName: inst.meta.name, path: res.path, commitHash: res.commitHash, previousContent };
+          });
+        },
+      },
 
-        registerRaw({
-          name: 'palimpsest_record_feedback',
-          description: '当用户在对话中表示对你的说话风格、语气或回应方式不舒服时调用：记录原始反馈与语境线索，留给客观整理 AI 从根因上松绑人设（不要自己往 persona.md 里堆叠禁令）。',
-          parameters: {
-            type: 'object',
-            properties: {
-              issue: { type: 'string', description: '用户觉得不舒服或希望调整的具体点' },
-              context: { type: 'string', description: '当时的对话语境与你触发该反馈的原话简述' },
-            },
-            required: ['issue'],
-            additionalProperties: false,
+      {
+        name: 'palimpsest_memory_edit',
+        description: '精确替换当前记忆体文件中的指定片段并自动 Git 提交。',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string' },
+            old_string: { type: 'string' },
+            new_string: { type: 'string' },
+            commit_message: { type: 'string' },
           },
-          output: {
-            schema: { type: 'object', additionalProperties: true },
-            render: (_args, val) => [
-              { type: 'text', text: `已记录风格反馈线索（ID: ${val.id}），后续整理记忆时将由无记忆整理 AI 反查根因并优化人设。` },
-            ],
+          required: ['path', 'old_string', 'new_string'],
+          additionalProperties: false,
+        },
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: (_args, val) => [{ type: 'text', text: `已更新 [${val.bodyName}] ${val.path}（提交 ${val.commitHash || '无变更'}）` }],
+          presentationMeta: (args, val) => {
+            const p = String(val?.path || args?.path || '');
+            const oldText = clipDiffText(args?.old_string ?? '');
+            const newText = clipDiffText(args?.new_string ?? '');
+            return {
+              path: p,
+              oldText,
+              newText,
+              diffs: [{ path: p, oldText, newText }],
+            };
           },
-          async execute(args, exec) {
-            const inst = await requireBody(exec);
-            const sid = resolveSessionId(exec);
-            return runtime.manager.addFeedback(inst.meta.id, {
-              issue: args.issue,
-              context: args.context || '',
-              source: 'chat',
-              sessionId: sid,
+        },
+        host: 'independent',
+        presentCall: (args) => {
+          const p = String(args?.path || '记忆文件');
+          return {
+            card: 'diff',
+            title: `更新记忆 · ${trimLabel(p, 48)}`,
+            diffs: [{ path: p, oldText: clipDiffText(args?.old_string ?? ''), newText: clipDiffText(args?.new_string ?? '') }],
+          };
+        },
+        presentResult: (args, result) => {
+          const p = String(result?.meta?.path || args?.path || '记忆文件');
+          if (result?.isError) return { card: 'generic', title: `更新记忆失败 · ${trimLabel(p, 44)}` };
+          return {
+            card: 'diff',
+            title: `已更新记忆 · ${trimLabel(p, 48)}`,
+            diffs: [{ path: p, oldText: clipDiffText(args?.old_string ?? ''), newText: clipDiffText(args?.new_string ?? '') }],
+          };
+        },
+        async execute(args, exec) {
+          const inst = await requireBody(exec);
+          return inst.repo.withWriteLock(async () => {
+            const res = inst.repo.editFile(args.path, {
+              oldString: args.old_string,
+              newString: args.new_string,
+              commitMessage: args.commit_message,
             });
-          },
-        }),
+            await inst.index.syncFromRepo(inst.repo);
+            runtime.manager.broadcastDelta(inst.meta.id, {
+              summary: `已更新记忆文件 ${res.path}`,
+              paths: [res.path],
+              commitHash: res.commitHash,
+            });
+            return { bodyId: inst.meta.id, bodyName: inst.meta.name, path: res.path, commitHash: res.commitHash };
+          });
+        },
+      },
 
-        registerRaw({
-          name: 'palimpsest_trigger_dream',
-          description: '在隔离 Git Worktree 中对当前记忆体执行一次整理（默认自动合并入库，随时可查看提交历史或单文件回滚）。',
-          parameters: {
-            type: 'object',
-            properties: {
-              focus_prompt: { type: 'string', description: '本次整理关注的主题（可选）' },
-              merge_policy: { type: 'string', enum: ['auto', 'review'], description: '默认 auto（自动合并入主仓）' },
-            },
-            additionalProperties: false,
-          },
-          output: {
-            schema: { type: 'object', additionalProperties: true },
-            render: (_args, val) => [
-              { type: 'text', text: `梦境整理完成：状态 ${val.status}，变更文件 ${val.changedFiles?.length || 0} 个（Run ID: ${val.id}）` },
-            ],
-          },
-          async execute(args, exec) {
-            const inst = await requireBody(exec);
-            const callDreamModel = await createHostDreamModelCaller(runtime.hostServices);
-            return inst.repo.withWriteLock(() =>
-              inst.dream.runDream({
-                trigger: callDreamModel ? 'manual_tool' : 'lint_only',
-                mergePolicy: args?.merge_policy || runtime.manager.config.defaultMergePolicy || 'auto',
-                focusPrompt: args?.focus_prompt || '',
-                recentTranscripts: inst.transcripts,
-                callDreamModel,
-              })
-            );
-          },
+      {
+        name: 'palimpsest_memory_lint',
+        description: '体检当前记忆体 MemFS v2 健康度（检查 frontmatter、核心块 limit 占比、死链、目录索引和未提交变更）。',
+        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: (_args, val) => [{ type: 'text', text: JSON.stringify(val, null, 2) }],
+          presentationMeta: (_args, val) => ({
+            ok: Boolean(val?.ok),
+            issuesCount: Array.isArray(val?.issues) ? val.issues.length : 0,
+          }),
+        },
+        host: 'independent',
+        isConcurrencySafe: () => true,
+        presentCall: () => ({
+          card: 'generic',
+          kind: 'read',
+          title: '体检记忆库健康度',
         }),
-      ];
+        presentResult: (_args, result) => {
+          if (result?.isError) return { card: 'generic', title: '记忆库体检失败' };
+          const meta = result?.meta && typeof result.meta === 'object' ? result.meta : null;
+          const issues = Number(meta?.issuesCount || 0);
+          return {
+            card: 'generic',
+            title: issues > 0 ? `记忆库体检 · 发现 ${issues} 项待整理` : '记忆库体检 · 结构健康',
+          };
+        },
+        async execute(_args, exec) {
+          const inst = await requireBody(exec);
+          return inst.repo.lint();
+        },
+      },
 
+      {
+        name: 'palimpsest_record_fact',
+        description: '在当前记忆体记录或演化一条双时态结构化事实（同名 subject+predicate 旧值自动标为 superseded 并保留完整演化链与出处）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            subject: { type: 'string' },
+            predicate: { type: 'string' },
+            object: { type: 'string' },
+            valid_from: { type: 'string' },
+            source_path: { type: 'string' },
+            source_quote: { type: 'string' },
+          },
+          required: ['subject', 'predicate', 'object', 'source_path'],
+          additionalProperties: false,
+        },
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: (_args, val) => [
+            { type: 'text', text: `已${val.action === 'superseded' ? '演化并取代旧事实' : '记录事实'}：${val.fact.subject} · ${val.fact.predicate} = ${val.fact.object}` },
+          ],
+          presentationMeta: (_args, val) => ({
+            action: String(val?.action || 'inserted'),
+            subject: trimLabel(val?.fact?.subject, 24),
+            predicate: trimLabel(val?.fact?.predicate, 24),
+            object: trimLabel(val?.fact?.object, 36),
+          }),
+        },
+        host: 'independent',
+        presentCall: (args) => ({
+          card: 'generic',
+          kind: 'edit',
+          title: args?.subject
+            ? `记录事实 · ${trimLabel(args.subject, 20)} · ${trimLabel(args.predicate, 20)}`
+            : '记录结构化事实',
+        }),
+        presentResult: (args, result) => {
+          if (result?.isError) return { card: 'generic', title: '记录事实失败' };
+          const meta = result?.meta && typeof result.meta === 'object' ? result.meta : null;
+          const verb = meta?.action === 'superseded' ? '已更新事实' : '已记录事实';
+          const label = meta?.subject ? `${meta.subject} · ${meta.predicate}` : trimLabel(args?.subject, 24);
+          return { card: 'generic', title: label ? `${verb} · ${label}` : verb };
+        },
+        async execute(args, exec) {
+          const inst = await requireBody(exec);
+          const res = inst.facts.upsertFact({
+            subject: args.subject,
+            predicate: args.predicate,
+            object: args.object,
+            validFrom: args.valid_from,
+            sourcePath: args.source_path,
+            sourceQuote: args.source_quote,
+          });
+          runtime.manager.broadcastDelta(inst.meta.id, {
+            summary: `事实更新：${args.subject} · ${args.predicate} = ${args.object}`,
+            paths: [args.source_path],
+          });
+          return res;
+        },
+      },
+
+      {
+        name: 'palimpsest_record_feedback',
+        description: '当用户在对话中表示对你的说话风格、语气或回应方式不舒服时调用：记录原始反馈与语境线索，留给客观整理 AI 从根因上松绑人设（不要自己往 persona.md 里堆叠禁令）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            issue: { type: 'string', description: '用户觉得不舒服或希望调整的具体点' },
+            context: { type: 'string', description: '当时的对话语境与你触发该反馈的原话简述' },
+          },
+          required: ['issue'],
+          additionalProperties: false,
+        },
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: (_args, val) => [
+            { type: 'text', text: `已记录风格反馈线索（ID: ${val.id}），后续整理记忆时将由无记忆整理 AI 反查根因并优化人设。` },
+          ],
+          presentationMeta: (args) => ({
+            issue: trimLabel(args?.issue, 40),
+          }),
+        },
+        host: 'independent',
+        presentCall: (args) => ({
+          card: 'generic',
+          kind: 'edit',
+          title: args?.issue ? `记录风格反馈 · ${trimLabel(args.issue, 34)}` : '记录风格反馈线索',
+        }),
+        presentResult: (_args, result) => ({
+          card: 'generic',
+          title: result?.isError ? '记录风格反馈失败' : '已记入风格反馈队列',
+        }),
+        async execute(args, exec) {
+          const inst = await requireBody(exec);
+          const sid = resolveSessionId(exec);
+          return runtime.manager.addFeedback(inst.meta.id, {
+            issue: args.issue,
+            context: args.context || '',
+            source: 'chat',
+            sessionId: sid,
+          });
+        },
+      },
+
+      {
+        name: 'palimpsest_trigger_dream',
+        description: '在隔离 Git Worktree 中对当前记忆体执行一次整理（默认自动合并入库，随时可查看提交历史或单文件回滚）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            focus_prompt: { type: 'string', description: '本次整理关注的主题（可选）' },
+            merge_policy: { type: 'string', enum: ['auto', 'review'], description: '默认 auto（自动合并入主仓）' },
+          },
+          additionalProperties: false,
+        },
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: (_args, val) => [
+            { type: 'text', text: `梦境整理完成：状态 ${val.status}，变更文件 ${val.changedFiles?.length || 0} 个（Run ID: ${val.id}）` },
+          ],
+          presentationMeta: (_args, val) => ({
+            status: String(val?.status || ''),
+            changedCount: Array.isArray(val?.changedFiles) ? val.changedFiles.length : 0,
+          }),
+        },
+        host: 'independent',
+        presentCall: (args) => ({
+          card: 'generic',
+          kind: 'execute',
+          title: args?.focus_prompt ? `梦境整理 · ${trimLabel(args.focus_prompt, 34)}` : '执行梦境整理',
+        }),
+        presentResult: (_args, result) => {
+          if (result?.isError) return { card: 'generic', title: '梦境整理失败' };
+          const meta = result?.meta && typeof result.meta === 'object' ? result.meta : null;
+          const n = Number(meta?.changedCount || 0);
+          return {
+            card: 'generic',
+            title: n > 0 ? `梦境整理完成 · 整理了 ${n} 篇记忆` : '梦境整理完成 · 记忆库状态良好',
+          };
+        },
+        async execute(args, exec) {
+          const inst = await requireBody(exec);
+          const callDreamModel = await createHostDreamModelCaller(runtime.hostServices);
+          return inst.repo.withWriteLock(() =>
+            inst.dream.runDream({
+              trigger: callDreamModel ? 'manual_tool' : 'lint_only',
+              mergePolicy: args?.merge_policy || runtime.manager.config.defaultMergePolicy || 'auto',
+              focusPrompt: args?.focus_prompt || '',
+              recentTranscripts: inst.transcripts,
+              callDreamModel,
+            })
+          );
+        },
+      },
+    ];
+
+    const toolMap = new Map(toolDefs.map((d) => [d.name, d]));
+
+    scope.effect(() => {
+      // DSH 0.2.3-alpha.2+ / 0.3.x / 0.4.x：使用可组合工具注册表 include() 按会话作用域实时显隐
+      if (typeof scope.tools?.include === 'function') {
+        const disposeInclude = scope.tools.include({
+          get(toolName, viewScope) {
+            const def = toolMap.get(toolName);
+            if (!def) return undefined;
+            if (viewScope !== undefined && !isToolEnabledForScope(viewScope)) return undefined;
+            return def;
+          },
+          getAll(viewScope) {
+            if (viewScope !== undefined && !isToolEnabledForScope(viewScope)) return [];
+            return toolDefs;
+          },
+        });
+        return () => {
+          if (typeof disposeInclude === 'function') disposeInclude();
+        };
+      }
+
+      // 兼容 DSH 0.2.x 旧版 register(def, { when })
+      const disposers = [];
+      if (typeof scope.tools?.register === 'function') {
+        for (const def of toolDefs) {
+          disposers.push(
+            scope.tools.register(def, {
+              when: (toolCtx = {}) => runtime.isMemoryEnabledForSession(resolveSessionId(toolCtx)),
+            })
+          );
+        }
+      }
       return () => {
         for (const d of disposers) {
           if (typeof d === 'function') d();

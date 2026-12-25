@@ -324,16 +324,11 @@ test('CuratorEngine: 三阶段选择性导入（双核提取 + persona.md 保护
     const report = await runtime.handleRpc('curator:runAudit', {
       userNote: '最近我吐糟累的时候还是太爱给建议了',
     });
-    assert.ok(report.rootCauses.length >= 1);
-    assert.ok(report.writtenFiles.includes('persona.md'));
-
-    // 验证 persona.md 已成功松绑更新
-    const personaAfter = await runtime.handleRpc('memory:read', { path: 'persona.md' });
-    assert.ok(personaAfter.raw.includes('先自然倾听与共情'));
-
-    // 验证待处理反馈已标为 resolved 且诊断报告已持久化
+    assert.deepEqual(report.inspectedFiles, []);
+    assert.deepEqual(report.writtenFiles, []);
+    assert.equal(report.status, 'no_changes');
     const remainingFb = await runtime.handleRpc('curator:listFeedback');
-    assert.equal(remainingFb.length, 0);
+    assert.equal(remainingFb.length, 1, '没有召回证据的导入反馈不能自动解决');
     const reports = await runtime.handleRpc('curator:listReports');
     assert.equal(reports.length, 1);
     assert.equal(reports[0].id, report.id);
@@ -1236,13 +1231,12 @@ test('多线程多阶段记忆整理：自适应并发、完整时间轴、分�
         // Root-cause audit mock
         payload = {
           summary: '已软化旧人设中过于直接的表述，并将旧版人设自动归档。',
-          rootCauses: [{ file: 'persona.md', quote: '干脆切入重点', reason: '在倾诉情绪时显得偏急' }],
+          rootCauses: [{ file: 'persona.md', exactQuote: '干脆切入重点', causeCategory:'rigid_rule', reason: '在倾诉情绪时显得偏急' }],
           changes: [{ type: 'soften', file: 'persona.md', explanation: '区分工作与闲聊语境' }],
           fileUpdates: [
             {
               path: 'persona.md',
-              content:
-                '---\nname: persona\ndescription: 兼顾工作直率与日常松弛的伙伴基调\nlimit: 6000\n---\n\n# 记忆伙伴\n\n- 聊项目时直截了当；日常闲聊时先松弛陪伴再给建议。\n',
+              mode:'patch', edits:[{oldString:'干脆切入重点',newString:'按需切入重点'}],
             },
           ],
         };
@@ -1301,6 +1295,7 @@ test('多线程多阶段记忆整理：自适应并发、完整时间轴、分�
     );
 
     // 验证当 persona.md 已有内容后，通过根因诊疗演进时会自动将旧人设归档到 archive/persona-history/ 且可检索！
+    await runtime.manager.addFeedback(inst.meta.id,{issue:'聊天太急', evidenceSnapshot:{recalled:[{path:'persona.md',snippet:'干脆切入重点'}]}});
     const auditRes = await runtime.handleRpc('curator:runAudit', {
       userNote: '最近聊天希望更松弛一点',
     });

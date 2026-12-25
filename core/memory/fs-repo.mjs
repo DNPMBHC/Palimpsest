@@ -70,6 +70,10 @@ export function serializeFrontmatter(meta, body = '') {
 /**
  * 提取 Markdown 内部的相对路径链接 [label](target.md#anchor)
  */
+function decodeLink(value) {
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
 export function extractMarkdownLinks(content, fromRelPath) {
   const links = [];
   const regex = /\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
@@ -78,7 +82,7 @@ export function extractMarkdownLinks(content, fromRelPath) {
   while ((match = regex.exec(content)) !== null) {
     const rawHref = match[2].trim();
     const hashIdx = rawHref.indexOf('#');
-    const rawTarget = (hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref).trim();
+    const rawTarget = decodeLink((hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref).trim());
     const anchor = hashIdx >= 0 ? rawHref.slice(hashIdx + 1).trim() : '';
     if (!rawTarget || /^(https?:|mailto:|data:|file:)/i.test(rawTarget)) continue;
     const resolved = path.posix.normalize(
@@ -150,6 +154,10 @@ export function rewriteRelativeLinks(content = '', fromRelPath = '', toRelPath =
     if (!nextRel.startsWith('.')) nextRel = `./${nextRel}`;
     return `[${label}](${nextRel}${anchor}${title || ''})`;
   });
+}
+
+export function canSplitDocument(rel, tier, meta) {
+  return /\.md$/i.test(rel) && tier === 'external' && !meta.split_type && !/(^|\/)memory\.md$|^(archive|timeline|reference\/(episodes|imports|sources))\//i.test(rel);
 }
 
 export function classifyMemoryFile(relPath) {
@@ -450,6 +458,7 @@ export class MemFsRepo {
           label: info.label,
           group: info.group,
           tier: info.tier,
+          canSplit: canSplitDocument(rel,info.tier,meta),
           isMarkdown: true,
           hasFrontmatter,
           name: meta.name || info.label,
@@ -483,7 +492,7 @@ export class MemFsRepo {
     if (baseDir === this.memoryDir && this._activeSnapshotDir) baseDir = this._activeSnapshotDir;
     const rawHref = String(href || '').trim();
     const hashIdx = rawHref.indexOf('#');
-    const rawTarget = (hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref).trim();
+    const rawTarget = decodeLink((hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref).trim());
     const anchor = hashIdx >= 0 ? rawHref.slice(hashIdx + 1).trim() : '';
     const fromNorm = String(fromRelPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
     const fromDir = path.posix.dirname(fromNorm);
@@ -558,7 +567,7 @@ export class MemFsRepo {
     };
   }
 
-  readFile(relPath, { startLine, endLine, anchor = '', baseDir = this.memoryDir } = {}) {
+  readFile(relPath, { startLine, endLine, anchor = '', resolveLinks = true, baseDir = this.memoryDir } = {}) {
     if (baseDir === this.memoryDir && this._activeSnapshotDir) baseDir = this._activeSnapshotDir;
     const { relPath: norm, fullPath } = this.resolveSafePath(relPath, baseDir);
     if (!fs.existsSync(fullPath)) {
@@ -581,7 +590,7 @@ export class MemFsRepo {
     const links = extractMarkdownLinks(raw, norm);
     // 批量解析本文内所有记忆链接的目标存在性、语义分类与推荐着色（同一目标复用缓存，O(unique targets)）
     const metaCache = new Map();
-    const resolvedLinks = links.map((lnk) => {
+    const resolvedLinks = !resolveLinks ? [] : links.map((lnk) => {
       if (!metaCache.has(lnk.target)) {
         const targetInfo = classifyMemoryFile(lnk.target);
         const sem = classifyLinkMeta(lnk.target);
@@ -922,14 +931,14 @@ export class MemFsRepo {
       }
       const isAppendOnlyLedger = /^(reference\/episodes\/.+\.md|timeline\/events\.md)$/i.test(f.path);
       const effectiveLimit = f.limit || (isAppendOnlyLedger ? 600000 : MAX_FILE_CHARS);
-      if (f.chars > effectiveLimit) {
+      if (f.bodyChars > effectiveLimit) {
         issues.push({
           id: `oversize:${f.path}`,
           severity: 'warning',
           code: 'OVERSIZE_FILE',
           path: f.path,
           fixable: false,
-          message: `${f.path} 长度为 ${f.chars} 字符，超过建议上限 ${effectiveLimit}，建议拆分`,
+          message: `${f.path} 长度为 ${f.bodyChars} 字符，超过建议上限 ${effectiveLimit}，建议拆分`,
         });
       }
       for (const link of f.links) {
@@ -1082,8 +1091,13 @@ export class MemFsRepo {
       systemInstructions.trim() ||
       `你是 ${agentName}，运行在 Palimpsest 本地记忆框架上的智能体。你拥有持久化、Git 版本化的 Markdown 长期记忆与三路混合检索引擎。回答问题时，请优先基于真实记忆与工具结果，严禁编造不存在的经历或文件。`;
 
+    const identityCore = [];
     const coreBlocks = coreFiles.map((f) => {
       const content = fs.readFileSync(path.join(this.memoryDir, f.path), 'utf8').trim();
+      if (/^(persona|human|style)\.md$/i.test(f.path) && !f.meta?.sensitive) {
+        const snippet = parseFrontmatter(content).body.trim();
+        if (snippet) identityCore.push({path:f.path,snippet});
+      }
       return `<memory_file path="${f.path}" chars="${f.chars}">\n${content}\n</memory_file>`;
     });
 
@@ -1148,7 +1162,7 @@ export class MemFsRepo {
       externalFilesCount: externalFiles.length,
     };
 
-    return { stablePrefix, prefixHash, breakdown };
+    return { stablePrefix, prefixHash, breakdown, identityCore };
   }
 
   /**

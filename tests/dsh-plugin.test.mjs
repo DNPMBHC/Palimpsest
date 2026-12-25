@@ -123,7 +123,11 @@ test('DSH Manifest 契约与零运行时依赖校验', () => {
   assert.equal(pkg.name, 'palimpsest');
   assert.equal(pkg.license, 'GPL-3.0-only');
   assert.equal(pkg.dependencies, undefined, '插件不应声明任何外部运行时 dependencies');
-  assert.equal(pkg.engines?.dsh, '>=0.2.0-0 <0.3.0 || >=0.3.0-0 <0.4.0', '预发布 0.3 客户端也必须满足插件兼容范围');
+  assert.equal(
+    pkg.engines?.dsh,
+    '>=0.2.0-0 <0.3.0 || >=0.3.0-0 <0.4.0 || >=0.4.0-0 <0.5.0',
+    '一套代码必须同时覆盖 0.2.x / 0.3.x / 0.4.x 预发布与正式版本'
+  );
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml');
   assert.equal(pkg.dsh?.client?.platform, 'web');
   assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-conversation'));
@@ -671,12 +675,13 @@ test('v2 架构全链路: 读端4道防线、双层强关联成对召回、潜�
   }
 });
 
-test('DSH Client 产物 (lib/client.js): 5 大原生插槽注册（含对话界面）与零 AI 紫校验', async () => {
+test('DSH Client 产物 (lib/client.js): meta.stylesheets、HOC 透传 children、新版渐进插槽与零 AI 紫校验', async () => {
   const clientCode = fs.readFileSync(path.join(ROOT, 'lib/client.js'), 'utf8');
   assert.ok(!/#6d5efc|#7c3aed|#8b5cf6|109,\s*94,\s*252/i.test(clientCode), '客户端样式不得包含 AI 紫配色');
 
   let loadedMod = null;
   const appendedStyles = [];
+  let preinstalledStyle = false;
   const sandbox = {
     window: {
       __ModuleLoader__: {
@@ -686,6 +691,10 @@ test('DSH Client 产物 (lib/client.js): 5 大原生插槽注册（含对话界�
       },
     },
     document: {
+      querySelector(sel) {
+        if (sel === 'style[data-plugin="palimpsest"]' && preinstalledStyle) return { tag: 'style' };
+        return null;
+      },
       createElement(tag) {
         return { tag, dataset: {}, textContent: '', remove() {} };
       },
@@ -698,17 +707,41 @@ test('DSH Client 产物 (lib/client.js): 5 大原生插槽注册（含对话界�
   };
   vm.runInNewContext(clientCode, sandbox);
   assert.ok(loadedMod && loadedMod.id === 'palimpsest');
+  assert.equal(typeof loadedMod.meta, 'function', '新版 DSH Client 产物应声明 meta() 延迟元信息');
+  const metaObj = loadedMod.meta();
+  assert.ok(metaObj?.stylesheets?.['plugin/client/styles.css'], 'meta.stylesheets 应包含 plugin/client/styles.css');
+  const metaCss = metaObj.stylesheets['plugin/client/styles.css'].text({ asset: (x) => x });
+  assert.ok(metaCss.includes('.plm-root') && metaCss.includes('[data-plm-theme="dark"]'), 'meta.stylesheets 应返回完整且支持样式隔离暗色模式的 CSS');
+  for (const selector of [
+    '.plm-root[data-plm-theme="dark"] .plm-graph-wrap',
+    '.plm-dsh-popover[data-plm-theme="dark"]',
+    '.plm-modal-backdrop[data-plm-theme="dark"] .plm-imp',
+    '.plm-modal-backdrop[data-plm-theme="dark"] .plm-org-modal',
+    '.plm-root[data-plm-theme="dark"] .plm-md-link',
+    '.plm-root[data-plm-theme="dark"] .plm-diff-bold',
+  ]) {
+    assert.ok(metaCss.includes(selector), `CSS 暗黑规则必须包含 ${selector} 以兼容 @scope 样式隔离`);
+  }
+  assert.ok(!/#6d5efc|#7c3aed|#8b5cf6|109,\s*94,\s*252/i.test(metaCss), '样式表中不得包含 AI 紫配色');
 
   const fakeReact = {
     useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
     useEffect: () => {},
     useMemo: (fn) => fn(),
     useRef: (v) => ({ current: v }),
+    useCallback: (fn) => fn,
+    Fragment: Symbol('Fragment'),
   };
   const exports = loadedMod.factory((id) => {
     if (id === 'react') return fakeReact;
     if (id === 'react-dom') return { createPortal: (node) => node };
-    if (id === 'react/jsx-runtime') return { jsx: () => null, jsxs: () => null, Fragment: Symbol('Fragment') };
+    if (id === 'react/jsx-runtime') {
+      return {
+        jsx: (type, props) => ({ type, props }),
+        jsxs: (type, props) => ({ type, props }),
+        Fragment: fakeReact.Fragment,
+      };
+    }
     throw new Error(`Unexpected external require: ${id}`);
   });
 
@@ -746,8 +779,55 @@ test('DSH Client 产物 (lib/client.js): 5 大原生插槽注册（含对话界�
     },
   };
 
+  // 1) 未预先安装样式时（旧版 DSH / 预览模式），自动兜底注入带 data-plugin 标记的 <style>
   exports.apply(mockClientCtx);
   assert.equal(appendedStyles.length, 1);
+  assert.equal(appendedStyles[0].dataset.plugin, 'palimpsest');
+
+  // 2) 当新版 ui-renderer 已通过 meta.stylesheets 安装样式时，不再重复插入 <style>
+  preinstalledStyle = true;
+  const prevStyleCount = appendedStyles.length;
+  exports.apply(mockClientCtx);
+  assert.equal(appendedStyles.length, prevStyleCount, '新版 renderer 已安装样式时不得重复插入 style 标签');
+  preinstalledStyle = false;
+
+  // 2b) 模拟真实 DSH 0.2.2-rc.2+ 启动时序：apply() 运行时 <style> 尚未插入，但 ctx.modules 具备 subscribeModules + activeRecords
+  const beforeModernBoot = appendedStyles.length;
+  exports.apply({
+    ...mockClientCtx,
+    modules: {
+      subscribeModules: () => () => {},
+      activeRecords: () => [],
+    },
+  });
+  assert.equal(appendedStyles.length, beforeModernBoot, 'DSH 0.2.2-rc.2+ 宿主托管样式时即使尚未挂载 DOM 也不得双重注入 <style>');
+
+  // 2c) 验证 layout 服务晚于 palimpsest-ui 注入时，顶栏胶囊「记忆中心」按钮仍能动态调用 selectPanel
+  let lateSelectedPanel = null;
+  let lateLayoutCb = null;
+  const lateSlots = [];
+  exports.apply({
+    ...mockClientCtx,
+    layout: undefined,
+    inject(deps, cb) {
+      if (deps.includes('layout')) lateLayoutCb = cb;
+    },
+    slots: {
+      inject: (_name, fn) => fn(),
+      register: (meta, Comp) => {
+        lateSlots.push({ meta, Comp });
+        return () => {};
+      },
+    },
+  });
+  lateLayoutCb?.({
+    layout: { selectPanel: (id) => { lateSelectedPanel = id; } },
+    effect: (fn) => fn(),
+  });
+  const lateRecallSlot = lateSlots.find((s) => s.meta.name === 'conversation.session.header.utilities');
+  lateRecallSlot.meta.inject('sess-late').onOpenCenter();
+  assert.equal(lateSelectedPanel, 'palimpsest-memory', '晚注入 layout 服务后应能正常跳转到记忆中心');
+
   const slotNames = registeredSlots.map((s) => s.meta.name);
   assert.ok(slotNames.includes('main'));
   assert.ok(slotNames.includes('sidebar.panellist'));
@@ -755,12 +835,67 @@ test('DSH Client 产物 (lib/client.js): 5 大原生插槽注册（含对话界�
   assert.ok(slotNames.includes('conversation.input.left'));
   assert.ok(slotNames.includes('conversation.session.header.utilities'));
   assert.ok(slotNames.includes('sidebar.session.action'));
+  // 新版 DSH 0.3/0.4 渐进增强插槽（不含右侧会话面板分栏）
+  assert.ok(slotNames.includes('sidebar.panellist.trailing'));
+  assert.ok(slotNames.includes('sidebar.session.row.trailing'));
+  assert.ok(slotNames.includes('conversation.chat.assistant-actions'));
+  assert.ok(slotNames.includes('conversation.input.placeholder'));
+  assert.equal(slotNames.includes('conversation.session.panel.section'), false, '保持顶栏轻巧展开胶囊，不在右侧会话面板新增冗余分栏');
 
-  // 验证对话插槽注入 sessionId，且不再暴露多余的自动预取开关或无效打开记忆中心文案
+  // 3) 验证 sidebar.session.action HOC 层必须透传原生 children（新建对话按钮）并适配 wide 展开/折叠态
+  const sidebarActionSlot = registeredSlots.find((s) => s.meta.name === 'sidebar.session.action');
+  const nativeNewChatBtn = { type: 'button', props: { id: 'native-new-session' } };
+  const wideTree = sidebarActionSlot.Comp({ children: nativeNewChatBtn, wide: true });
+  assert.equal(wideTree.type, fakeReact.Fragment, 'HOC 层应使用 Fragment 避免引入额外布局盒');
+  assert.equal(wideTree.props.children[0], nativeNewChatBtn, '必须原样透传原生新建对话按钮 children');
+  assert.ok(String(wideTree.props.children[1]?.props?.className || '').includes('is-wide'));
+  const railTree = sidebarActionSlot.Comp({ children: nativeNewChatBtn, wide: false });
+  assert.equal(railTree.props.children[0], nativeNewChatBtn, '折叠态也必须保留原生新建对话图标按钮');
+  assert.ok(String(railTree.props.children[1]?.props?.className || '').includes('is-collapsed'));
+
+  // 4) 验证 sidebar.panellist 图标响应宿主传入的 size
+  const panelIconSlot = registeredSlots.find((s) => s.meta.name === 'sidebar.panellist');
+  const iconEl = panelIconSlot.Comp({ size: 20, active: true });
+  assert.equal(iconEl.props.width, 20);
+  assert.equal(iconEl.props.height, 20);
+
+  // 5) 验证对话插槽注入 sessionId 与 onOpenCenter
   const heroSlot = registeredSlots.find((s) => s.meta.name === 'conversation.hero.options');
   assert.equal(heroSlot.meta.inject('sess-123').sessionId, 'sess-123');
   const composerSlot = registeredSlots.find((s) => s.meta.name === 'conversation.input.left');
   assert.equal(composerSlot.meta.inject('sess-123').sessionId, 'sess-123');
+  const recallSlot = registeredSlots.find((s) => s.meta.name === 'conversation.session.header.utilities');
+  const recallInjected = recallSlot.meta.inject('sess-123');
+  assert.equal(recallInjected.sessionId, 'sess-123');
+  recallInjected.onOpenCenter();
+  assert.equal(selectedPanel, 'palimpsest-memory');
+
+  // 6) 验证旧版 DSH 仅支持核心 6 槽位时，新版可选插槽静默跳过且不影响主功能加载
+  const legacySlotNames = new Set([
+    'main',
+    'sidebar.panellist',
+    'conversation.hero.options',
+    'conversation.input.left',
+    'conversation.session.header.utilities',
+    'sidebar.session.action',
+  ]);
+  const legacyRegistered = [];
+  exports.apply({
+    ...mockClientCtx,
+    slots: {
+      inject(slotName, fn) {
+        if (!legacySlotNames.has(slotName)) return () => {};
+        return fn();
+      },
+      register(meta, Comp) {
+        if (!legacySlotNames.has(meta.name)) throw new Error(`slot "${meta.name}" is not declared`);
+        legacyRegistered.push(meta.name);
+        return () => {};
+      },
+    },
+  });
+  assert.equal(legacyRegistered.length, 6, '旧版宿主下核心 6 个插槽应全部正常加载且零报错');
+
   assert.ok(!clientCode.includes('每轮自动联想预取'), '不应再向用户暴露奇怪的自动联想预取开关');
   assert.ok(!clientCode.includes('打开记忆中心管理记忆体'), '对话框中不应再包含多余的打开记忆中心按钮');
   assert.ok(clientCode.includes('.plm-modal-backdrop') && clientCode.includes('--plm-elevated'), 'Portal 弹窗必须继承 --plm-* 主题变量');
@@ -900,6 +1035,279 @@ test('记忆链接与真召回回归: 根 MEMORY.md 全图谱连通、过滤目�
     assert.ok(bigRead.content.includes('已安全截取 L1-L120'));
 
     harness.disposeAll();
+  } finally {
+    if (prevState === undefined) delete process.env.PALIMPSEST_STATE_DIR;
+    else process.env.PALIMPSEST_STATE_DIR = prevState;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DSH 0.3.x / 0.4.0-alpha.1 新契约回归: tools.include 隔离、isConcurrencySafe/host/presentCall、Workspace v3、browse 目录与 auxiliaryModel', async () => {
+  const dir = makeTempDir();
+  const prevState = process.env.PALIMPSEST_STATE_DIR;
+  process.env.PALIMPSEST_STATE_DIR = dir;
+
+  try {
+    const hostMod = await import(`../lib/index.js?v=dsh04-${Date.now()}`);
+    const { listDshWorkspaces, writeConversationToDshSession } = await import('../core/memory/chat-importer.mjs');
+    const { pickFastModelRoute } = await import('../core/memory/micro-scribe.mjs');
+
+    // 1) 模拟 DSH 0.3.x / 0.4.x 的新版 ToolsService（支持 include()，无 { when }）
+    const cleanups = [];
+    const includedSources = [];
+    const fetchRoutes = new Map();
+    const wsDirA = fs.realpathSync(fs.mkdtempSync(path.join(dir, 'ws-a-')));
+    const wsDirExtra = fs.realpathSync(fs.mkdtempSync(path.join(dir, 'ws-extra-')));
+    const attachedLog = [];
+    const envRecords = new Map([
+      ['env-1', { id: 'env-1', resources: [{ kind: 'dir', path: wsDirA }] }],
+      ['env-2', { id: 'env-2', resources: [{ kind: 'dir', path: wsDirA }, { kind: 'dir', path: wsDirExtra }] }],
+    ]);
+    // 严格模拟 Workspace v3：工作区对象不再包含 .path 属性，且两个工作区共享同一主目录
+    const wsEntities = [
+      {
+        id: 'ws-1',
+        title: '主目录工作区 A',
+        defaultEnvironmentId: 'env-1',
+        async attachSession(sid) {
+          attachedLog.push({ wsId: 'ws-1', sid });
+        },
+      },
+      {
+        id: 'ws-2',
+        title: '多目录工作区 B',
+        defaultEnvironmentId: 'env-2',
+        async attachSession(sid) {
+          attachedLog.push({ wsId: 'ws-2', sid });
+        },
+      },
+    ];
+    const mockWorkspaceRegistryV3 = {
+      environments: {
+        get: (id) => envRecords.get(id),
+        mainDirectory: (id) => {
+          const rec = envRecords.get(id);
+          if (!rec) throw new Error(`unknown env ${id}`);
+          return rec.resources[0].path;
+        },
+      },
+      list: () => wsEntities,
+      get: (id) => wsEntities.find((w) => w.id === id),
+      resolveByPath: async (p) => wsEntities.find((w) => envRecords.get(w.defaultEnvironmentId)?.resources[0]?.path === p),
+      archivedSessionIds: [],
+    };
+
+    const createdDirs = [];
+    const mockBrowsePicker = {
+      capability: () => ({
+        kind: 'browse',
+        async list(p) {
+          const target = p || wsDirA;
+          return {
+            path: target,
+            home: wsDirA,
+            crumbs: [{ name: path.basename(target), path: target, hidden: false }],
+            entries: [{ name: 'sub-folder', path: path.join(target, 'sub-folder'), hidden: false }],
+            truncated: false,
+          };
+        },
+        async createDirectory(parent, name) {
+          const created = path.join(parent, name);
+          createdDirs.push(created);
+          return created;
+        },
+      }),
+    };
+
+    const mockAuxModel = {
+      previewAutomatic(catalog) {
+        if (catalog.get('deepseek-account')?.some((m) => m.id === 'deepseek-flash')) {
+          return { provider: 'deepseek-account', model: 'deepseek-flash' };
+        }
+        return 'primary';
+      },
+    };
+
+    const mockLlm = {
+      listProviders: () => [
+        { id: 'deepseek-official', name: 'DeepSeek API' },
+        { id: 'deepseek-account', name: 'DeepSeek Account' },
+      ],
+      async listModels(pid) {
+        if (pid === 'deepseek-official') return [{ id: 'deepseek-flash', name: 'Flash API' }];
+        if (pid === 'deepseek-account') return [{ id: 'deepseek-flash', name: 'Flash Account' }];
+        return [];
+      },
+    };
+
+    const mockCtx = {
+      logger: { warn() {}, info() {} },
+      llm: mockLlm,
+      auxiliaryModel: mockAuxModel,
+      workspaceRegistry: mockWorkspaceRegistryV3,
+      directoryPicker: mockBrowsePicker,
+      effect(fn) {
+        const dispose = fn();
+        if (typeof dispose === 'function') cleanups.push(dispose);
+        return () => dispose?.();
+      },
+      on() {
+        return () => {};
+      },
+      inject(services, cb) {
+        if (services.every((s) => mockCtx[s] !== undefined)) cb(mockCtx);
+      },
+      systemPrompt: {
+        section: () => () => {},
+        context: () => () => {},
+      },
+      tools: {
+        include(source) {
+          includedSources.push(source);
+          return () => {
+            const idx = includedSources.indexOf(source);
+            if (idx >= 0) includedSources.splice(idx, 1);
+          };
+        },
+        register() {
+          throw new Error('当宿主支持 tools.include() 时不应走旧版 register(def, { when })');
+        },
+      },
+      connection: {
+        fetch: {
+          register(route) {
+            fetchRoutes.set(route.path, route);
+            return async () => fetchRoutes.delete(route.path);
+          },
+        },
+      },
+    };
+
+    hostMod.apply(mockCtx, { memoryDir: path.join(dir, 'memory') });
+    const route = fetchRoutes.get('/api/palimpsest/rpc');
+    assert.ok(route);
+    assert.equal(includedSources.length, 1, '应通过 ctx.tools.include() 注册动态工具源');
+
+    const source = includedSources[0];
+    const unscopedTools = source.getAll();
+    assert.equal(unscopedTools.length, 8, '无作用域视图必须返回全部 8 个记忆工具');
+    for (const def of unscopedTools) {
+      assert.equal(def.host, 'independent', `工具 ${def.name} 必须声明 host: "independent" 以兼容 SSH 远端执行主机`);
+      assert.equal(typeof def.presentCall, 'function', `工具 ${def.name} 应提供 presentCall`);
+      assert.equal(typeof def.presentResult, 'function', `工具 ${def.name} 应提供 presentResult`);
+    }
+    for (const readOnlyName of ['palimpsest_memory_search', 'palimpsest_memory_read', 'palimpsest_memory_lint']) {
+      const def = source.get(readOnlyName);
+      assert.equal(def.isConcurrencySafe?.({}), true, `只读工具 ${readOnlyName} 必须声明 isConcurrencySafe`);
+    }
+
+    // 验证 Diff 卡片（包含 Web UI 所需的 output.presentationMeta.diffs 数组）与搜索卡片呈现
+    const writeDef = source.get('palimpsest_memory_write');
+    const writeCallView = writeDef.presentCall({ path: 'notes/demo.md', content: '# Demo\nhello' });
+    assert.equal(writeCallView.card, 'diff');
+    assert.equal(writeCallView.diffs[0].path, 'notes/demo.md');
+    const writeMeta = writeDef.output.presentationMeta(
+      { path: 'notes/demo.md', content: '# Demo\nhello' },
+      { path: 'notes/demo.md', bodyName: '默认记忆助手', previousContent: '# Old\n' }
+    );
+    assert.deepEqual(writeMeta.diffs, [{ path: 'notes/demo.md', oldText: '# Old\n', newText: '# Demo\nhello' }]);
+    const writeNewMeta = writeDef.output.presentationMeta(
+      { path: 'notes/new.md', content: '# New\n' },
+      { path: 'notes/new.md', bodyName: '默认记忆助手', previousContent: null }
+    );
+    assert.deepEqual(writeNewMeta.diffs, [{ path: 'notes/new.md', oldText: null, newText: '# New\n' }]);
+    const editDef = source.get('palimpsest_memory_edit');
+    const editMeta = editDef.output.presentationMeta(
+      { path: 'notes/demo.md', old_string: 'hello', new_string: 'world' },
+      { path: 'notes/demo.md' }
+    );
+    assert.deepEqual(editMeta.diffs, [{ path: 'notes/demo.md', oldText: 'hello', newText: 'world' }]);
+    const searchDef = source.get('palimpsest_memory_search');
+    const searchResultView = searchDef.presentResult(
+      { query: '数据库选型' },
+      { isError: false, content: [], meta: { query: '数据库选型', count: 3 } }
+    );
+    assert.ok(searchResultView.title.includes('命中 3 条'));
+
+    // 无记忆模式作用域彻底隐藏全部工具；精简 Agent 句柄（仅含 id + ctx）也正确隔离；非会话 preset 作用域保留全部工具
+    await callFetchRpc(route, 'session:setState', { sessionId: 'sess-stateless-v4', mode: 'stateless' });
+    const statelessAgent = { id: 'lead', session: { id: 'sess-stateless-v4' } };
+    const minimalStatelessAgent = { id: 'sess-stateless-v4', ctx: {} };
+    const memoryAgent = { id: 'lead', session: { id: 'sess-memory-v4' } };
+    const presetScope = { kind: 'preset', id: 'standard' };
+    assert.deepEqual(source.getAll(statelessAgent), [], '无记忆会话经 tools.include() 必须返回空工具列表');
+    assert.deepEqual(source.getAll(minimalStatelessAgent), [], '仅含 id+ctx 的精简 Agent 句柄在无记忆模式下也必须隐藏工具');
+    assert.equal(source.get('palimpsest_memory_search', statelessAgent), undefined);
+    assert.equal(source.getAll(memoryAgent).length, 8, '记忆会话应可见全部 8 个工具');
+    assert.equal(source.getAll(presetScope).length, 8, '非会话 preset 作用域不应被误隐藏');
+
+    // 2) 验证 Workspace v3 多目录列表与按 workspaceId 精确挂载
+    const listedWs = listDshWorkspaces({ workspaceRegistry: mockWorkspaceRegistryV3 });
+    assert.equal(listedWs.length, 2, 'Workspace v3 无 .path 属性时仍应正确解析全部工作区');
+    assert.equal(listedWs[1].id, 'ws-2');
+    assert.equal(listedWs[1].path, wsDirA);
+    assert.equal(listedWs[1].directoryCount, 2, '多目录工作区应正确报告目录数量');
+
+    const mockPersistence = {
+      async create() {
+        return {
+          async append() {},
+          async flush() {},
+          async close() {},
+        };
+      },
+    };
+    const written = await writeConversationToDshSession(
+      { sessionPersistence: mockPersistence, workspaceRegistry: mockWorkspaceRegistryV3 },
+      {
+        id: 'conv-v3-ws2',
+        title: 'Workspace v3 测试对话',
+        createdAt: '2026-12-23T10:00:00.000Z',
+        messages: [
+          { role: 'user', text: '测试挂载到第二个同主目录工作区' },
+          { role: 'assistant', text: '收到' },
+        ],
+      },
+      wsDirA,
+      { workspaceId: 'ws-2' }
+    );
+    assert.equal(written.workspaceId, 'ws-2');
+    assert.equal(attachedLog.at(-1)?.wsId, 'ws-2', '多个工作区共享主目录时应按 workspaceId 精确挂载');
+
+    // 3) 验证 directoryPicker browse 模式与内置目录浏览 RPC
+    const wsRpc = await callFetchRpc(route, 'import:listWorkspaces', {});
+    assert.equal(wsRpc.ok, true);
+    assert.equal(wsRpc.result.directoryPickerMode, 'browse');
+    assert.equal(wsRpc.result.canPickDirectory, true);
+    const dirList = await callFetchRpc(route, 'directory:list', {});
+    assert.equal(dirList.ok, true);
+    assert.equal(dirList.result.entries[0].name, 'sub-folder');
+    const dirCreate = await callFetchRpc(route, 'directory:create', { path: wsDirA, name: 'imports-new' });
+    assert.equal(dirCreate.ok, true);
+    assert.equal(createdDirs[0], path.join(wsDirA, 'imports-new'));
+    for (const badName of ['.', '..', 'a/b', 'a\\b']) {
+      const badCreate = await callFetchRpc(route, 'directory:create', { path: wsDirA, name: badName });
+      assert.equal(badCreate.ok, false, `directory:create 必须拒绝非法目录名 ${badName}`);
+    }
+    const pickErr = await callFetchRpc(route, 'import:pickDirectory', {});
+    assert.equal(pickErr.ok, false, 'browse 模式下不应误调本机弹窗');
+
+    // 4) 验证 auxiliaryModel.previewAutomatic 优先推荐账号 Flash
+    const pickedRoute = await pickFastModelRoute({ llm: mockLlm, auxiliaryModel: mockAuxModel });
+    assert.deepEqual(pickedRoute, { provider: 'deepseek-account', model: 'deepseek-flash' });
+
+    // 5) 验证 sessions:bindings 与 badge:summary 轻量聚合 RPC
+    await callFetchRpc(route, 'session:setState', { sessionId: 'sess-bound-dot', mode: 'body', bodyId: 'default' });
+    await callFetchRpc(route, 'curator:addFeedback', { bodyId: 'default', issue: '测试语气偏正式', sessionId: 'sess-bound-dot' });
+    const bindingsRpc = await callFetchRpc(route, 'sessions:bindings', {});
+    assert.equal(bindingsRpc.ok, true);
+    assert.equal(bindingsRpc.result.bindings['sess-bound-dot']?.mode, 'body');
+    assert.equal(bindingsRpc.result.bindings['sess-stateless-v4']?.mode, 'stateless');
+    const badgeRpc = await callFetchRpc(route, 'badge:summary', {});
+    assert.equal(badgeRpc.ok, true);
+    assert.equal(badgeRpc.result.pendingFeedbackCount, 1);
+
+    for (const fn of cleanups) fn();
   } finally {
     if (prevState === undefined) delete process.env.PALIMPSEST_STATE_DIR;
     else process.env.PALIMPSEST_STATE_DIR = prevState;

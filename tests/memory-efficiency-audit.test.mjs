@@ -438,7 +438,7 @@ test('无记忆根因人设诊疗深化: 案发现场抓拍、反禁令补丁自
             },
           ],
           changes: [{ type: 'soften', file: 'persona.md', explanation: '移除绝对化指令，改为按场景自然切换' }],
-          fileUpdates: [{ path: 'persona.md', content: callCount === 1 ? badPatchPersona : goodPersona }],
+          fileUpdates: [{ path: 'persona.md', mode:'patch', edits:[{oldString:originalPersona.split('\n').slice(-2).join('\n'), newString:(callCount === 1 ? badPatchPersona : goodPersona).split('\n').slice(5).join('\n')}] }],
         });
         return {
           async *[Symbol.asyncIterator]() {
@@ -477,6 +477,7 @@ test('无记忆根因人设诊疗深化: 案发现场抓拍、反禁令补丁自
 
     // 模拟真实对话产生案发现场（用户倾诉 + 当轮召回 overtime.md + AI 说教回复）
     await runtime.prefetchForUserMessage('sess-audit', '今天加班累死了，真不想动');
+    runtime.manager.recallCooldownBySession.get('sess-audit').evidence.push({path:'persona.md',snippet:originalPersona});
     await runtime.onAssistantMessage('sess-audit', '你应该先反思一下时间管理效率低下的逻辑漏洞。');
 
     // 第 1 条反馈：自动抓拍案发现场，未达阈值(2)不自动触发诊疗
@@ -664,7 +665,7 @@ test('格式检查自动修复回归: autoFixLint 自动修复归档导致的相
   }
 });
 
-test('全文件联动人设松绑: 两阶段按需取证 + 多文件精准 patch/create + 按文件勾选选择性采纳', async () => {
+test('按召回范围限制补读和新建 + 多文件精准 patch + 按文件勾选选择性采纳', async () => {
   const dir = makeTmpDir();
   try {
     let round = 0;
@@ -674,14 +675,9 @@ test('全文件联动人设松绑: 两阶段按需取证 + 多文件精准 patch
         round += 1;
         const userText = req.messages?.[0]?.content?.[0]?.text || '';
         let payload;
-        if (round === 1) {
-          assert.ok(userText.includes('reference/topics/debate-habit.md'), '初次扫描应提供外部记忆目录清单');
-          payload = JSON.stringify({
-            needMoreFiles: ['reference/topics/debate-habit.md'],
-            reason: '需要核查辩论习惯主题页是否过度强化了抬杠倾向',
-          });
-        } else {
-          assert.ok(userText.includes('每次聊天都必须反驳三次'), '第 2 轮应自动展开模型请求的外部取证文件');
+        {
+          assert.ok(!userText.includes('喜欢晚上喝热拿铁'));
+          assert.ok(userText.includes('每次聊天都必须反驳三次'));
           payload = JSON.stringify({
             summary: '查明 persona.md 僵硬条款、human.md 刻板标签与外部主题页叠加导致说教，已联动重构并新建 style.md。',
             rootCauses: [
@@ -764,29 +760,29 @@ test('全文件联动人设松绑: 两阶段按需取证 + 多文件精准 patch
     );
     await inst.index.syncFromRepo(inst.repo);
 
+    await runtime.manager.addFeedback(bodyId,{issue:'反驳',evidenceSnapshot:{recalled:[
+      {path:'human.md',snippet:'- 用户永远喜欢被直接挑刺和逐帧反驳。'},
+      {path:'reference/topics/debate-habit.md',snippet:'每次聊天都必须反驳三次。'}
+    ]}});
     const proposal = await runtime.handleRpc('curator:runAudit', {
       bodyId,
       userNote: '最近聊天太爱反驳我了',
       applyMode: 'proposal',
     });
 
-    assert.equal(round, 2, '应自动执行两阶段按需取证');
-    assert.deepEqual(proposal.inspectedExtraFiles, ['reference/topics/debate-habit.md']);
+    assert.equal(round, 1);
+    assert.deepEqual(proposal.inspectedExtraFiles, []);
     assert.equal(proposal.status, 'pending_review');
-    assert.equal(proposal.proposedUpdates.length, 4);
-    assert.equal(proposal.proposedUpdates.find((u) => u.path === 'style.md')?.action, 'create');
-    assert.equal(proposal.proposedUpdates.find((u) => u.path === 'human.md')?.action, 'patch');
+    assert.deepEqual(proposal.proposedUpdates.map(u => u.path), ['human.md','reference/topics/debate-habit.md']);
     assert.equal(proposal.rootCauses[0].verified, true);
-
-    // 仅勾选采纳 persona.md / style.md / human.md，暂不采纳 debate-habit.md
     const applied = await runtime.handleRpc('curator:applyAuditReport', {
       bodyId,
       reportId: proposal.id,
-      selectedPaths: ['persona.md', 'style.md', 'human.md'],
+      selectedPaths: ['human.md'],
     });
     assert.equal(applied.status, 'applied');
     assert.deepEqual(applied.skippedPaths, ['reference/topics/debate-habit.md']);
-    assert.ok(inst.repo.readFile('style.md').raw.includes('日常闲聊轻松自然'), '应成功新建 style.md');
+    assert.ok(inst.repo.readFile('persona.md').raw.includes('始终保持强硬挑刺'));
     const humanAfter = inst.repo.readFile('human.md').raw;
     assert.ok(humanAfter.includes('喜欢晚上喝热拿铁'), 'patch 模式应 100% 保留 human.md 其他宝贵段落');
     assert.ok(humanAfter.includes('日常放松时偏好自然聊天'), 'human.md 刻板标签应被局部软化');

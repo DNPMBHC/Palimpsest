@@ -9,7 +9,7 @@ export async function planOrganization(repo, ask, offset = 0) {
   const files = list(repo);
   const eligible = files.filter(f => f.tier !== 'core' && !isIndex(f.path)
     && /^(projects|relationship|reference\/(people|topics))\//i.test(f.path)
-    && !f.meta?.sensitive && f.chars <= 9000 && f.bodyChars > 0)
+    && !f.meta?.split_type && !f.meta?.sensitive && f.chars <= 9000 && f.bodyChars > 0)
     .sort((a,b) => a.chars - b.chars || a.path.localeCompare(b.path));
   if (!eligible.length) throw new Error('没有可整理的普通主题、人物、关系或项目文档');
   const start = Math.max(0, Math.floor(Number(offset) || 0)) % eligible.length;

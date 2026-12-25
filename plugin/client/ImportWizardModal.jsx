@@ -1,12 +1,188 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { DshPortal, isWindowsTitlebarNow, useDshDarkMode, useDshMobile } from './dsh-compat.jsx';
 import { createImportJobPoller } from './import-job-poller.mjs';
 import ImportAnalysisPreview from './ImportAnalysisPreview.jsx';
 import ImportHistoryPanel from './ImportHistoryPanel.jsx';
 import { useAsyncSafe } from './useAsyncSafe.js';
 import { requestRpc } from './rpc.js';
 import { palimpsestRpc, palimpsestUpload } from './rpc.js';
-import { getActiveCenterBodyId, getBodiesSnapshot, refreshBodies } from './store.js';
+import { getActiveCenterBodyId, getBodiesSnapshot, refreshBadgeSummary, refreshBodies } from './store.js';
+
+/**
+ * 远程 Web / Linux 无桌面环境内置目录浏览器（基于 DSH 0.2.3+ directoryPicker browse 原语）
+ */
+function DirectoryBrowserModal({
+  title = '选择文件夹',
+  initialPath = '',
+  darkMode = false,
+  onSelect,
+  onClose,
+}) {
+  const [listing, setListing] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [showHidden, setShowHidden] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [newName, setNewName] = useState('');
+
+  const loadDir = useCallback(async (targetPath = '', { fallbackHome = false } = {}) => {
+    setLoading(true);
+    setError('');
+    try {
+      const data = await palimpsestRpc('directory:list', { path: targetPath || undefined });
+      setListing(data);
+    } catch (err) {
+      if (fallbackHome && targetPath) {
+        try {
+          const homeData = await palimpsestRpc('directory:list', {});
+          setListing(homeData);
+          setError(`未找到默认目录「${targetPath}」，已切换至主目录`);
+          return;
+        } catch {
+          // 继续显示原始错误
+        }
+      }
+      setError(err?.message || '读取目录列表失败');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const startPath = initialPath && !initialPath.startsWith('~') ? initialPath : '';
+    loadDir(startPath, { fallbackHome: Boolean(startPath) });
+  }, [initialPath, loadDir]);
+
+  const handleCreateDir = async (e) => {
+    e?.preventDefault?.();
+    const clean = newName.trim();
+    if (!clean || !listing?.path || creating) return;
+    if (clean === '.' || clean === '..' || /[/\\]/.test(clean)) {
+      setError('文件夹名称只能是单个目录名，不能包含 / 或 \\ 或为 . / ..');
+      return;
+    }
+    setCreating(true);
+    setError('');
+    try {
+      const res = await palimpsestRpc('directory:create', { path: listing.path, name: clean });
+      setNewName('');
+      await loadDir(res?.path || listing.path);
+    } catch (err) {
+      setError(err?.message || '创建文件夹失败');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const visibleEntries = useMemo(() => {
+    const list = listing?.entries || [];
+    return showHidden ? list : list.filter((e) => !e.hidden);
+  }, [listing, showHidden]);
+
+  return (
+    <div
+      className="plm-modal-backdrop plm-dir-backdrop"
+      data-plm-theme={darkMode ? 'dark' : 'light'}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose?.();
+      }}
+    >
+      <div className="plm-modal plm-dir-browser" role="dialog" aria-modal="true" aria-label={title}>
+        <div className="plm-modal-head">
+          <div className="plm-modal-head-row">
+            <span className="plm-modal-title">{title}</span>
+            <button type="button" className="plm-btn plm-btn-sm" onClick={onClose}>
+              取消
+            </button>
+          </div>
+          {listing?.crumbs?.length > 0 && (
+            <div className="plm-dir-crumbs">
+              {listing.home && (
+                <button
+                  type="button"
+                  className="plm-dir-crumb"
+                  onClick={() => loadDir(listing.home)}
+                >
+                  主目录
+                </button>
+              )}
+              {listing.crumbs.map((c, idx) => (
+                <React.Fragment key={c.path}>
+                  <span className="plm-dir-sep">/</span>
+                  <button
+                    type="button"
+                    className={`plm-dir-crumb ${idx === listing.crumbs.length - 1 ? 'active' : ''}`}
+                    onClick={() => loadDir(c.path)}
+                  >
+                    {c.name}
+                  </button>
+                </React.Fragment>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="plm-dir-body">
+          {error && <div className="plm-danger-box">{error}</div>}
+          {loading ? (
+            <div className="plm-dir-empty">正在读取目录…</div>
+          ) : visibleEntries.length === 0 ? (
+            <div className="plm-dir-empty">当前目录下没有子文件夹</div>
+          ) : (
+            <div className="plm-dir-list">
+              {visibleEntries.map((entry) => (
+                <button
+                  key={entry.path}
+                  type="button"
+                  className="plm-dir-row"
+                  onClick={() => loadDir(entry.path)}
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
+                    <path d="M2.2 4.2a1 1 0 011-1h3.2l1.2 1.4h5.2a1 1 0 011 1v6.2a1 1 0 01-1 1H3.2a1 1 0 01-1-1V4.2z" />
+                  </svg>
+                  <span className="plm-dir-row-name">{entry.name}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <form className="plm-dir-new" onSubmit={handleCreateDir}>
+          <input
+            className="plm-input"
+            style={{ flex: 1 }}
+            placeholder="新建子文件夹名称…"
+            value={newName}
+            disabled={creating || !listing?.path}
+            onChange={(e) => setNewName(e.target.value)}
+          />
+          <button type="submit" className="plm-btn plm-btn-sm" disabled={creating || !newName.trim() || !listing?.path}>
+            {creating ? '创建中…' : '新建'}
+          </button>
+        </form>
+
+        <div className="plm-dir-foot">
+          <label className="plm-dir-toggle">
+            <input
+              type="checkbox"
+              checked={showHidden}
+              onChange={(e) => setShowHidden(e.target.checked)}
+            />
+            <span>显示隐藏文件夹</span>
+          </label>
+          <button
+            type="button"
+            className="plm-btn plm-btn-primary plm-btn-sm"
+            disabled={!listing?.path}
+            onClick={() => listing?.path && onSelect?.(listing.path)}
+          >
+            选择当前目录
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function formatDateShort(iso) {
   if (!iso) return '未知时间';
@@ -24,7 +200,17 @@ function formatArchiveLabel(fmt) {
   return '';
 }
 
-export default function ImportWizardModal({ initialBodyId = '', onClose, onCompleted }) {
+export default function ImportWizardModal({
+  initialBodyId = '',
+  useDocumentPortal,
+  useTheme,
+  useMobile,
+  useMediaQuery,
+  onClose,
+  onCompleted,
+}) {
+  const darkMode = useDshDarkMode(useTheme);
+  const isMobile = useDshMobile(useMobile, useMediaQuery);
   const [step, setStep] = useState(1); // 1: 选择来源 | 2: 挑选对话 | 3: 导入与提取
   const [bodies, setBodies] = useState(() => getBodiesSnapshot().bodies || []);
   const [targetBodyId, setTargetBodyId] = useState(() => initialBodyId || getActiveCenterBodyId());
@@ -35,8 +221,11 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
   const [archiveInspect, setArchiveInspect] = useState(null);
   const [archiveMode, setArchiveMode] = useState(false);
   const [canPickDirectory, setCanPickDirectory] = useState(false);
+  const [directoryPickerMode, setDirectoryPickerMode] = useState('none'); // native | browse | none
+  const [dirBrowserState, setDirBrowserState] = useState(null); // { target: 'workspace' | 'archive', title, initialPath, autoInspect }
   const [pickingDir, setPickingDir] = useState(false);
   const [workspaceMode, setWorkspaceMode] = useState('existing'); // existing | custom
+  const [workspaceId, setWorkspaceId] = useState('');
   const [workspaceCwd, setWorkspaceCwd] = useState('');
   const [customWorkspaceDir, setCustomWorkspaceDir] = useState('');
   const [dragActive, setDragActive] = useState(false);
@@ -179,26 +368,37 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
         setArchiveDir(fallbackArch);
         setCustomWorkspaceDir(fallbackDir);
         setCanPickDirectory(Boolean(res?.canPickDirectory));
+        setDirectoryPickerMode(res?.directoryPickerMode || (res?.canPickDirectory ? 'native' : 'none'));
         if (fallbackArch) {
           const info = await palimpsestRpc('import:inspectArchive', { archiveDir: fallbackArch }, { signal }).catch(() => null);
           if (isCurrent() && info?.exists && info?.completedSegments > 0) setArchiveInspect(info);
         }
         const normDir = (p) => String(p || '').trim().replace(/\/+$/, '');
         let savedCwd = '';
-        try { savedCwd = normDir(window.localStorage?.getItem('palimpsest:lastWorkspaceCwd') || ''); } catch { /* ignore */ }
-        const matchedSaved = savedCwd ? ws.find((w) => normDir(w.path) === savedCwd) : null;
+        let savedWsId = '';
+        try {
+          savedCwd = normDir(window.localStorage?.getItem('palimpsest:lastWorkspaceCwd') || '');
+          savedWsId = String(window.localStorage?.getItem('palimpsest:lastWorkspaceId') || '').trim();
+        } catch { /* ignore */ }
+        const matchedSaved =
+          (savedWsId ? ws.find((w) => w.id === savedWsId) : null) ||
+          (savedCwd ? ws.find((w) => normDir(w.path) === savedCwd) : null);
         const firstValid = matchedSaved || ws.find((w) => w.exists !== false) || ws[0];
         if (matchedSaved?.path) {
           setWorkspaceMode('existing');
+          setWorkspaceId(matchedSaved.id || '');
           setWorkspaceCwd(matchedSaved.path);
         } else if (savedCwd) {
           setWorkspaceMode('custom');
+          setWorkspaceId('');
           setCustomWorkspaceDir(savedCwd);
         } else if (firstValid?.path) {
           setWorkspaceMode('existing');
+          setWorkspaceId(firstValid.id || '');
           setWorkspaceCwd(firstValid.path);
         } else {
           setWorkspaceMode('custom');
+          setWorkspaceId('');
           setWorkspaceCwd(fallbackDir);
         }
       } else {
@@ -213,11 +413,16 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
     const onKey = (e) => {
       if (e.key !== 'Escape') return;
       e.preventDefault();
+      // 子目录浏览器打开时优先只关闭子弹窗，不连带关闭整个导入向导
+      if (dirBrowserState) {
+        setDirBrowserState(null);
+        return;
+      }
       requestClose();
     };
     document.addEventListener('keydown', onKey, true);
     return () => document.removeEventListener('keydown', onKey, true);
-  }, [requestClose]);
+  }, [dirBrowserState, requestClose]);
 
   const jobId = job?.id || '';
   const jobStatus = job?.status || '';
@@ -234,7 +439,12 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
         if (latest.status !== 'running' || !latest.pauseRequested) setPausing(false);
         if (!['running', 'paused'].includes(latest.status)) setCancelling(false);
         if (latest.status === 'done') onCompletedRef.current?.(latest.result);
-        if (['done', 'error', 'cancelled'].includes(latest.status) && ['running', 'paused'].includes(previousStatus)) loadRecentAnalyses();
+        if (['done', 'error', 'cancelled'].includes(latest.status) && ['running', 'paused'].includes(previousStatus)) {
+          loadRecentAnalyses();
+          refreshBadgeSummary().catch(() => {});
+        } else if (latest.status === 'paused' && previousStatus !== 'paused') {
+          refreshBadgeSummary().catch(() => {});
+        }
       },
       onConnectionChange: ({ connected, error }) => setConnectionError(connected ? '' : error?.message || '连接暂时中断'),
       onMissing: () => {
@@ -516,7 +726,10 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
     });
     try {
       if (effectiveWorkspaceCwd) {
-        try { window.localStorage?.setItem('palimpsest:lastWorkspaceCwd', String(effectiveWorkspaceCwd).replace(/\/+$/, '')); } catch { /* ignore */ }
+        try {
+          window.localStorage?.setItem('palimpsest:lastWorkspaceCwd', String(effectiveWorkspaceCwd).replace(/\/+$/, ''));
+          window.localStorage?.setItem('palimpsest:lastWorkspaceId', workspaceMode === 'existing' ? workspaceId : '');
+        } catch { /* ignore */ }
       }
       const started = await palimpsestRpc('import:startExtract', {
         bodyId: targetBodyId || undefined,
@@ -527,6 +740,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
         sessionPlans: plansPayload,
         extractToMemory: planStats.extractCount > 0,
         saveToDshSessions: planStats.saveDshCount > 0,
+        workspaceId: workspaceMode === 'existing' ? (workspaceId || undefined) : undefined,
         workspaceCwd: effectiveWorkspaceCwd || undefined,
         archiveDir: archiveDir.trim() || defaultArchiveDir,
         modelOverride,
@@ -534,6 +748,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
       if (!isCurrent()) return;
       setConnectionError('');
       setJob(started);
+      refreshBadgeSummary().catch(() => {});
       if (started.status === 'done') {
         onCompletedRef.current?.(started.result);
         loadRecentAnalyses();
@@ -552,6 +767,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
       const latest = await palimpsestRpc('import:pauseJob', { jobId: job.id }, { signal });
       if (!isCurrent()) return;
       setJob(latest);
+      refreshBadgeSummary().catch(() => {});
       if (['done', 'error', 'cancelled'].includes(latest.status)) loadRecentAnalyses();
     } catch (err) {
       if (isCurrent()) { setError(err?.message || '暂停任务失败'); setPausing(false); }
@@ -565,6 +781,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
       const latest = await palimpsestRpc('import:resumeJob', { jobId: job.id }, { signal });
       if (!isCurrent()) return;
       setJob(latest);
+      refreshBadgeSummary().catch(() => {});
     } catch (err) {
       if (!isCurrent()) return;
       setError(err?.message || '恢复任务失败');
@@ -583,6 +800,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
       const latest = await palimpsestRpc('import:cancelJob', { jobId: job.id }, { signal });
       if (!isCurrent()) return;
       setJob(latest);
+      refreshBadgeSummary().catch(() => {});
       if (['done', 'error', 'cancelled'].includes(latest.status)) loadRecentAnalyses();
     } catch (err) {
       if (isCurrent()) { setError(err?.message || '取消任务失败'); setCancelling(false); }
@@ -607,6 +825,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
         }, { signal });
         if (!isCurrent()) return;
         setJob(restarted);
+        refreshBadgeSummary().catch(() => {});
         if (restarted.status === 'done') loadRecentAnalyses();
       } else if (archiveMode) {
         setSubmitting(true);
@@ -618,6 +837,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
         }, { signal });
         if (!isCurrent()) return;
         setJob(restarted);
+        refreshBadgeSummary().catch(() => {});
         if (restarted.status === 'done') loadRecentAnalyses();
       } else {
         return await startExtract(true);
@@ -653,6 +873,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
         bodyId: targetBodyId || undefined, modelOverride: resolveModelOverride() }, { signal });
       if (!isCurrent()) return;
       setJob(started);
+      refreshBadgeSummary().catch(() => {});
       if (started.status === 'done') { onCompletedRef.current?.(started.result); loadRecentAnalyses(); }
     } catch (err) { if (isCurrent()) setError(err.message || '恢复分析失败'); }
     finally { if (isCurrent()) setSubmitting(false); }
@@ -681,6 +902,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
       if (!isCurrent()) return;
       setConnectionError('');
       setJob(started);
+      refreshBadgeSummary().catch(() => {});
       if (started.status === 'done') {
         onCompletedRef.current?.(started.result);
         loadRecentAnalyses();
@@ -692,64 +914,98 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
     }
   });
 
-  const handlePickArchiveDirectory = (autoInspect = false) => runAsyncSafe('directory-pick-archive', async ({ signal, isCurrent }) => {
-    if (pickingDir || isJobActive) return;
-    setError('');
-    setPickingDir(true);
-    try {
-      const res = await palimpsestRpc('import:pickDirectory', {
-        prompt: '选择记忆分析实时存档文件夹',
-      }, { signal });
-      if (!isCurrent()) return;
-      if (res?.path) {
-        const picked = String(res.path);
-        setArchiveDir(picked);
-        if (autoInspect) {
-          await handleInspectArchive(picked);
-        }
-      }
-    } catch (err) {
-      if (isCurrent()) setError(err?.message || '无法打开系统文件夹选择窗口，请直接输入文件夹路径');
-    } finally {
-      if (isCurrent()) setPickingDir(false);
+  const applyPickedWorkspacePath = (rawPath) => {
+    const picked = String(rawPath || '').trim().replace(/\/+$/, '') || '/';
+    try { window.localStorage?.setItem('palimpsest:lastWorkspaceCwd', picked); } catch { /* ignore */ }
+    const matched = workspaces.find((w) => String(w.path || '').trim().replace(/\/+$/, '') === picked);
+    if (matched) {
+      setWorkspaceMode('existing');
+      setWorkspaceId(matched.id || '');
+      setWorkspaceCwd(matched.path);
+      try { window.localStorage?.setItem('palimpsest:lastWorkspaceId', matched.id || ''); } catch { /* ignore */ }
+    } else {
+      setWorkspaceMode('custom');
+      setWorkspaceId('');
+      setCustomWorkspaceDir(picked);
+      try { window.localStorage?.setItem('palimpsest:lastWorkspaceId', ''); } catch { /* ignore */ }
     }
-  });
+  };
 
-  const handlePickDirectory = () => runAsyncSafe('directory-pick-workspace', async ({ signal, isCurrent }) => {
-    if (pickingDir || isJobActive) return;
-    setError('');
-    setPickingDir(true);
-    try {
-      const res = await palimpsestRpc('import:pickDirectory', {
-        prompt: '选择导入对话的目标文件夹',
-      }, { signal });
-      if (!isCurrent()) return;
-      if (res?.path) {
-        const picked = String(res.path).trim().replace(/\/+$/, '') || '/';
-        try { window.localStorage?.setItem('palimpsest:lastWorkspaceCwd', picked); } catch { /* ignore */ }
-        const matched = workspaces.find((w) => String(w.path || '').trim().replace(/\/+$/, '') === picked);
-        if (matched) {
-          setWorkspaceMode('existing');
-          setWorkspaceCwd(matched.path);
-        } else {
-          setWorkspaceMode('custom');
-          setCustomWorkspaceDir(picked);
-        }
-      }
-    } catch (err) {
-      if (isCurrent()) setError(err?.message || '无法打开系统文件夹选择窗口，请直接输入文件夹路径');
-    } finally {
-      if (isCurrent()) setPickingDir(false);
+  const handlePickArchiveDirectory = (autoInspect = false) => {
+    if (directoryPickerMode === 'browse') {
+      if (isJobActive) return;
+      setDirBrowserState({
+        target: 'archive',
+        title: '选择记忆分析实时存档文件夹',
+        initialPath: archiveDir || defaultArchiveDir,
+        autoInspect,
+      });
+      return;
     }
-  });
+    return runAsyncSafe('directory-pick-archive', async ({ signal, isCurrent }) => {
+      if (pickingDir || isJobActive) return;
+      setError('');
+      setPickingDir(true);
+      try {
+        const res = await palimpsestRpc('import:pickDirectory', {
+          prompt: '选择记忆分析实时存档文件夹',
+        }, { signal });
+        if (!isCurrent()) return;
+        if (res?.path) {
+          const picked = String(res.path);
+          setArchiveDir(picked);
+          if (autoInspect) {
+            await handleInspectArchive(picked);
+          }
+        }
+      } catch (err) {
+        if (isCurrent()) setError(err?.message || '无法打开系统文件夹选择窗口，请直接输入文件夹路径');
+      } finally {
+        if (isCurrent()) setPickingDir(false);
+      }
+    });
+  };
+
+  const handlePickDirectory = () => {
+    if (directoryPickerMode === 'browse') {
+      if (isJobActive) return;
+      setDirBrowserState({
+        target: 'workspace',
+        title: '选择导入对话的目标文件夹',
+        initialPath: effectiveWorkspaceCwd || defaultImportDir,
+        autoInspect: false,
+      });
+      return;
+    }
+    return runAsyncSafe('directory-pick-workspace', async ({ signal, isCurrent }) => {
+      if (pickingDir || isJobActive) return;
+      setError('');
+      setPickingDir(true);
+      try {
+        const res = await palimpsestRpc('import:pickDirectory', {
+          prompt: '选择导入对话的目标文件夹',
+        }, { signal });
+        if (!isCurrent()) return;
+        if (res?.path) {
+          applyPickedWorkspacePath(res.path);
+        }
+      } catch (err) {
+        if (isCurrent()) setError(err?.message || '无法打开系统文件夹选择窗口，请直接输入文件夹路径');
+      } finally {
+        if (isCurrent()) setPickingDir(false);
+      }
+    });
+  };
 
   const pct = job && Number.isFinite(job.current) && job.total > 0 ? Math.max(0, Math.min(job.status === 'done' ? 100 : 99, Math.round((job.current / job.total) * 100))) : 0;
 
   if (typeof document === 'undefined') return null;
 
-  return createPortal(
+  return (
+    <DshPortal useDocumentPortal={useDocumentPortal}>
     <div
-      className="plm-modal-backdrop"
+      className={`plm-modal-backdrop ${isMobile ? 'is-mobile' : ''}`}
+      data-plm-theme={darkMode ? 'dark' : 'light'}
       onMouseDown={(e) => {
         backdropMouseDownRef.current = e.target === e.currentTarget;
       }}
@@ -762,7 +1018,7 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
       }}
     >
         <div
-        className={`plm-modal plm-modal-wide plm-imp ${step === 3 && job && showAnalysisPreview ? 'plm-modal-analysis' : ''}`}
+        className={`plm-modal plm-modal-wide plm-imp ${isMobile ? 'is-mobile' : ''} ${step === 3 && job && showAnalysisPreview ? 'plm-modal-analysis' : ''}`}
           role="dialog"
           aria-modal="true"
           aria-labelledby="plm-import-modal-title"
@@ -1364,20 +1620,39 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
                         className="plm-select"
                         style={{ flex: 1, background: 'var(--plm-elevated)' }}
                         disabled={job?.status === 'running' || pickingDir}
-                        value={workspaceMode === 'custom' ? '__custom__' : workspaceCwd}
+                        value={
+                          workspaceMode === 'custom'
+                            ? '__custom__'
+                            : workspaceId
+                              ? `ws:${workspaceId}`
+                              : `path:${workspaceCwd}`
+                        }
                         onChange={(e) => {
-                          if (e.target.value === '__custom__') {
+                          const val = e.target.value;
+                          if (val === '__custom__') {
                             setWorkspaceMode('custom');
+                            setWorkspaceId('');
                           } else {
                             setWorkspaceMode('existing');
-                            setWorkspaceCwd(e.target.value);
-                            try { window.localStorage?.setItem('palimpsest:lastWorkspaceCwd', String(e.target.value).replace(/\/+$/, '')); } catch { /* ignore */ }
+                            const matched = val.startsWith('ws:')
+                              ? workspaces.find((w) => w.id === val.slice(3))
+                              : workspaces.find((w) => w.path === val.slice(5));
+                            const nextPath = matched?.path || (val.startsWith('path:') ? val.slice(5) : workspaceCwd);
+                            const nextId = matched?.id || '';
+                            setWorkspaceId(nextId);
+                            setWorkspaceCwd(nextPath);
+                            try {
+                              window.localStorage?.setItem('palimpsest:lastWorkspaceCwd', String(nextPath).replace(/\/+$/, ''));
+                              window.localStorage?.setItem('palimpsest:lastWorkspaceId', nextId);
+                            } catch { /* ignore */ }
                           }
                         }}
                       >
                         {workspaces.map((w) => (
-                          <option key={w.id || w.path} value={w.path}>
-                            {w.title} ({w.path}){w.exists === false ? ' [文件夹已移动，将自动重建]' : ''}
+                          <option key={w.id || w.path} value={w.id ? `ws:${w.id}` : `path:${w.path}`}>
+                            {w.title} ({w.path})
+                            {w.directoryCount > 1 ? ` · ${w.directoryCount} 个目录` : ''}
+                            {w.exists === false ? ' [文件夹已移动，将自动重建]' : ''}
                           </option>
                         ))}
                         <option value="__custom__">+ 自定义文件夹路径（不存在时自动创建并注册工作区）</option>
@@ -1651,33 +1926,67 @@ export default function ImportWizardModal({ initialBodyId = '', onClose, onCompl
           )}
         </div>
       </div>
-    </div>,
-    document.body
+      {dirBrowserState && (
+        <DirectoryBrowserModal
+          title={dirBrowserState.title}
+          initialPath={dirBrowserState.initialPath}
+          darkMode={darkMode}
+          onClose={() => setDirBrowserState(null)}
+          onSelect={(picked) => {
+            const target = dirBrowserState.target;
+            const autoInspect = dirBrowserState.autoInspect;
+            setDirBrowserState(null);
+            if (target === 'archive') {
+              setArchiveDir(picked);
+              if (autoInspect) handleInspectArchive(picked);
+            } else {
+              applyPickedWorkspacePath(picked);
+            }
+          }}
+        />
+      )}
+    </div>
+    </DshPortal>
   );
 }
 
 /**
- * 侧边栏对话操作区（sidebar.session.action）整合入口：与原生左侧导航项对齐
+ * 侧边栏新建对话行（sidebar.session.action）HOC 层：
+ * - 完整透传原生 `children`（新建对话按钮），绝不替换或挤压原生交互
+ * - 展开态（wide=true）：38×38 圆角图标按钮紧贴新建对话右侧
+ * - 折叠态（wide=false）：36×36 图标按钮竖向对齐在新建对话下方（Windows 标题栏折叠态自动避让）
  */
-export function SidebarImportAction() {
+export function SidebarImportAction({ children, wide = true, useDocumentPortal, useTheme, useMobile, useMediaQuery } = {}) {
   const [open, setOpen] = useState(false);
+  const hideInWinCollapsed = !wide && isWindowsTitlebarNow();
 
   return (
     <>
-      <button
-        type="button"
-        className="plm-dsh-sidebar-action"
-        onClick={() => setOpen(true)}
-        title="导入聊天记录（支持挑选特定对话并提取为记忆）"
-      >
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M8 2.5v7.5" />
-          <path d="M5.2 7.2L8 10l2.8-2.8" />
-          <path d="M2.5 11.5v1a1 1 0 001 1h9a1 1 0 001-1v-1" />
-        </svg>
-        <span>导入对话</span>
-      </button>
-      {open && <ImportWizardModal onClose={() => setOpen(false)} />}
+      {children}
+      {!hideInWinCollapsed && (
+        <button
+          type="button"
+          className={`plm-dsh-sidebar-action ${wide ? 'is-wide' : 'is-collapsed'}`}
+          onClick={() => setOpen(true)}
+          title="导入聊天记录（支持挑选对话并提取为记忆）"
+          aria-label="导入聊天记录"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M8 2.5v7.5" />
+            <path d="M5.2 7.2L8 10l2.8-2.8" />
+            <path d="M2.5 11.5v1a1 1 0 001 1h9a1 1 0 001-1v-1" />
+          </svg>
+        </button>
+      )}
+      {open && (
+        <ImportWizardModal
+          useDocumentPortal={useDocumentPortal}
+          useTheme={useTheme}
+          useMobile={useMobile}
+          useMediaQuery={useMediaQuery}
+          onClose={() => setOpen(false)}
+        />
+      )}
     </>
   );
 }

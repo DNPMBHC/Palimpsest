@@ -1,5 +1,6 @@
+import CharacterCard from './CharacterCard.jsx';
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { DshPortal, useDshDarkMode, useDshMobile } from './dsh-compat.jsx';
 import { palimpsestRpc } from './rpc.js';
 import ImportWizardModal from './ImportWizardModal.jsx';
 import { GROUP_ORDER, computeGraphLayout } from './graph-layout.mjs';
@@ -2530,13 +2531,24 @@ function SimpleMarkdownPreview({
 /**
  * 顶部大标题旁极简 Portal 下拉菜单：切换独立记忆 AI 或直达管理/新建
  */
-function BodySwitcherPopover({ anchorEl, bodies, activeBodyId, onSelect, onOpenManage, onClose }) {
+function BodySwitcherPopover({
+  anchorEl,
+  bodies,
+  activeBodyId,
+  useDocumentPortal,
+  darkMode = false,
+  onSelect,
+  onOpenManage,
+  onClose,
+}) {
   const [pos, setPos] = useState({ top: 0, left: 0 });
 
   useEffect(() => {
     if (!anchorEl) return;
     const rect = anchorEl.getBoundingClientRect();
-    setPos({ top: rect.bottom + 8, left: Math.max(12, rect.left) });
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+    const left = Math.max(12, Math.min(vw - 292, rect.left));
+    setPos({ top: rect.bottom + 8, left });
   }, [anchorEl]);
 
   useEffect(() => {
@@ -2558,64 +2570,71 @@ function BodySwitcherPopover({ anchorEl, bodies, activeBodyId, onSelect, onOpenM
 
   if (typeof document === 'undefined') return null;
 
-  return createPortal(
-    <div className="plm-dsh-popover" style={{ top: pos.top, left: pos.left, width: 280 }}>
-      <div className="plm-dsh-pop-section">切换记忆 AI（各自记忆完全独立）</div>
-      <div className="plm-dsh-pop-list">
-        {bodies.map((b) => {
-          const active = b.id === activeBodyId;
-          return (
-            <button
-              key={b.id}
-              type="button"
-              className={`plm-dsh-pop-item ${active ? 'active' : ''}`}
-              onClick={() => {
-                onSelect(b.id);
-                onClose();
-              }}
-            >
-              <span className="plm-dsh-dot" style={{ background: b.color || '#2563eb' }} />
-              <span className="plm-dsh-pop-item-main">
-                <span className="plm-dsh-pop-item-title">
-                  <span>{b.name}</span>
-                  {b.isDefault && <span className="plm-dsh-mini-badge">默认</span>}
+  return (
+    <DshPortal useDocumentPortal={useDocumentPortal}>
+      <div
+        className="plm-dsh-popover"
+        data-plm-theme={darkMode ? 'dark' : 'light'}
+        style={{ top: pos.top, left: pos.left, width: 280 }}
+      >
+        <div className="plm-dsh-pop-section">切换记忆 AI（各自记忆完全独立）</div>
+        <div className="plm-dsh-pop-list">
+          {bodies.map((b) => {
+            const active = b.id === activeBodyId;
+            return (
+              <button
+                key={b.id}
+                type="button"
+                className={`plm-dsh-pop-item ${active ? 'active' : ''}`}
+                onClick={() => {
+                  onSelect(b.id);
+                  onClose();
+                }}
+              >
+                <span className="plm-dsh-dot" style={{ background: b.color || '#2563eb' }} />
+                <span className="plm-dsh-pop-item-main">
+                  <span className="plm-dsh-pop-item-title">
+                    <span>{b.name}</span>
+                    {b.isDefault && <span className="plm-dsh-mini-badge">默认</span>}
+                  </span>
+                  {typeof b.filesCount === 'number' && (
+                    <span className="plm-dsh-pop-item-desc">{b.filesCount} 篇记忆</span>
+                  )}
                 </span>
-                {typeof b.filesCount === 'number' && (
-                  <span className="plm-dsh-pop-item-desc">{b.filesCount} 篇记忆</span>
-                )}
-              </span>
-              {active && <span className="plm-dsh-check">✓</span>}
-            </button>
-          );
-        })}
+                {active && <span className="plm-dsh-check">✓</span>}
+              </button>
+            );
+          })}
+        </div>
+        <div className="plm-dsh-pop-divider" />
+        <button
+          type="button"
+          className="plm-dsh-pop-footer-btn"
+          onClick={() => {
+            onClose();
+            onOpenManage('create');
+          }}
+        >
+          + 新建记忆 AI
+        </button>
+        <button
+          type="button"
+          className="plm-dsh-pop-footer-btn"
+          onClick={() => {
+            onClose();
+            onOpenManage('list');
+          }}
+        >
+          管理所有记忆 AI…
+        </button>
       </div>
-      <div className="plm-dsh-pop-divider" />
-      <button
-        type="button"
-        className="plm-dsh-pop-footer-btn"
-        onClick={() => {
-          onClose();
-          onOpenManage('create');
-        }}
-      >
-        + 新建记忆 AI
-      </button>
-      <button
-        type="button"
-        className="plm-dsh-pop-footer-btn"
-        onClick={() => {
-          onClose();
-          onOpenManage('list');
-        }}
-      >
-        管理所有记忆 AI…
-      </button>
-    </div>,
-    document.body
+    </DshPortal>
   );
 }
 
-export default function MemoryCenter() {
+export default function MemoryCenter({ useTheme, useMobile, useMediaQuery, useDocumentPortal } = {}) {
+  const darkMode = useDshDarkMode(useTheme);
+  const isMobile = useDshMobile(useMobile, useMediaQuery);
   const [activeBodyId, setActiveBodyId] = useState(() => getActiveCenterBodyId());
   const [status, setStatus] = useState(null);
   const [bodies, setBodies] = useState([]);
@@ -2633,6 +2652,7 @@ export default function MemoryCenter() {
   // 页头记忆 AI 下拉切换器 & 3D 星辰空间 / 2D 蓝图切换 + 实时调用活动信号
   const switcherRef = useRef(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [splitDraft, setSplitDraft] = useState(null);
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [activeCommitPaths, setActiveCommitPaths] = useState([]);
   const [recentActivity, setRecentActivity] = useState({ paths: [], kind: 'idle', at: 0 });
@@ -2670,8 +2690,14 @@ export default function MemoryCenter() {
   const [expandedDreamId, setExpandedDreamId] = useState('');
   const [auditDeselectedByReport, setAuditDeselectedByReport] = useState({});
   const [modelsInfo, setModelsInfo] = useState({ available: true, options: [], defaultSelection: null });
+  const [turnFilter,setTurnFilter] = useState('');
   const [dshSessions, setDshSessions] = useState([]);
   const [auditSessionIds, setAuditSessionIds] = useState(() => new Set());
+  useEffect(() => {
+    setAuditSessionIds(new Set());
+    setDshSessions([]);
+    setSplitDraft(null);
+  }, [activeBodyId]);
   const [editingBodyId, setEditingBodyId] = useState('');
   const [editBodyName, setEditBodyName] = useState('');
   const [editBodyTagline, setEditBodyTagline] = useState('');
@@ -2907,7 +2933,10 @@ export default function MemoryCenter() {
   const isEmpty = Boolean(status?.empty || (status && bodies.length === 0));
 
   return (
-    <div className="plm-root">
+    <div
+      className={`plm-root ${isMobile ? 'is-mobile' : ''}`}
+      data-plm-theme={darkMode ? 'dark' : 'light'}
+    >
       {isEmpty ? (
         <div className="plm-empty-hero">
           <h2>还没有记忆 AI</h2>
@@ -2965,9 +2994,9 @@ export default function MemoryCenter() {
                   type="button"
                   className={`plm-header-limit-chip ${status?.overLimitCount > 0 ? 'is-warn' : ''}`}
                   onClick={() => setLimitsOpen((v) => !v)}
-                  title="查看各记忆文件字数上限"
+                  title="查看字数上限与拆分文档"
                 >
-                  <span>Memory limits</span>
+                  <span>字数与分卷</span>
                   {status?.overLimitCount > 0 && <strong>({status.overLimitCount})</strong>}
                 </button>
 
@@ -2993,11 +3022,11 @@ export default function MemoryCenter() {
                   type="button"
                   className="plm-header-limit-chip"
                   onClick={async () => {
-                    setOrganizeTab('history');
+                    setOrganizeTab('audit');
                     setModal('organize');
                     palimpsestRpc('curator:listModels').then(setModelsInfo).catch(() => {});
-                    palimpsestRpc('import:listDshSessions', { bodyId: activeBodyId })
-                      .then((r) => setDshSessions((r.sessions || []).slice(0, 12)))
+                    palimpsestRpc('curator:recalls', { bodyId: activeBodyId })
+                      .then((r) => setDshSessions(r.sessions || []))
                       .catch(() => {});
                     palimpsestRpc('memory:lint', { bodyId: activeBodyId }).then(setLintReport).catch(() => {});
                   }}
@@ -3017,6 +3046,8 @@ export default function MemoryCenter() {
               anchorEl={switcherRef.current}
               bodies={bodies}
               activeBodyId={activeBodyId}
+              useDocumentPortal={useDocumentPortal}
+              darkMode={darkMode}
               onSelect={(id) => {
                 setActiveBodyId(id);
                 setActiveCenterBodyId(id);
@@ -3029,15 +3060,15 @@ export default function MemoryCenter() {
           {limitsOpen && (
             <div className="plm-memory-limits-drawer" role="dialog" aria-label="Memory limits">
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                <strong style={{ fontSize: 12, fontFamily: 'var(--plm-mono)', letterSpacing: '0.06em' }}>MEMORY LIMITS</strong>
+                <strong style={{ fontSize: 12, fontFamily: 'var(--plm-mono)', letterSpacing: '0.06em' }}>字数与分卷</strong>
                 <button type="button" className="plm-btn plm-btn-sm" onClick={() => setLimitsOpen(false)}>关闭</button>
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {files.filter((f) => f.limit).length === 0 ? (
+                {files.filter((f) => f.limit || f.canSplit).length === 0 ? (
                   <div style={{ fontSize: 12, color: 'var(--plm-topo-ink-3)' }}>当前暂无带字数上限的核心记忆块。</div>
                 ) : (
                   files
-                    .filter((f) => f.limit)
+                    .filter((f) => f.limit || f.canSplit)
                     .sort((a, b) => (b.limitUsageRatio || 0) - (a.limitUsageRatio || 0))
                     .map((f) => (
                       <div key={f.path} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -3053,9 +3084,35 @@ export default function MemoryCenter() {
                             {f.path}
                           </button>
                           <span style={{ color: f.overLimit ? 'var(--plm-topo-alert)' : 'var(--plm-topo-ink-3)', flexShrink: 0 }}>
-                            {f.bodyChars ?? f.chars} / {f.limit}
+                            {f.bodyChars ?? f.chars} / {f.limit || 20000}
                           </span>
+                          {f.canSplit && f.bodyChars > 256 && (
+                            <button type="button" className="plm-btn plm-btn-sm" disabled={busy || content !== savedContent}
+                              title={content !== savedContent ? '请先保存编辑' : '按字数拆分并保留索引'}
+                              onClick={() => setSplitDraft({path:f.path, hash:f.contentHash, limit: Math.max(256, f.bodyChars > (f.limit || 20000) ? (f.limit || 20000) : Math.ceil(f.bodyChars / 2))})}>拆分</button>
+                          )}
                         </div>
+                        {splitDraft?.path === f.path && splitDraft.hash === f.contentHash && (
+                          <div style={{fontSize:12, padding:'6px 0'}}>
+                            每卷最多 <input type="number" min={256} max={f.bodyChars-1} style={{width:78}} value={splitDraft.limit}
+                              onChange={e=>setSplitDraft({...splitDraft,limit:e.target.value})}/> 字，含导航
+                            <div>备份原文后，原文件将变为分卷索引。</div>
+                            <button type="button" className="plm-btn plm-btn-sm" disabled={busy} onClick={()=>setSplitDraft(null)}>取消</button>
+                            <button type="button" className="plm-btn plm-btn-sm" disabled={busy || content !== savedContent || !(Number(splitDraft.limit)>=256 && Number(splitDraft.limit)<f.bodyChars)} onClick={async () => {
+                              const value = splitDraft.limit;
+                              setBusy(true);
+                              try {
+                                const result = await palimpsestRpc('memory:split', {bodyId:activeBodyId,path:f.path,limit:Number(value),contentHash:f.contentHash});
+                                await loadAll(activeBodyId);
+                                setLimitsOpen(false);
+                                setNotice('已保留原入口，拆成 ' + result.count + ' 卷');
+                                setSplitDraft(null);
+                                await openQuickFile(f.path);
+                              } catch (err) { setError(err.message); setLimitsOpen(false); }
+                              finally { setBusy(false); }
+                            }}>确认拆分</button>
+                          </div>
+                        )}
                         <div className="plm-cap-bar">
                           <div
                             className={`plm-cap-fill ${f.overLimit ? 'over' : (f.limitUsageRatio || 0) >= 0.85 ? 'warn' : ''}`}
@@ -3139,8 +3196,8 @@ export default function MemoryCenter() {
                     setOrganizeTab('audit');
                     setModal('organize');
                     palimpsestRpc('curator:listModels').then(setModelsInfo).catch(() => {});
-                    palimpsestRpc('import:listDshSessions', { bodyId: activeBodyId })
-                      .then((r) => setDshSessions((r.sessions || []).slice(0, 12)))
+                    palimpsestRpc('curator:recalls', { bodyId: activeBodyId })
+                      .then((r) => setDshSessions(r.sessions || []))
                       .catch(() => {});
                   }}
                 />
@@ -3290,7 +3347,10 @@ export default function MemoryCenter() {
                       >
                         编辑
                       </button>
-                      {fileView === 'edit' && (
+                      {selectedPath === 'persona.md' && (
+                        <button type="button" className="plm-btn plm-btn-sm" onClick={()=>setFileView('card')}>角色卡</button>
+                      )}
+                      {fileView !== 'preview' && (
                         <button
                           className="plm-btn plm-btn-primary plm-btn-sm"
                           disabled={content === savedContent || busy}
@@ -3311,7 +3371,9 @@ export default function MemoryCenter() {
                       )}
                     </div>
                   </div>
-                  {fileView === 'preview' ? (
+                  {fileView === 'card' && selectedPath === 'persona.md' ? (
+                      <CharacterCard value={content} onChange={setContent}/>
+                    ) : fileView === 'preview' ? (
                     <SimpleMarkdownPreview
                       text={content}
                       currentPath={selectedPath}
@@ -3544,7 +3606,10 @@ export default function MemoryCenter() {
                       >
                         编辑
                       </button>
-                      {fileView === 'edit' && (
+                      {selectedPath === 'persona.md' && (
+                        <button type="button" className="plm-btn plm-btn-sm" onClick={()=>setFileView('card')}>角色卡</button>
+                      )}
+                      {fileView !== 'preview' && (
                         <button
                           type="button"
                           className="plm-btn plm-btn-primary plm-btn-sm"
@@ -3614,7 +3679,9 @@ export default function MemoryCenter() {
                   </div>
 
                   <div className="plm-qv-body">
-                    {fileView === 'preview' ? (
+                    {fileView === 'card' && selectedPath === 'persona.md' ? (
+                      <CharacterCard value={content} onChange={setContent}/>
+                    ) : fileView === 'preview' ? (
                       <SimpleMarkdownPreview
                         text={content}
                         currentPath={selectedPath}
@@ -3659,6 +3726,10 @@ export default function MemoryCenter() {
       {modal === 'import' && (
         <ImportWizardModal
           initialBodyId={activeBodyId}
+          useDocumentPortal={useDocumentPortal}
+          useTheme={useTheme}
+          useMobile={useMobile}
+          useMediaQuery={useMediaQuery}
           onClose={() => setModal('')}
           onCompleted={() => loadAll(activeBodyId)}
         />
@@ -3666,8 +3737,10 @@ export default function MemoryCenter() {
 
       {/* 弹窗：整理记忆 / 管理记忆 AI（宽裕留白 + 顶部无框 Tab） */}
       {(modal === 'organize' || modal === 'bodies') && (
+        <DshPortal useDocumentPortal={useDocumentPortal}>
         <div
-          className="plm-modal-backdrop"
+          className={`plm-modal-backdrop ${isMobile ? 'is-mobile' : ''}`}
+          data-plm-theme={darkMode ? 'dark' : 'light'}
           onMouseDown={(e) => {
             modalBackdropDownRef.current = e.target === e.currentTarget;
           }}
@@ -3679,7 +3752,7 @@ export default function MemoryCenter() {
           }}
         >
           <div
-            className={`plm-modal plm-org-modal ${modal === 'organize' ? 'plm-modal-wide' : ''}`}
+            className={`plm-modal plm-org-modal ${isMobile ? 'is-mobile' : ''} ${modal === 'organize' ? 'plm-modal-wide' : ''}`}
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => e.stopPropagation()}
@@ -3746,14 +3819,50 @@ export default function MemoryCenter() {
               {modal === 'organize' && organizeTab === 'audit' && (
                 <>
                   <div className="plm-org-card">
-                    <div className="plm-imp-h2">人设修复</div>
-                    <div className="plm-view-meta">核对原句后自动修复，支持撤销。未确认的改动留待审核。{status?.settings?.personaAuditThreshold ? `累计 ${status.settings.personaAuditThreshold} 条反馈自动运行。` : '当前仅手动运行。'}</div>
+                    <div style={{display:'flex',alignItems:'center',gap:10}}>
+                      <div className="plm-imp-h2">人设修复</div>
+                      <button type="button" className="plm-btn plm-btn-sm" disabled={busy || savedContent !== content}
+                        onClick={()=>{setModal('');setFileView('card');openFile('persona.md');}}>编辑角色卡</button>
+                    </div>
+                    <div className="plm-view-meta">优先核对当轮人设、用户资料与表达风格，再检查相关召回。保留最近 7 天的回复快照。未选择时使用最近有证据的反馈会话。支持撤销。{status?.settings?.personaAuditThreshold ? `累计 ${status.settings.personaAuditThreshold} 条反馈自动运行。` : '当前仅手动运行。'}</div>
+                  {dshSessions.length > 0 && (
+                    <details style={{ fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
+                      <summary style={{ cursor: 'pointer' }}>
+                        问题回复与召回记录（已选 {auditSessionIds.size} 条，最多 3 条）
+                      </summary>
+                      <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 150, overflowY: 'auto' }}>
+                        <input type="search" className="plm-input" placeholder="搜索最近 7 天的对话摘要" value={turnFilter} onChange={e=>setTurnFilter(e.target.value)}/>
+                        {dshSessions.filter(s=>s.title.includes(turnFilter.trim())).map((s) => {
+                          const checked = auditSessionIds.has(s.id);
+                          return (
+                            <label key={s.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 6px', cursor: 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={!checked && auditSessionIds.size >= 3}
+                                onChange={() => {
+                                  setAuditSessionIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(s.id)) next.delete(s.id);
+                                    else if (next.size < 3) next.add(s.id);
+                                    return next;
+                                  });
+                                }}
+                              />
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={s.title}>{new Date(s.at).toLocaleString()} · {s.title}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </details>
+                  )}
+
                   <label className="plm-field">
                     <span className="plm-field-label">问题描述（可选）</span>
                     <textarea
                       className="plm-textarea"
                       rows={3}
-                      placeholder="留空自动排查，或描述具体问题"
+                      placeholder="描述这次回复哪里不合适"
                       value={auditNote}
                       onChange={(e) => setAuditNote(e.target.value)}
                     />
@@ -3773,7 +3882,8 @@ export default function MemoryCenter() {
                                 {fb.evidenceSnapshot?.turns?.length > 0 && (
                                   <details className="plm-view-meta" style={{ marginTop: 4 }}>
                                     <summary style={{ cursor: 'pointer' }}>
-                                      案发现场证据（{fb.evidenceSnapshot.turns.length} 条原话
+                                      当轮证据（{fb.evidenceSnapshot.turns.length} 条原话
+                                      {fb.evidenceSnapshot.core?.length ? ` · 核心资料 ${fb.evidenceSnapshot.core.length} 份` : ''}
                                       {fb.evidenceSnapshot.recalledPaths?.length ? ` · 召回 ${fb.evidenceSnapshot.recalledPaths.length} 份记忆` : ''}）
                                     </summary>
                                     <div style={{ marginTop: 4, padding: '6px 8px', borderRadius: 6, background: 'var(--plm-bg)', display: 'flex', flexDirection: 'column', gap: 3 }}>
@@ -3782,6 +3892,9 @@ export default function MemoryCenter() {
                                           <strong>{t.role === 'user' ? '用户' : 'AI'}：</strong>{t.text}
                                         </div>
                                       ))}
+                                      {fb.evidenceSnapshot.core?.length > 0 && (
+                                        <div>核心资料 · {fb.evidenceSnapshot.core.map(r=>r.path).join('、')}</div>
+                                      )}
                                       {fb.evidenceSnapshot.recalledPaths?.length > 0 && (
                                         <div style={{ fontSize: 11, fontFamily: 'var(--plm-mono)', marginTop: 2 }}>
                                           召回：{fb.evidenceSnapshot.recalledPaths.join(', ')}
@@ -3806,7 +3919,7 @@ export default function MemoryCenter() {
                       </details>
                     )}
                     <details className="plm-org-fold">
-                      <summary>修复设置与参考对话</summary>
+                      <summary>修复设置</summary>
                       <div className="plm-org-options">
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
                     <span>累计反馈后自动修复 · 0 关闭</span>
@@ -3831,37 +3944,6 @@ export default function MemoryCenter() {
                       }}
                     />
                   </div>
-
-                  {dshSessions.length > 0 && (
-                    <details style={{ fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
-                      <summary style={{ cursor: 'pointer' }}>
-                        附加最近对话供对照分析（已选 {auditSessionIds.size} 条，最多 3 条）
-                      </summary>
-                      <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 150, overflowY: 'auto' }}>
-                        {dshSessions.map((s) => {
-                          const checked = auditSessionIds.has(s.id);
-                          return (
-                            <label key={s.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 6px', cursor: 'pointer' }}>
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                disabled={!checked && auditSessionIds.size >= 3}
-                                onChange={() => {
-                                  setAuditSessionIds((prev) => {
-                                    const next = new Set(prev);
-                                    if (next.has(s.id)) next.delete(s.id);
-                                    else if (next.size < 3) next.add(s.id);
-                                    return next;
-                                  });
-                                }}
-                              />
-                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.title}</span>
-                            </label>
-                          );
-                        })}
-                      </div>
-                    </details>
-                  )}
 
                     <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 12.5, color: 'var(--plm-fg-2)' }}>
                       <span>工作模型</span>
@@ -3905,9 +3987,9 @@ export default function MemoryCenter() {
                             modelOverride,
                             applyMode: 'repair',
                           });
-                          setAuditNote('');
+                          if (rep.inspectedFiles?.length) setAuditNote('');
                           setAuditSessionIds(new Set());
-                          setNotice((rep.pagination ? `已检查 ${rep.pagination.pages} 页，` : '') + `已修复 ${rep.repairs?.length || 0} 份文件，${rep.proposedUpdates?.length || 0} 份待审核`);
+                          setNotice(!rep.inspectedFiles?.length ? rep.summary : (rep.pagination ? `已检查 ${rep.pagination.pages} 页，` : '') + `已修复 ${rep.repairs?.length || 0} 份文件，${rep.proposedUpdates?.length || 0} 份待审核`);
                           await loadAll(activeBodyId);
                         } catch (err) {
                           setError(err.message);
@@ -4651,9 +4733,15 @@ export default function MemoryCenter() {
                       onChange={(e) => setNewBodyPersona(e.target.value)}
                     />
                     <span className="plm-field-hint">
-                      创建后会初始化干净的目录框架（MEMORY.md、空白 persona.md 与 human.md），初始事实为 0 条。
+                      角色设定和用户资料分别保存。示例对话只用于参考表达。
                     </span>
                   </label>
+                  <details className="plm-org-fold">
+                    <summary>填写角色卡（可选）</summary>
+                    <div style={{maxHeight:300,overflowY:'auto'}}>
+                      <CharacterCard value={newBodyPersona} onChange={setNewBodyPersona}/>
+                    </div>
+                  </details>
 
                   <div style={{ display: 'flex', justifyContent: 'flex-end', paddingTop: 4 }}>
                     <button
@@ -4748,6 +4836,7 @@ export default function MemoryCenter() {
             </div>
           </div>
         </div>
+        </DshPortal>
       )}
     </div>
   );

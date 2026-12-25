@@ -1288,7 +1288,49 @@ export function markImportedIds(stateFile, ids = []) {
 }
 
 /**
- * 列出 DeepSeek Harness 当前注册的所有工作区（用于“同时导入为左侧历史对话”）
+ * 兼容解析工作区主目录与多目录列表：
+ * - DSH 0.4.0-alpha.1+（Workspace v3）：通过 workspaceRegistry.environments 读取 defaultEnvironmentId
+ * - DSH 0.2.x / 0.3.x：直接读取 workspace.path
+ */
+export function resolveWorkspaceDirectories(workspaceRegistry, workspace) {
+  if (!workspace || typeof workspace !== 'object') {
+    return { mainDir: '', paths: [], directoryCount: 0 };
+  }
+  const envs = workspaceRegistry?.environments;
+  if (workspace.defaultEnvironmentId && envs) {
+    let paths = [];
+    try {
+      const env = typeof envs.get === 'function' ? envs.get(workspace.defaultEnvironmentId) : null;
+      if (Array.isArray(env?.resources)) {
+        paths = env.resources
+          .filter((r) => r && r.kind === 'dir' && typeof r.path === 'string' && r.path)
+          .map((r) => r.path);
+      }
+    } catch {
+      // ignore
+    }
+    let mainDir = '';
+    try {
+      if (typeof envs.mainDirectory === 'function') {
+        mainDir = String(envs.mainDirectory(workspace.defaultEnvironmentId) || '');
+      }
+    } catch {
+      mainDir = '';
+    }
+    if (!mainDir && paths.length > 0) mainDir = paths[0];
+    if (mainDir && !paths.includes(mainDir)) paths = [mainDir, ...paths];
+    return { mainDir, paths, directoryCount: paths.length || (mainDir ? 1 : 0) };
+  }
+  const legacyPath = String(workspace.path || '');
+  return {
+    mainDir: legacyPath,
+    paths: legacyPath ? [legacyPath] : [],
+    directoryCount: legacyPath ? 1 : 0,
+  };
+}
+
+/**
+ * 列出 DeepSeek Harness 当前注册的所有工作区（用于“同时导入为左侧历史对话”，兼容 0.2/0.3/0.4）
  */
 export function listDshWorkspaces(hostServices = {}) {
   const { workspaceRegistry } = hostServices;
@@ -1297,7 +1339,7 @@ export function listDshWorkspaces(hostServices = {}) {
     const list = workspaceRegistry.list() || [];
     return list
       .map((w) => {
-        const p = String(w.path || '');
+        const { mainDir: p, paths, directoryCount } = resolveWorkspaceDirectories(workspaceRegistry, w);
         let exists = false;
         try {
           exists = Boolean(p && fs.existsSync(p) && fs.statSync(p).isDirectory());
@@ -1308,6 +1350,8 @@ export function listDshWorkspaces(hostServices = {}) {
           id: String(w.id || ''),
           title: String(w.title || path.basename(p) || '默认工作区'),
           path: p,
+          paths,
+          directoryCount,
           exists,
         };
       })
@@ -1320,12 +1364,17 @@ export function listDshWorkspaces(hostServices = {}) {
 /**
  * 将选中的单条对话写入 DeepSeek Harness 本地会话持久化（完整整合官方导入为对话功能）
  */
-export async function writeConversationToDshSession(hostServices = {}, conv, cwd, { stateFile = '' } = {}) {
-  const { sessionPersistence } = hostServices;
+export async function writeConversationToDshSession(hostServices = {}, conv, cwd, { stateFile = '', workspaceId = '' } = {}) {
+  const { sessionPersistence, workspaceRegistry } = hostServices;
   if (!sessionPersistence || typeof sessionPersistence.create !== 'function') {
     throw new Error('当前宿主环境未提供会话写入服务');
   }
-  const rawCwd = String(cwd || '').trim();
+  const requestedWorkspaceId = String(workspaceId || '').trim();
+  let rawCwd = String(cwd || '').trim();
+  if (!rawCwd && requestedWorkspaceId && typeof workspaceRegistry?.get === 'function') {
+    const ws = workspaceRegistry.get(requestedWorkspaceId);
+    rawCwd = resolveWorkspaceDirectories(workspaceRegistry, ws).mainDir;
+  }
   if (!rawCwd) throw new Error('请选择或输入要导入到的目标文件夹');
 
   // 展开 ~ 并确保目标文件夹真实存在，再用 realpath 对齐 DSH Workspace.path 规范
@@ -1482,28 +1531,45 @@ export async function writeConversationToDshSession(hostServices = {}, conv, cwd
   // workspace registry accounts for it. Fail visibly so a retry can reuse the
   // durable session receipt and finish this attachment instead of reporting a
   // successful import that appears to have vanished.
-  const { workspaceRegistry } = hostServices;
   if (!workspaceRegistry || typeof workspaceRegistry.list !== 'function') {
     throw new Error(`会话 ${sessionId} 已保存，但当前宿主未提供工作区挂载服务；请重试以完成显示`);
   }
   let targetWs;
   try {
-    const workspaces = workspaceRegistry.list() || [];
-    targetWs = workspaces.find((w) => {
-      if (!w?.path) return false;
-      const wPath = fs.existsSync(w.path) ? fs.realpathSync(w.path) : path.resolve(w.path);
-      return wPath === canonicalCwd;
-    });
+    // 1. 优先按显式 workspaceId 精确查找（DSH 0.4.0+ 允许多个工作区共用同一主目录）
+    if (requestedWorkspaceId && typeof workspaceRegistry.get === 'function') {
+      targetWs = workspaceRegistry.get(requestedWorkspaceId);
+    }
+    // 2. 其次使用 DSH 0.4.0+ 官方 resolveByPath
+    if (!targetWs && typeof workspaceRegistry.resolveByPath === 'function') {
+      targetWs = await workspaceRegistry.resolveByPath(canonicalCwd);
+    }
+    // 3. 回退遍历工作区列表，兼容 Workspace v3（environments.mainDirectory）与旧版 w.path
+    if (!targetWs) {
+      const workspaces = workspaceRegistry.list() || [];
+      targetWs = workspaces.find((w) => {
+        const dir = resolveWorkspaceDirectories(workspaceRegistry, w).mainDir;
+        if (!dir) return false;
+        const wPath = fs.existsSync(dir) ? fs.realpathSync(dir) : path.resolve(dir);
+        return wPath === canonicalCwd;
+      });
+    }
     if (!targetWs && typeof workspaceRegistry.create === 'function') {
       targetWs = await workspaceRegistry.create(canonicalCwd);
     }
     if (!targetWs || typeof targetWs.attachSession !== 'function') {
       throw new Error('目标工作区不可用或不支持会话挂载');
     }
-    await targetWs.attachSession(sessionId);
+    // 若复用已有会话且该会话已归属某个工作区，则无需再次 attach 触发跨工作区拥有权冲突
+    const existingOwner = reused && typeof workspaceRegistry.resolveBySession === 'function'
+      ? workspaceRegistry.resolveBySession(sessionId)
+      : null;
+    if (!existingOwner || existingOwner.id === targetWs.id) {
+      await targetWs.attachSession(sessionId);
+    }
   } catch (err) {
     throw new Error(`会话 ${sessionId} 已保存，但未能挂载到目标工作区，因此尚未显示；请重试。${err?.message || ''}`, { cause: err });
   }
 
-  return { sessionId, title: conv.title, cwd: canonicalCwd, attached: true, reused };
+  return { sessionId, title: conv.title, cwd: canonicalCwd, workspaceId: targetWs?.id || requestedWorkspaceId || '', attached: true, reused };
 }

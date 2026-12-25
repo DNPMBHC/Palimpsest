@@ -137,7 +137,7 @@ test('反馈触发跨文件自动修复，补查后写入，可撤销且不覆�
   const inst = await manager.getBodyInstance(id);
   for (const [file, old] of rules) inst.repo.writeFile(file, '# 规则\n' + old + '\n保留这行\n');
   await inst.index.syncFromRepo(inst.repo);
-  await manager.addFeedback(id, { issue: '日常闲聊总是反驳' });
+  await manager.addFeedback(id, { issue: '日常闲聊总是反驳', evidenceSnapshot: {recalled: rules.map(([path,snippet]) => ({path,snippet}))} });
   for (let i = 0; i < 200 && manager.autoPersonaAuditInFlight.has(id); i++)
     await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(calls, 2);

@@ -1,3 +1,5 @@
+import { identityInstructions } from './identity.mjs';
+import { TurnHistory, recent, hasEvidence } from './turn-history.mjs';
 /**
  * Palimpsest 多记忆体注册表与会话状态管理器（MemoryBodyManager）
  *
@@ -285,6 +287,7 @@ export class MemoryBodyManager {
           if (st.debounceTimer) clearTimeout(st.debounceTimer);
         }
       }
+      inst.history?.close();
       inst.index?.close();
     }
     this.instances.clear();
@@ -341,6 +344,7 @@ export class MemoryBodyManager {
     const inst = {
       meta,
       stateDir: bodyStateDir,
+      history: new TurnHistory(bodyStateDir),
       repo,
       index,
       facts,
@@ -368,34 +372,36 @@ export class MemoryBodyManager {
 
   async listFeedback(bodyId, { includeResolved = false } = {}) {
     const inst = await this.getBodyInstance(bodyId);
-    const items = readJsonSafe(this._feedbackFile(inst), []);
+    const items = readJsonSafe(this._feedbackFile(inst), []).map(item => {
+      if (item.turnId) item.evidenceSnapshot = inst.history.read({id:item.turnId});
+      if (!recent(item.evidenceSnapshot)) delete item.evidenceSnapshot;
+      return item;
+    });
     return includeResolved ? items : items.filter((f) => f.status !== 'resolved');
   }
 
   /**
    * 抓拍对话中触发不适反馈时的“案发现场证据”（近期真实双边对话 + 当轮动态召回文件 + 冻结前缀哈希）
    */
-  captureFeedbackSnapshot(inst, sessionId = '') {
+  captureFeedbackSnapshot(inst, sessionId = '', completing = false) {
     const sid = String(sessionId || '').trim();
     if (!inst || !sid) return null;
     const sessLog = inst.sessionTranscripts?.get(sid);
-    const turns = sessLog?.turns?.length
-      ? sessLog.turns.slice(-4).map((t) => ({ role: t.role, text: String(t.text || '').slice(0, 500), at: t.at || '' }))
-      : (inst.transcripts || []).slice(-4).map((t) => ({ role: t.role, text: String(t.content || '').slice(0, 500), at: t.timestamp || '' }));
-    const lastRecall = this.lastRecallBySession.get(sid);
-    const recalledPaths =
-      lastRecall && lastRecall.bodyId === inst.meta.id
-        ? [...new Set([...(lastRecall.results || []).map((r) => r.path), ...(lastRecall.facts || []).map((f) => f.source_path?.split('#')[0])].filter(Boolean))].slice(0, 8)
-        : [];
-    for (const p of this.recallCooldownBySession.get(sid)?.toolPaths || []) {
-      if (!recalledPaths.includes(p)) recalledPaths.push(p);
+    if (!completing) {
+      if (recent(sessLog?.completedRecall)) return sessLog.completedRecall;
+      return inst.history.read({sessionId:sid});
     }
+    const turns = (sessLog?.turns || []).slice(-4).filter(t => recent({capturedAt:t.at})).map(t => ({ role: t.role, text: t.text, at: t.at }));
+    const session = this.recallCooldownBySession.get(sid);
+    const recalled = session?.evidenceBody === inst.meta.id ? [...session.evidence] : [];
+    const recalledPaths = [...new Set(recalled.map(r => r.path))];
     const frozen = this.frozenPrefixBySession.get(sid);
     return {
       sessionId: sid,
       capturedAt: new Date().toISOString(),
       prefixHash: frozen?.bodyId === inst.meta.id ? frozen.hash : '',
-      recalledPaths,
+      core: frozen?.bodyId === inst.meta.id ? frozen.identityCore : [],
+      recalledPaths, recalled,
       turns,
     };
   }
@@ -417,12 +423,17 @@ export class MemoryBodyManager {
       createdAt: new Date().toISOString(),
     };
     items.unshift(item);
-    writeJsonAtomic(file, items.slice(0, 100));
+    writeJsonAtomic(file, items.slice(0, 100).map(f => {
+      if (!f.evidenceSnapshot?.id) return f;
+      const {evidenceSnapshot, ...rest} = f;
+      return {...rest,turnId:evidenceSnapshot.id};
+    }));
 
     // 每个记忆体同时只运行一个后台修复任务。
     const threshold = Number(this.config.personaAuditThreshold ?? 3);
-    const pendingItems = items.filter((f) => f.status !== 'resolved');
-    if (threshold > 0 && pendingItems.length >= threshold && !this.autoPersonaAuditInFlight.has(inst.meta.id)) {
+    const pendingItems = (await this.listFeedback(inst.meta.id)).filter(f =>
+      hasEvidence(f.evidenceSnapshot) && f.evidenceSnapshot.sessionId === snapshot?.sessionId);
+    if (hasEvidence(snapshot) && threshold > 0 && pendingItems.length >= threshold && !this.autoPersonaAuditInFlight.has(inst.meta.id)) {
       const hostServices = this.hostServicesProvider ? this.hostServicesProvider() : null;
       const existingReports = listAuditReports(this._auditReportsFile(inst));
       const hasPendingProposal = existingReports.some(r => r.status === 'pending_review' && pendingItems.every(f => r.feedbackIds?.includes(f.id)));
@@ -434,7 +445,6 @@ export class MemoryBodyManager {
               hostServices,
               bodyInstance: inst,
               feedbackItems: pendingItems,
-              systemFrameworkPrompt: this.buildSystemFrameworkInstructions(inst.meta.name),
               reportsFile: this._auditReportsFile(inst),
               applyMode: 'repair',
               trigger: 'auto_threshold',
@@ -610,6 +620,7 @@ export class MemoryBodyManager {
     const inst = this.instances.get(bodyId);
     const stateDirToClean = inst?.stateDir || path.join(this.stateDir, 'bodies-state', bodyId);
     if (inst) {
+      inst.history?.close();
       inst.index?.close();
       this.instances.delete(bodyId);
     }
@@ -851,7 +862,7 @@ export class MemoryBodyManager {
 
   buildSystemFrameworkInstructions(agentName = '记忆助手') {
     return [
-      `你当前作为拥有长期记忆的个人 AI「${agentName}」与用户对话。`,
+      identityInstructions(agentName),
       '请保持自然、真诚与记忆连续性，优先依据下方核心记忆、目录索引与每轮自动关联的相关记忆作答。',
       '涉及人物、偏好、过往经历、承诺或时间线时，先复用当前对话中已读的原文和搜索结果。自动预取只是线索。证据缺失、矛盾或不完整时，在回复前主动调用 palimpsest_memory_search，按人物别名、事件和时间分别查，使用 offset 翻页，用 palimpsest_memory_read 阅读命中附近的上下文和关联文档。直到足以回答或没有新证据。不要重复查询已有且未变化的证据。上下文压缩或记忆更新后可重新取回。查不到就说明缺口。',
       '【写记忆松绑】：日常对话中流露的生活细节、人际关系、情绪时刻与未完挂念会由后台潜意识引擎自动沉淀，你无需在正常聊天中频繁调用写文件工具，请专注自然对话本身；用户明确要求时再主动写入。',
@@ -874,14 +885,14 @@ export class MemoryBodyManager {
       return cached.prefix;
     }
 
-    const { stablePrefix, prefixHash } = inst.repo.compileFrozenSystemPrefix({
+    const { stablePrefix, prefixHash, identityCore } = inst.repo.compileFrozenSystemPrefix({
       systemInstructions: this.buildSystemFrameworkInstructions(inst.meta.name),
       agentName: inst.meta.name,
     });
     this.frozenPrefixBySession.set(sid, {
       bodyId: inst.meta.id,
       prefix: stablePrefix,
-      hash: prefixHash,
+      hash: prefixHash, identityCore,
       frozenAt: Date.now(),
     });
     return stablePrefix;
@@ -918,6 +929,12 @@ export class MemoryBodyManager {
     if (sessLog.turns.length > 80) sessLog.turns.shift();
 
     const cooldown = this._getOrCreateCooldown(st.sessionId);
+    const fresh = recent({capturedAt:cooldown.evidenceAt});
+    const previousEvidence = fresh && cooldown.evidenceBody === inst.meta.id ? cooldown.evidence : [];
+    if (!fresh) cooldown.toolPaths = new Set();
+    cooldown.evidenceAt = ts;
+    cooldown.evidenceBody = inst.meta.id;
+    cooldown.evidence = [];
     cooldown.turnIndex += 1;
     const previousReads = [...(cooldown.toolPaths || [])];
     cooldown.toolPaths = new Set();
@@ -963,6 +980,7 @@ export class MemoryBodyManager {
       && !deltaBlock && !inst.index._importSyncPending) {
       parts.push('请先沿用上轮已读原文：' + previousReads.slice(0, 12).join('、') + '。上下文缺失或需要新的证据时再搜索或续读。');
       cooldown.toolPaths = new Set(previousReads);
+      cooldown.evidence = previousEvidence.filter(r => previousReads.slice(0, 12).includes(r.path));
       return parts.join('\n\n');
     }
     const topK = Math.max(1, this.config.prefetchTopK || 48);
@@ -1063,6 +1081,8 @@ export class MemoryBodyManager {
       facts: freshFacts,
       at: Date.now(),
     });
+    cooldown.evidence.push(...freshResults.filter(r => !r.sensitive).map(({path, snippet}) => ({path, snippet})),
+      ...freshFacts.filter(f => f.source_path && !f.sensitive).map(f => ({path: f.source_path.split('#')[0], snippet: String(f.object)})));
     const recalledPaths = [
       ...freshResults.map((r) => r.path),
       ...freshFacts.map((f) => f.source_path?.split('#')[0]),
@@ -1084,6 +1104,8 @@ export class MemoryBodyManager {
     if (st.mode !== 'body' || !st.bodyId) return;
 
     const inst = await this.getBodyInstance(st.bodyId);
+    if (msgId && inst.sessionTranscripts.get(st.sessionId)?.turns.some(t =>
+      t.role === 'assistant' && t.msgId === msgId)) return;
     const ts = new Date().toISOString();
     inst.transcripts.push({ role: 'assistant', content: clean.slice(0, 800), timestamp: ts });
     if (inst.transcripts.length > 60) inst.transcripts.shift();
@@ -1093,6 +1115,12 @@ export class MemoryBodyManager {
     sessLog.turns.push({ seq: sessLog.nextSeq, role: 'assistant', text: clean.slice(0, 1200), msgId, at: ts });
     if (sessLog.turns.length > 80) sessLog.turns.shift();
 
+    sessLog.completedRecall = this.captureFeedbackSnapshot(inst, st.sessionId, true);
+    try {
+      sessLog.completedRecall.id = inst.history.save(sessLog.completedRecall);
+    } catch (err) {
+      this.logger?.warn?.('无法保存本轮诊断快照', err?.code);
+    }
     const pendingCount = sessLog.turns.filter((t) => t.seq > sessLog.lastScribedSeq).length;
     if (sessLog.debounceTimer) clearTimeout(sessLog.debounceTimer);
     // 连续快聊满 2 轮（4 条增量）时让步 1.5s 再异步微沉淀，避免与紧随其后的首帧渲染撞车；否则走 15s 空闲去抖

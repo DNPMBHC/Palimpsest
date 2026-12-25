@@ -265,6 +265,7 @@ export default function MemorySpace3D({
   matchingNodeIds = new Set(),
   selectedNodeId = '',
   autoRotate = false,
+  darkModeOverride,
   graphControlsRef,
   onSelectNode,
   onOpenFile,
@@ -286,7 +287,9 @@ export default function MemorySpace3D({
   onOpenFileRef.current = onOpenFile;
   onWebglFallbackRef.current = onWebglFallback;
 
-  const [darkMode, setDarkMode] = useState(() => isDarkThemeNow());
+  const hasDarkOverride = typeof darkModeOverride === 'boolean';
+  const [domDarkMode, setDomDarkMode] = useState(() => isDarkThemeNow());
+  const darkMode = hasDarkOverride ? darkModeOverride : domDarkMode;
   const [hoveredNode, setHoveredNode] = useState(null);
   const [viewPreset, setViewPreset] = useState('iso'); // iso | top
 
@@ -305,15 +308,15 @@ export default function MemorySpace3D({
   activityRef.current = activitySet;
   matchingRef.current = matchingNodeIds;
 
-  // 监听宿主深浅主题变化
+  // 监听宿主深浅主题变化（无外部 useTheme override 时回退 DOM 监听）
   useEffect(() => {
-    if (typeof MutationObserver === 'undefined') return undefined;
-    const sync = () => setDarkMode(isDarkThemeNow());
+    if (hasDarkOverride || typeof MutationObserver === 'undefined') return undefined;
+    const sync = () => setDomDarkMode(isDarkThemeNow());
     const obs = new MutationObserver(sync);
     if (document.body) obs.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] });
     if (document.documentElement) obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     return () => obs.disconnect();
-  }, []);
+  }, [hasDarkOverride]);
 
   const worldData = useMemo(() => mapLayoutToWorld(graph, graphLayout), [graph, graphLayout]);
   const fileMetaMap = useMemo(() => new Map((files || []).map((f) => [f.path, f])), [files]);

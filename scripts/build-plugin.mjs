@@ -16,7 +16,10 @@ const WATCH = process.argv.includes('--watch');
 
 fs.mkdirSync(OUT_DIR, { recursive: true });
 
-// 支持 `import cssText from './styles.css?raw'`（使用相对路径避免 sourcemap/注释泄露开发者本机绝对路径）
+const STYLES_REL = 'plugin/client/styles.css';
+const STYLES_ABS = path.join(ROOT, STYLES_REL);
+
+// 支持 `import cssText from './styles.css?raw'`（复用到文件末尾提升的 __getPalimpsestCss__，既支持 DSH meta.stylesheets 又避免 CSS 重复打包）
 const rawCssPlugin = {
   name: 'raw-css-loader',
   setup(build) {
@@ -27,10 +30,46 @@ const rawCssPlugin = {
         namespace: 'raw-css',
       };
     });
-    build.onLoad({ filter: /.*/, namespace: 'raw-css' }, (args) => ({
-      contents: `export default ${JSON.stringify(fs.readFileSync(path.join(ROOT, args.path), 'utf8'))};`,
-      loader: 'js',
-    }));
+    build.onLoad({ filter: /.*/, namespace: 'raw-css' }, (args) => {
+      const abs = path.join(ROOT, args.path);
+      if (args.path === STYLES_REL) {
+        return {
+          contents: 'export default __getPalimpsestCss__();',
+          loader: 'js',
+          watchFiles: [abs],
+        };
+      }
+      return {
+        contents: `export default ${JSON.stringify(fs.readFileSync(abs, 'utf8'))};`,
+        loader: 'js',
+        watchFiles: [abs],
+      };
+    });
+  },
+};
+
+// 将 lib/client.js 末尾注入提升的 __getPalimpsestCss__ 函数（保证 sourcemap 零偏移且 --watch 自动更新）
+const emitClientWithMetaPlugin = {
+  name: 'emit-client-with-meta',
+  setup(build) {
+    build.onEnd((result) => {
+      if (result.errors?.length || !Array.isArray(result.outputFiles)) return;
+      const cssText = fs.readFileSync(STYLES_ABS, 'utf8');
+      const cssFn = `\nfunction __getPalimpsestCss__() { return ${JSON.stringify(cssText)}; }\n})();`;
+      for (const file of result.outputFiles) {
+        if (file.path.endsWith('.js')) {
+          const srcMapMarker = '\n//# sourceMappingURL=';
+          const idx = file.text.lastIndexOf(srcMapMarker);
+          const wrapped =
+            idx !== -1
+              ? `${file.text.slice(0, idx)}${cssFn}${file.text.slice(idx)}`
+              : `${file.text}${cssFn}`;
+          fs.writeFileSync(file.path, wrapped, 'utf8');
+        } else {
+          fs.writeFileSync(file.path, file.contents);
+        }
+      }
+    });
   },
 };
 
@@ -51,6 +90,7 @@ const clientOptions = {
   entryPoints: ['plugin/client/index.jsx'],
   outfile: 'lib/client.js',
   bundle: true,
+  write: false,
   minify: true,
   treeShaking: true,
   format: 'cjs',
@@ -65,9 +105,9 @@ const clientOptions = {
     '@deepseek-ai/cordis',
     '@deepseek-ai/dsh-*',
   ],
-  plugins: [rawCssPlugin],
+  plugins: [rawCssPlugin, emitClientWithMetaPlugin],
   banner: {
-    js: 'window.__ModuleLoader__.load({ id: "palimpsest", factory: (require) => {\nvar module = { exports: {} }; var exports = module.exports;',
+    js: `(() => {\nwindow.__ModuleLoader__.load({ id: "palimpsest", meta: () => ({ stylesheets: { ${JSON.stringify(STYLES_REL)}: { text: () => __getPalimpsestCss__() } } }), factory: (require) => {\nvar module = { exports: {} }; var exports = module.exports;`,
   },
   footer: {
     js: '\nreturn module.exports; } });',

@@ -41,6 +41,26 @@ const SLOW_REASONING_RE = /reasoner|\br1\b|\bo1\b|\bo3\b|thinking/i;
 export async function pickFastModelRoute(hostServices = {}, modelOverride = null) {
   if (modelOverride?.provider && modelOverride?.model) return modelOverride;
   const { defaultSelection, options } = await listAvailableWorkModels(hostServices);
+
+  // DSH 0.4.0-alpha.1+ 渐进增强：优先参考宿主全局辅助模型候选顺序（如已登录账号 Flash > API Key Flash）
+  const aux = hostServices?.auxiliaryModel;
+  if (aux && typeof aux.previewAutomatic === 'function' && Array.isArray(options) && options.length > 0) {
+    try {
+      const catalog = new Map();
+      for (const opt of options) {
+        if (!opt?.provider || !opt?.model) continue;
+        if (!catalog.has(opt.provider)) catalog.set(opt.provider, []);
+        catalog.get(opt.provider).push({ id: opt.model });
+      }
+      const picked = aux.previewAutomatic(catalog);
+      if (picked && typeof picked === 'object' && picked.provider && picked.model && !SLOW_REASONING_RE.test(picked.model)) {
+        return { provider: picked.provider, model: picked.model };
+      }
+    } catch {
+      // 宿主辅助模型查询失败时安全回退原有选路逻辑
+    }
+  }
+
   if (defaultSelection && FAST_MODEL_RE.test(defaultSelection.model) && !SLOW_REASONING_RE.test(defaultSelection.model)) {
     return defaultSelection;
   }

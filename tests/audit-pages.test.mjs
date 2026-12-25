@@ -45,7 +45,7 @@ test('小窗口完整修复超长单行、跨文件和尾部，合并超过十�
     },
   };
   const bodyInstance = { repo, meta: { id: 'demo', name: 'demo' }, index: { syncFromRepo: async () => {} } };
-  const opts = { bodyInstance, hostServices, reportsFile: path.join(dir, 'reports.json'), applyMode: 'repair', userNote: '讨论'.repeat(5000) };
+  const opts = { feedbackItems: [{evidenceSnapshot:{recalled:[{path:'persona.md',snippet:raw},{path:'style.md',snippet:'规则第99号必须反驳'}]}}], bodyInstance, hostServices, reportsFile: path.join(dir, 'reports.json'), applyMode: 'repair', userNote: '讨论'.repeat(5000) };
   const report = await runRootCausePersonaAudit(opts);
   assert.ok(calls > 10 && report.pagination.pages > 10 && report.pagination.evidencePages > 1);
   assert.equal(report.status, 'applied');
@@ -83,4 +83,44 @@ test('服务商实际窗口偏小只拆分超限页，重叠证据去重', async
   });
   assert.ok(refused > 0);
   assert.equal(diagnosis.fileUpdates[0].edits.length, 2);
+});
+
+test('只发送本轮片段，拒绝补读、同文件未召回段落与新建文件',async()=>{
+  const reads=[];
+  const repo={
+    readFile(path) {
+      reads.push(path);
+      return {raw:'本轮召回内容\n未展示的段落'};
+    },
+    listFiles(){assert.fail('不应扫描目录')}
+  };
+  let calls=0;
+  const hostServices={
+    agentDefaultModel:{currentSelection:()=>({provider:'mock',model:'test'})},
+    llm:{
+      listProviders:()=>[{id:'mock',models:[{id:'test'}]}],
+      async *stream(req){
+        calls++;
+        const prompt=req.messages[0].content[0].text;
+        assert.match(prompt,/本轮召回内容/);
+        assert.doesNotMatch(prompt,/未展示的段落/);
+        yield {type:'text-delta',text:JSON.stringify({
+          summary:'测试',needMoreFiles:['human.md'],
+          rootCauses:[{file:'persona.md',exactQuote:'未展示的段落'}],
+          fileUpdates:[{path:'persona.md',mode:'patch',edits:[{oldString:'未展示的段落',newString:'改写'}]},
+            {path:'style.md',mode:'write',content:'新增'}]
+        })};
+        yield {type:'finish',reason:{kind:'stop'}};
+      }
+    }
+  };
+  const opts={bodyInstance:{repo,meta:{id:'demo',name:'demo'}},hostServices,applyMode:'proposal'};
+  const empty=await runRootCausePersonaAudit({...opts,feedbackItems:[{evidenceSnapshot:{recalledPaths:['human.md']}}]});
+  assert.equal(empty.status,'no_changes');
+  assert.equal(calls,0);
+  const report=await runRootCausePersonaAudit({...opts,feedbackItems:[{evidenceSnapshot:{recalled:[{path:'persona.md',snippet:'本轮召回内容'}]}}]});
+  assert.deepEqual(reads,['persona.md']);
+  assert.equal(calls,1);
+  assert.deepEqual(report.rootCauses,[]);
+  assert.deepEqual(report.proposedUpdates,[]);
 });
